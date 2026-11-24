@@ -1,0 +1,306 @@
+import pandas as pd
+import pytest
+
+from quant_research.dex import (
+    BinLiquidityQuoteAdapter,
+    BinLiquidityState,
+    ConcentratedLiquidityQuoteAdapter,
+    ConcentratedLiquiditySegment,
+    ConcentratedLiquidityState,
+    ConstantProductQuoteAdapter,
+    ConstantProductState,
+    DexPoolRegistry,
+    DexProtocol,
+    LiquidityBin,
+    PoolFeeTier,
+    PoolKind,
+    PoolMarket,
+    PoolMetadata,
+    PoolStateSnapshot,
+    PumpSwapQuoteAdapter,
+    RouteCostModel,
+    RouteEvaluator,
+    SolanaToken,
+    StalePoolState,
+    SwapRoute,
+    TokenTransferFeeConfig,
+    TransferFeeSchedule,
+    find_cycles,
+    optimize_route,
+)
+
+NOW = pd.Timestamp("2026-11-24 00:00:00Z")
+USDC = SolanaToken("usdc-mint", 6)
+SOL = SolanaToken("sol-mint", 9)
+TOKEN = SolanaToken("token-mint", 6, transfer_fee_bps=25)
+
+
+def market(address, token_a, token_b, reserve_a, reserve_b):
+    metadata = PoolMetadata(
+        address,
+        DexProtocol.RAYDIUM,
+        PoolKind.CPMM,
+        token_a,
+        token_b,
+        fee_bps=30,
+    )
+    state = PoolStateSnapshot(100, NOW, ConstantProductState(reserve_a, reserve_b))
+    return PoolMarket(metadata, state, ConstantProductQuoteAdapter())
+
+
+def test_constant_product_quote_accounts_for_fees_and_price_impact() -> None:
+    pool = market("pool-a", USDC, TOKEN, 1_000_000, 1_000_000)
+    quote = pool.adapter.quote_exact_in(pool.metadata, pool.state, USDC.mint, 100_000)
+
+    assert quote.amount_out < 100_000
+    assert quote.pool_fee_amount == 300
+    assert quote.input_transfer_fee == 0
+    assert quote.output_transfer_fee > 0
+    assert quote.price_impact_bps > 0
+
+
+def test_route_evaluation_composes_complete_multi_hop_output() -> None:
+    registry = DexPoolRegistry()
+    registry.upsert(market("pool-usdc-token", USDC, TOKEN, 2_000_000, 2_000_000))
+    registry.upsert(market("pool-token-sol", TOKEN, SOL, 2_000_000, 3_000_000_000))
+    registry.upsert(market("pool-sol-usdc", SOL, USDC, 3_000_000_000, 2_100_000))
+    route = SwapRoute(USDC.mint, USDC.mint, ("pool-usdc-token", "pool-token-sol", "pool-sol-usdc"))
+
+    quote = RouteEvaluator(registry).quote(
+        route, 100_000, now=NOW, costs=RouteCostModel(network_fee=10, priority_fee=20)
+    )
+
+    assert len(quote.legs) == 3
+    assert quote.legs[0].token_out == TOKEN.mint
+    assert quote.legs[1].token_out == SOL.mint
+    assert quote.legs[2].token_out == USDC.mint
+    assert quote.net_amount_out == quote.amount_out - 30
+
+
+def test_token_2022_fee_selects_epoch_schedule_and_applies_cap() -> None:
+    config = TokenTransferFeeConfig(
+        TransferFeeSchedule(epoch=1, maximum_fee=7, basis_points=100),
+        TransferFeeSchedule(epoch=5, maximum_fee=2, basis_points=1_000),
+    )
+    older = SolanaToken("fee-token-old", 6, transfer_fee_config=config, transfer_fee_epoch=4)
+    newer = SolanaToken("fee-token-new", 6, transfer_fee_config=config, transfer_fee_epoch=5)
+
+    assert older.transfer_fee_for(1_001) == (7, 100, "token-2022-mint")
+    assert newer.transfer_fee_for(1_001) == (2, 1_000, "token-2022-mint")
+
+
+def test_unknown_transfer_fee_is_not_assumed_zero() -> None:
+    token = SolanaToken("unknown-token", 6, transfer_fee_known=False)
+
+    with pytest.raises(ValueError, match="transfer fee is unknown"):
+        token.transfer_fee_for(100_000)
+
+
+def test_pool_fee_tiers_change_exact_quote_by_trade_size() -> None:
+    metadata = PoolMetadata(
+        "tiered-pool",
+        DexProtocol.RAYDIUM,
+        PoolKind.CPMM,
+        USDC,
+        SolanaToken("plain-token", 6),
+        30,
+        fee_tiers=(PoolFeeTier(0, 30), PoolFeeTier(100_000, 100)),
+        metadata={"fee_source": "fixture-config"},
+    )
+    state = PoolStateSnapshot(100, NOW, ConstantProductState(1_000_000, 1_000_000))
+    adapter = ConstantProductQuoteAdapter()
+
+    small = adapter.quote_exact_in(metadata, state, USDC.mint, 10_000)
+    large = adapter.quote_exact_in(metadata, state, USDC.mint, 100_000)
+
+    assert small.pool_fee_bps == 30
+    assert large.pool_fee_bps == 100
+    assert large.pool_fee_source == "fixture-config"
+
+
+def test_pumpswap_quote_uses_effective_reserve_and_component_rounding() -> None:
+    quote_token = SolanaToken("wsol", 9)
+    base_token = SolanaToken("pump-coin", 6)
+    metadata = PoolMetadata(
+        "pump-pool",
+        DexProtocol.PUMPSWAP,
+        PoolKind.CPMM,
+        base_token,
+        quote_token,
+        25,
+        metadata={
+            "fee_source": "pumpswap-fee-config",
+            "fee_components_bps": {"lp": 20, "protocol": 5, "creator": 0},
+        },
+    )
+    state = PoolStateSnapshot(
+        100,
+        NOW,
+        ConstantProductState(1_000_000, 100_000_000, -1_000),
+    )
+    adapter = PumpSwapQuoteAdapter()
+
+    buy = adapter.quote_exact_in(metadata, state, quote_token.mint, 1_000_000)
+    sell = adapter.quote_exact_in(metadata, state, base_token.mint, 10_000)
+    effective_quote = 99_999_000
+    charged = 1_000_000 * 10_000 // 10_025
+    buy_fee = (charged * 20 + 9_999) // 10_000 + (charged * 5 + 9_999) // 10_000
+    curve_input = 1_000_000 - buy_fee - 1
+    assert buy.amount_out == 1_000_000 * curve_input // (effective_quote + curve_input)
+    assert buy.pool_fee_amount == buy_fee
+    assert buy.pool_fee_mint == quote_token.mint
+    assert buy.pool_fee_components_bps == (("lp", 20), ("protocol", 5), ("creator", 0))
+
+    gross_sell = effective_quote * 10_000 // (1_000_000 + 10_000)
+    sell_fee = (gross_sell * 20 + 9_999) // 10_000 + (gross_sell * 5 + 9_999) // 10_000
+    assert sell.amount_out == gross_sell - sell_fee
+    assert sell.pool_fee_mint == quote_token.mint
+
+
+def test_optimizer_uses_net_dollar_profit_and_checks_sample_sizes() -> None:
+    registry = DexPoolRegistry()
+    registry.upsert(market("buy", USDC, TOKEN, 1_000_000_000, 20_000_000_000))
+    registry.upsert(market("sell", TOKEN, USDC, 20_000_000_000, 1_200_000_000))
+    route = SwapRoute(USDC.mint, USDC.mint, ("buy", "sell"))
+    evaluator = RouteEvaluator(registry)
+    costs = RouteCostModel(network_fee=10_000)
+
+    result = optimize_route(
+        evaluator,
+        route,
+        minimum_input=1_000_000,
+        maximum_input=500_000_000,
+        sample_inputs=(10_000_000, 100_000_000, 1_000_000_000),
+        costs=costs,
+        now=NOW,
+    )
+
+    assert result.best_quote is not None
+    assert result.best_quote.costs.total == 10_000
+    assert {quote.amount_in for quote in result.sample_quotes} == {
+        10_000_000,
+        100_000_000,
+    }
+    assert result.best_quote.net_profit == max(
+        evaluator.quote(route, amount, now=NOW, costs=costs).net_profit
+        for amount in result.evaluated_inputs
+    )
+
+
+def test_cycle_discovery_keeps_parallel_pools_distinct() -> None:
+    registry = DexPoolRegistry()
+    registry.upsert(market("a", USDC, TOKEN, 1_000_000, 1_000_000))
+    registry.upsert(market("b", TOKEN, USDC, 1_000_000, 1_000_000))
+    registry.upsert(market("c", USDC, TOKEN, 1_100_000, 1_000_000))
+    registry.upsert(market("d", TOKEN, USDC, 1_000_000, 1_100_000))
+
+    routes = find_cycles(registry, USDC.mint, max_hops=2)
+
+    expected = {
+        (first, second)
+        for first in ("a", "b", "c", "d")
+        for second in ("a", "b", "c", "d")
+        if first != second
+    }
+    assert {route.pool_addresses for route in routes} == expected
+
+
+def test_cycle_discovery_supports_four_hops_without_reusing_pool_or_token() -> None:
+    token_a = SolanaToken("token-a", 6)
+    token_b = SolanaToken("token-b", 6)
+    token_c = SolanaToken("token-c", 6)
+    registry = DexPoolRegistry()
+    registry.upsert(market("usdc-a", USDC, token_a, 1_000_000, 1_000_000))
+    registry.upsert(market("a-b", token_a, token_b, 1_000_000, 1_000_000))
+    registry.upsert(market("b-c", token_b, token_c, 1_000_000, 1_000_000))
+    registry.upsert(market("c-usdc", token_c, USDC, 1_000_000, 1_000_000))
+
+    routes = find_cycles(registry, USDC.mint, max_hops=4)
+
+    four_hop_routes = [route for route in routes if len(route.pool_addresses) == 4]
+    assert four_hop_routes
+    assert all(len(set(route.pool_addresses)) == 4 for route in four_hop_routes)
+
+
+def test_stale_pool_state_cannot_be_quoted_as_live() -> None:
+    registry = DexPoolRegistry()
+    stale = market("stale", USDC, TOKEN, 1_000_000, 1_000_000)
+    registry.upsert(
+        PoolMarket(
+            stale.metadata,
+            PoolStateSnapshot(100, NOW - pd.Timedelta(seconds=6), stale.state.state),
+            stale.adapter,
+        )
+    )
+
+    with pytest.raises(StalePoolState):
+        RouteEvaluator(registry).quote(
+            SwapRoute(USDC.mint, TOKEN.mint, ("stale", "stale")), 100, now=NOW
+        )
+
+
+def test_registry_does_not_rewind_to_an_older_slot() -> None:
+    registry = DexPoolRegistry()
+    current = market("pool", USDC, TOKEN, 1_000_000, 1_000_000)
+    older = PoolMarket(
+        current.metadata,
+        PoolStateSnapshot(99, NOW, current.state.state),
+        current.adapter,
+    )
+
+    assert registry.upsert(current) is True
+    assert registry.upsert(older) is False
+    assert registry.get("pool").state.slot == 100
+
+
+def test_concentrated_quote_walks_explicit_range_without_midpoint() -> None:
+    pool = PoolMetadata(
+        "clmm",
+        DexProtocol.RAYDIUM,
+        PoolKind.CLMM,
+        USDC,
+        TOKEN,
+        0,
+    )
+    q64 = 1 << 64
+    state = PoolStateSnapshot(
+        100,
+        NOW,
+        ConcentratedLiquidityState(
+            q64,
+            (ConcentratedLiquiditySegment(q64 // 2, q64 * 2, 1_000_000),),
+        ),
+    )
+
+    quote = ConcentratedLiquidityQuoteAdapter().quote_exact_in(pool, state, USDC.mint, 1_000)
+
+    assert quote.amount_out > 0
+    assert quote.pool_kind is PoolKind.CLMM
+    assert quote.price_impact_bps >= 0
+
+
+def test_dlmm_quote_consumes_multiple_on_chain_bins() -> None:
+    pool = PoolMetadata(
+        "dlmm",
+        DexProtocol.METEORA,
+        PoolKind.DLMM,
+        USDC,
+        TOKEN,
+        0,
+    )
+    state = PoolStateSnapshot(
+        100,
+        NOW,
+        BinLiquidityState(
+            (
+                LiquidityBin(100, 200, 2, 1),
+                LiquidityBin(100, 100, 1, 1),
+            ),
+            (LiquidityBin(100, 100, 1, 1),),
+        ),
+    )
+
+    quote = BinLiquidityQuoteAdapter().quote_exact_in(pool, state, USDC.mint, 150)
+
+    assert quote.amount_out == 250
+    assert quote.amount_in == 150

@@ -1,0 +1,991 @@
+import asyncio
+import base64
+import hashlib
+
+import pandas as pd
+
+from quant_research.dex import NetworkFeeEstimate
+from quant_research.dex_market_data import (
+    ONCHAIN_DISCOVERY_SLICES,
+    SOLANA_DEX_PROGRAM_OWNERS,
+    SPL_TOKEN_PROGRAM_ID,
+    USDC_INPUT_AMOUNTS,
+    USDC_MINT,
+    WRAPPED_SOL_MINT,
+    DexMarketDataError,
+    DexMarketSnapshot,
+    DexScreenerClient,
+    GeckoTerminalClient,
+    GeckoTerminalRateLimitError,
+    OnchainPoolState,
+    SolanaDexMarketMonitor,
+    _anchor_discriminator,
+    _base58_encode,
+    _decode_onchain_pool,
+    normalize_dex_id,
+)
+from quant_research.solana_dex import (
+    PUMP_PROGRAM_ID,
+    PUMPSWAP_GLOBAL_CONFIG,
+    RAYDIUM_CPMM_PROGRAM_ID,
+    MultipleAccountsResult,
+    PumpFeeTier,
+    PumpSwapDiscovery,
+    PumpSwapFeeConfig,
+    RaydiumCpmmDiscovery,
+    SolanaAccount,
+    SolanaRpcClient,
+    _base58_decode,
+    find_program_address,
+)
+
+
+def _pool_row() -> dict:
+    return {
+        "id": "solana_pool",
+        "type": "pool",
+        "attributes": {
+            "address": "PoolAddress",
+            "name": "OBSCURE / SOL",
+            "base_token_price_usd": "1.25",
+            "base_token_price_native_currency": "0.02",
+            "quote_token_price_usd": "62.5",
+            "reserve_in_usd": "12345.6",
+            "volume_usd": {"h24": "987.6"},
+            "transactions": {"h24": {"buys": 12, "sells": 9}},
+            "pool_created_at": "2026-11-24T00:00:00Z",
+        },
+        "relationships": {
+            "base_token": {"data": {"id": "solana_BaseMint", "type": "token"}},
+            "quote_token": {"data": {"id": "solana_QuoteMint", "type": "token"}},
+            "dex": {"data": {"id": "meteora-dlmm", "type": "dex"}},
+        },
+    }
+
+
+def test_gecko_pool_parser_preserves_pool_and_mint_identity() -> None:
+    client = GeckoTerminalClient(min_request_interval=0)
+    snapshot = client._parse_pool(_pool_row())
+
+    assert snapshot is not None
+    assert snapshot.market_id == "solana:meteora-dlmm:PoolAddress"
+    assert snapshot.base_mint == "BaseMint"
+    assert snapshot.quote_mint == "QuoteMint"
+    assert snapshot.symbol == "OBSCURE/SOL"
+    assert snapshot.price_usd == 1.25
+    assert snapshot.liquidity_usd == 12345.6
+    assert snapshot.volume_24h_usd == 987.6
+    assert snapshot.buys_24h == 12
+    assert snapshot.sells_24h == 9
+
+
+def test_gecko_pool_parser_converts_fee_percent_to_bps() -> None:
+    row = _pool_row()
+    row["attributes"]["fee_percent"] = "0.25"
+
+    snapshot = GeckoTerminalClient(min_request_interval=0)._parse_pool(row)
+
+    assert snapshot is not None
+    assert snapshot.pool_fee_bps == 25.0
+    assert snapshot.pool_fee_source == "geckoterminal"
+
+
+def test_pumpswap_global_fee_decoder_returns_lp_plus_protocol_fee() -> None:
+    data = bytearray(56)
+    data[:8] = hashlib.sha256(b"account:GlobalConfig").digest()[:8]
+    data[40:48] = (20).to_bytes(8, "little")
+    data[48:56] = (5).to_bytes(8, "little")
+
+    class FakeRpc:
+        def get_multiple_accounts(self, addresses):
+            assert addresses == (PUMPSWAP_GLOBAL_CONFIG,)
+            return MultipleAccountsResult(
+                1,
+                (SolanaAccount(PUMPSWAP_GLOBAL_CONFIG, "owner", bytes(data), 0),),
+            )
+
+    assert PumpSwapDiscovery(FakeRpc()).fee_bps() == 25
+
+
+def test_raydium_fee_rates_reads_cpmm_and_clmm_fee_rate_metadata(monkeypatch) -> None:
+    client = RaydiumCpmmDiscovery(SolanaRpcClient("https://example.invalid"))
+    monkeypatch.setattr(
+        client,
+        "_api_ids",
+        lambda addresses: [
+            {
+                "id": "raydium-pool",
+                "programId": RAYDIUM_CPMM_PROGRAM_ID,
+                "pooltype": ["cpmm"],
+                "feeRate": 0.0025,
+            },
+            {
+                "id": "raydium-clmm-pool",
+                "programId": "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+                "pooltype": ["clmm"],
+                "feeRate": 0.0001,
+            },
+        ],
+    )
+
+    assert client.fee_rates(["raydium-pool", "raydium-clmm-pool"]) == {
+        "raydium-pool": 25,
+        "raydium-clmm-pool": 1,
+    }
+
+
+def test_dex_aliases_normalize_to_one_protocol_family() -> None:
+    assert normalize_dex_id("Raydium") == "raydium-cpmm"
+    assert normalize_dex_id("orca_whirlpool") == "orca-whirlpool"
+    assert normalize_dex_id("a-new-dex") == "a-new-dex"
+
+
+def test_program_owner_canonicalization_deduplicates_pool_aliases() -> None:
+    monitor = SolanaDexMarketMonitor()
+    now = pd.Timestamp.now(tz="UTC")
+    snapshot = DexMarketSnapshot(
+        "solana:raydium:shared-pool",
+        "solana",
+        "raydium",
+        "shared-pool",
+        "base-mint",
+        "quote-mint",
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        now,
+        "geckoterminal",
+    )
+    monitor.markets[snapshot.market_id] = snapshot
+    monitor._pool_program_owners["shared-pool"] = SOLANA_DEX_PROGRAM_OWNERS["raydium-clmm"]
+
+    monitor._canonicalize_market_program_owners()
+
+    assert tuple(monitor.markets) == ("solana:raydium-clmm:shared-pool",)
+
+
+def test_pumpswap_canonical_fee_refresh_tracks_market_cap_tiers() -> None:
+    monitor = SolanaDexMarketMonitor()
+    base_mint = _base58_encode(bytes(range(1, 33)))
+    quote_mint = "So11111111111111111111111111111111111111112"
+    creator = find_program_address([b"pool-authority", _base58_decode(base_mint)], PUMP_PROGRAM_ID)
+    now = pd.Timestamp.now(tz="UTC")
+    snapshot = DexMarketSnapshot(
+        "solana:pumpswap:pump-pool",
+        "solana",
+        "pumpswap",
+        "pump-pool",
+        base_mint,
+        quote_mint,
+        "PUMP",
+        "SOL",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        1000.0,
+        1,
+        1,
+        None,
+        None,
+        now,
+        "geckoterminal",
+    )
+    monitor.markets[snapshot.market_id] = snapshot
+    monitor._pool_states["pump-pool"] = OnchainPoolState(
+        "pumpswap", base_mint, quote_mint, "base-vault", "quote-vault", creator=creator
+    )
+    monitor._vault_raw_amounts.update({"base-vault": 100, "quote-vault": 100})
+    monitor._mint_supplies[base_mint] = 100
+    config = PumpSwapFeeConfig(
+        flat_fees=(20, 5, 0),
+        fee_tiers=(
+            PumpFeeTier(0, 100, 20, 5),
+            PumpFeeTier(200, 50, 5, 0),
+        ),
+        stable_fee_tiers=(),
+    )
+
+    first = monitor._pumpswap_fee_updates(config, {"pump-pool"})
+    monitor._apply_protocol_fee_updates(first)
+    assert first == {"pump-pool": (125.0, "pumpswap-fee-config")}
+    assert monitor._pumpswap_fee_components_by_pool["pump-pool"] == {
+        "lp": 100,
+        "protocol": 20,
+        "creator": 5,
+    }
+
+    monitor._vault_raw_amounts["quote-vault"] = 300
+    second = monitor._pumpswap_fee_updates(config, {"pump-pool"})
+    monitor._apply_protocol_fee_updates(second)
+    assert second == {"pump-pool": (55.0, "pumpswap-fee-config")}
+    assert monitor.markets[snapshot.market_id].pool_fee_bps == 55.0
+
+
+def test_market_snapshot_reports_local_data_freshness() -> None:
+    snapshot = DexMarketSnapshot(
+        "solana:raydium:pool",
+        "solana",
+        "raydium",
+        "pool",
+        "base",
+        "quote",
+        "BASE",
+        "SOL",
+        1.0,
+        0.01,
+        100.0,
+        1000.0,
+        2000.0,
+        1,
+        2,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+
+    assert snapshot.freshness_seconds < 2
+    assert snapshot.as_dict()["base_mint"] == "base"
+
+
+def test_merge_preserves_known_fee_when_later_source_has_no_fee() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    known = DexMarketSnapshot(
+        "solana:raydium:pool",
+        "solana",
+        "raydium",
+        "pool",
+        "base",
+        "quote",
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        30.0,
+        None,
+        now,
+        "geckoterminal",
+        pool_fee_source="geckoterminal",
+    )
+    unknown = DexMarketSnapshot(
+        **{
+            **known.__dict__,
+            "pool_fee_bps": None,
+            "pool_fee_source": None,
+            "source": "dexscreener",
+        }
+    )
+    monitor = SolanaDexMarketMonitor()
+
+    monitor._merge([known, unknown])
+
+    market = monitor.markets[known.market_id]
+    assert market.pool_fee_bps == 30.0
+    assert market.pool_fee_source == "geckoterminal"
+
+
+def test_merge_replaces_known_fee_with_new_known_fee() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    previous = DexMarketSnapshot(
+        "solana:raydium:pool",
+        "solana",
+        "raydium",
+        "pool",
+        "base",
+        "quote",
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        30.0,
+        None,
+        now,
+        "geckoterminal",
+        pool_fee_source="geckoterminal",
+    )
+    updated = DexMarketSnapshot(
+        **{
+            **previous.__dict__,
+            "pool_fee_bps": 25.0,
+            "pool_fee_source": "raydium-api-v3",
+            "source": "raydium-api-v3",
+        }
+    )
+    monitor = SolanaDexMarketMonitor()
+
+    monitor._merge([previous, updated])
+
+    market = monitor.markets[previous.market_id]
+    assert market.pool_fee_bps == 25.0
+    assert market.pool_fee_source == "raydium-api-v3"
+
+
+def test_onchain_price_update_preserves_fee_provenance() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:pumpswap:pool",
+        "solana",
+        "pumpswap",
+        "pool",
+        "base",
+        "quote",
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        25.0,
+        None,
+        now,
+        "geckoterminal",
+        pool_fee_source="pumpswap-global-config",
+    )
+    monitor = SolanaDexMarketMonitor()
+    monitor.markets[market.market_id] = market
+
+    monitor._apply_onchain_price(market.market_id, 2.0, now)
+
+    updated = monitor.markets[market.market_id]
+    assert updated.pool_fee_bps == 25.0
+    assert updated.pool_fee_source == "pumpswap-global-config"
+    assert updated.source == "solana-account-notification"
+
+
+def test_unsupported_onchain_protocol_has_unknown_fee() -> None:
+    snapshot = SolanaDexMarketMonitor()._snapshot_from_onchain_state(
+        "pool",
+        OnchainPoolState("raydium-clmm", "base", "quote"),
+    )
+
+    assert snapshot.pool_fee_bps is None
+    assert snapshot.pool_fee_source is None
+
+
+def test_meteora_dlmm_current_fee_is_visible_and_updates_with_pool_state() -> None:
+    monitor = SolanaDexMarketMonitor()
+    first = OnchainPoolState("meteora-dlmm", "base", "quote", pool_fee_bps=2.5)
+    monitor._apply_pool_state("pool", first)
+
+    snapshot = monitor.markets["solana:meteora-dlmm:pool"]
+    assert snapshot.pool_fee_bps == 2.5
+    assert snapshot.pool_fee_source == "meteora-dlmm-account"
+
+    monitor._apply_pool_state(
+        "pool", OnchainPoolState("meteora-dlmm", "base", "quote", pool_fee_bps=4.0)
+    )
+    updated = monitor.markets["solana:meteora-dlmm:pool"]
+    assert updated.pool_fee_bps == 4.0
+    assert updated.pool_fee_source == "meteora-dlmm-account"
+
+
+def test_pump_fun_market_cap_fee_refreshes_from_curve_and_mint_state() -> None:
+    base_mint = _base58_encode(bytes(range(1, 33)))
+    pool_address = find_program_address(
+        [b"bonding-curve", _base58_decode(base_mint)], PUMP_PROGRAM_ID
+    )
+    now = pd.Timestamp.now(tz="UTC")
+    snapshot = DexMarketSnapshot(
+        f"solana:pump-fun:{pool_address}",
+        "solana",
+        "pump-fun",
+        pool_address,
+        base_mint,
+        WRAPPED_SOL_MINT,
+        "BASE",
+        "SOL",
+        0.01,
+        0.0001,
+        100.0,
+        10_000.0,
+        1_000.0,
+        1,
+        1,
+        None,
+        None,
+        now,
+        "geckoterminal",
+    )
+    monitor = SolanaDexMarketMonitor()
+    monitor.markets[snapshot.market_id] = snapshot
+    monitor._mint_supplies[base_mint] = 1_000
+    monitor._account_roles[pool_address] = ("pool_state", pool_address)
+    monitor._pumpswap_fee_config = PumpSwapFeeConfig(
+        flat_fees=(100, 100, 100),
+        fee_tiers=(PumpFeeTier(0, 0, 20, 5), PumpFeeTier(100, 0, 40, 10)),
+        stable_fee_tiers=(),
+    )
+    curve = bytearray(125)
+    curve[:8] = _anchor_discriminator("BondingCurve")
+    curve[8:16] = (1_000).to_bytes(8, "little")
+    curve[16:24] = (10).to_bytes(8, "little")
+    asyncio.run(
+        monitor._account_update(
+            pool_address,
+            1,
+            {
+                "owner": PUMP_PROGRAM_ID,
+                "data": [base64.b64encode(curve).decode(), "base64"],
+            },
+        )
+    )
+    first_snapshot = monitor.markets[snapshot.market_id]
+    assert first_snapshot.pool_fee_bps == 25.0
+    assert first_snapshot.pool_fee_source == "pump-fun-fee-config"
+
+    curve[16:24] = (200).to_bytes(8, "little")
+    asyncio.run(
+        monitor._account_update(
+            pool_address,
+            2,
+            {
+                "owner": PUMP_PROGRAM_ID,
+                "data": [base64.b64encode(curve).decode(), "base64"],
+            },
+        )
+    )
+    updated = monitor.markets[snapshot.market_id]
+    assert updated.pool_fee_bps == 50.0
+    assert updated.pool_fee_source == "pump-fun-fee-config"
+
+
+def test_pump_fun_pool_state_subscription_is_bounded_to_selected_markets() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+
+    def snapshot(dex_id: str, address: str, quote_mint: str) -> DexMarketSnapshot:
+        return DexMarketSnapshot(
+            f"solana:{dex_id}:{address}",
+            "solana",
+            dex_id,
+            address,
+            "shared-base",
+            quote_mint,
+            "BASE",
+            "QUOTE",
+            1.0,
+            1.0,
+            1.0,
+            10_000.0,
+            1_000.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "geckoterminal",
+        )
+
+    monitor = SolanaDexMarketMonitor()
+    monitor.markets["solana:pump-fun:curve"] = snapshot("pump-fun", "curve", WRAPPED_SOL_MINT)
+    monitor.markets["solana:raydium-cpmm:other"] = snapshot("raydium-cpmm", "other", "other-quote")
+
+    monitor._refresh_account_descriptors()
+
+    assert monitor._account_descriptors["curve"] == "base64"
+    assert monitor._account_roles["curve"] == ("pool_state", "curve")
+
+
+def test_monitor_only_exposes_tokens_with_two_active_pools() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+
+    def pool(pool_address: str, base_mint: str, liquidity: float) -> DexMarketSnapshot:
+        return DexMarketSnapshot(
+            f"solana:raydium:{pool_address}",
+            "solana",
+            "raydium",
+            pool_address,
+            base_mint,
+            f"quote-{pool_address}",
+            "BASE",
+            "SOL",
+            1.0,
+            0.01,
+            100.0,
+            liquidity,
+            100.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "geckoterminal",
+        )
+
+    monitor = SolanaDexMarketMonitor(max_monitored_pools=10)
+    monitor._merge(
+        [
+            pool("shared-1", "shared", 1000.0),
+            pool("shared-2", "shared", 500.0),
+            pool("single", "single", 1000.0),
+            pool("empty-1", "empty", 0.0),
+            pool("empty-2", "empty", 0.0),
+        ]
+    )
+
+    markets, stats = monitor.snapshot()
+
+    assert {market.pool_address for market in markets} == {"shared-1", "shared-2"}
+    assert stats["eligible_pools"] == 2
+    assert stats["eligible_tokens"] == 1
+
+
+def test_monitor_qualifies_a_token_when_it_is_the_quote_side() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+
+    def pool(pool_address: str, base_mint: str) -> DexMarketSnapshot:
+        return DexMarketSnapshot(
+            f"solana:raydium:{pool_address}",
+            "solana",
+            "raydium",
+            pool_address,
+            base_mint,
+            "shared-quote",
+            "BASE",
+            "QUOTE",
+            1.0,
+            0.01,
+            100.0,
+            1000.0,
+            100.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "geckoterminal",
+        )
+
+    monitor = SolanaDexMarketMonitor(max_monitored_pools=10)
+    monitor._merge([pool("quote-1", "base-a"), pool("quote-2", "base-b")])
+
+    markets, stats = monitor.snapshot()
+
+    assert {market.pool_address for market in markets} == {"quote-1", "quote-2"}
+    assert stats["eligible_tokens"] == 1
+
+
+def test_discovery_keeps_successful_pages_when_gecko_rate_limits(monkeypatch) -> None:
+    client = GeckoTerminalClient(min_request_interval=0, discovery_pages=2)
+    calls = []
+
+    def fake_get(path: str):
+        calls.append(path)
+        if path.endswith("new_pools?page=1"):
+            return {"data": [_pool_row()]}
+        raise GeckoTerminalRateLimitError(path, 30)
+
+    monkeypatch.setattr(client, "_get", fake_get)
+
+    snapshots = client.discover()
+
+    assert len(snapshots) == 1
+    assert calls == [
+        "/networks/solana/new_pools?page=1",
+        "/networks/solana/new_pools?page=2",
+    ]
+    assert "rate limited" in (client.last_error or "")
+
+
+def test_discovery_continues_other_endpoints_after_non_rate_limit_failure(monkeypatch) -> None:
+    client = GeckoTerminalClient(min_request_interval=0, discovery_pages=1)
+    calls = []
+
+    def fake_get(path: str):
+        calls.append(path)
+        if path.endswith("new_pools?page=1"):
+            raise DexMarketDataError("temporary discovery failure")
+        return {"data": [_pool_row()]}
+
+    monkeypatch.setattr(client, "_get", fake_get)
+
+    snapshots = client.discover()
+
+    assert len(snapshots) == 1
+    assert calls == [
+        "/networks/solana/new_pools?page=1",
+        "/networks/solana/pools?page=1",
+        "/networks/solana/trending_pools?page=1",
+    ]
+
+
+def test_dexscreener_pair_parser_preserves_pool_metadata() -> None:
+    snapshot = DexScreenerClient._parse_pair(
+        {
+            "chainId": "solana",
+            "dexId": "orca",
+            "url": "https://dexscreener.com/solana/pool",
+            "pairAddress": "pool",
+            "baseToken": {"address": "base", "symbol": "BASE"},
+            "quoteToken": {"address": "quote", "symbol": "USDC"},
+            "priceNative": "2.5",
+            "priceUsd": "5.0",
+            "txns": {"h24": {"buys": 4, "sells": 3}},
+            "volume": {"h24": 123.0},
+            "liquidity": {"usd": 456.0},
+            "pairCreatedAt": 1763942400000,
+        }
+    )
+
+    assert snapshot is not None
+    assert snapshot.market_id == "solana:orca-whirlpool:pool"
+    assert snapshot.quote_price_usd == 2.0
+    assert snapshot.liquidity_usd == 456.0
+    assert snapshot.volume_24h_usd == 123.0
+    assert snapshot.source == "dexscreener"
+
+
+def test_native_pool_decoders_extract_protocol_state_fields() -> None:
+    mint_a = bytes(range(1, 33))
+    mint_b = bytes(range(33, 65))
+    vault_a = bytes(range(65, 97))
+    vault_b = bytes(range(97, 129))
+
+    raydium = bytearray(333)
+    raydium[:8] = _anchor_discriminator("PoolState")
+    raydium[72:104] = vault_a
+    raydium[104:136] = vault_b
+    raydium[168:200] = mint_a
+    raydium[200:232] = mint_b
+    raydium[331] = 6
+    raydium[332] = 9
+    decoded = _decode_onchain_pool("raydium-cpmm", bytes(raydium))
+
+    assert decoded is not None
+    assert decoded.mint_a == _base58_encode(mint_a)
+    assert decoded.vault_b == _base58_encode(vault_b)
+    assert decoded.decimals_a == 6
+    assert decoded.decimals_b == 9
+
+    raydium_clmm = bytearray(273)
+    raydium_clmm[:8] = _anchor_discriminator("PoolState")
+    raydium_clmm[73:105] = mint_a
+    raydium_clmm[105:137] = mint_b
+    raydium_clmm[137:169] = vault_a
+    raydium_clmm[169:201] = vault_b
+    raydium_clmm[233] = 6
+    raydium_clmm[234] = 9
+    raydium_clmm[253:269] = (2**64).to_bytes(16, "little")
+    decoded = _decode_onchain_pool("raydium-clmm", bytes(raydium_clmm))
+
+    assert decoded is not None
+    assert decoded.sqrt_price_x64 == 2**64
+    assert decoded.decimals_a == 6
+    assert decoded.decimals_b == 9
+
+    whirlpool = bytearray(245)
+    whirlpool[:8] = _anchor_discriminator("Whirlpool")
+    whirlpool[41:43] = (64).to_bytes(2, "little")
+    whirlpool[43:45] = (64).to_bytes(2, "little")
+    whirlpool[45:47] = (1234).to_bytes(2, "little")
+    whirlpool[65:81] = (2**64).to_bytes(16, "little")
+    whirlpool[101:133] = mint_a
+    whirlpool[181:213] = mint_b
+    decoded = _decode_onchain_pool("orca-whirlpool", bytes(whirlpool))
+
+    assert decoded is not None
+    assert decoded.sqrt_price_x64 == 2**64
+    assert decoded.mint_b == _base58_encode(mint_b)
+    assert decoded.pool_fee_bps == 12.34
+
+    whirlpool[43:45] = (128).to_bytes(2, "little")
+    decoded = _decode_onchain_pool("orca-whirlpool", bytes(whirlpool))
+    assert decoded is not None
+    assert decoded.pool_fee_bps is None
+
+    pumpswap = bytearray(261)
+    pumpswap[:8] = _anchor_discriminator("Pool")
+    pumpswap[11:43] = mint_a
+    pumpswap[43:75] = mint_a
+    pumpswap[75:107] = mint_b
+    pumpswap[139:171] = vault_a
+    pumpswap[171:203] = vault_b
+    pumpswap[211:243] = mint_b
+    pumpswap[245:261] = (-123).to_bytes(16, "little", signed=True)
+    decoded = _decode_onchain_pool("pumpswap", bytes(pumpswap))
+
+    assert decoded is not None
+    assert decoded.creator == _base58_encode(mint_a)
+    assert decoded.coin_creator == _base58_encode(mint_b)
+    assert decoded.virtual_quote_reserves == -123
+
+    bonding_curve = bytearray(125)
+    bonding_curve[:8] = _anchor_discriminator("BondingCurve")
+    bonding_curve[8:16] = (1_000).to_bytes(8, "little")
+    bonding_curve[16:24] = (10).to_bytes(8, "little")
+    decoded = _decode_onchain_pool("pump-fun", bytes(bonding_curve))
+
+    assert decoded is not None
+    assert decoded.mint_a == ""
+    assert decoded.virtual_token_reserves == 1_000
+    assert decoded.virtual_quote_reserves == 10
+    assert decoded.curve_quote_mint == WRAPPED_SOL_MINT
+
+
+def test_meteora_dlmm_fee_uses_live_volatility_state_and_time_decay() -> None:
+    data = bytearray(216)
+    data[:8] = _anchor_discriminator("LbPair")
+    data[8:10] = (100).to_bytes(2, "little")  # base factor
+    data[10:12] = (10).to_bytes(2, "little")  # filter period
+    data[12:14] = (100).to_bytes(2, "little")  # decay period
+    data[14:16] = (5_000).to_bytes(2, "little")  # 50% reduction
+    data[16:20] = (1_000_000).to_bytes(4, "little")  # variable fee control
+    data[20:24] = (100_000).to_bytes(4, "little")  # volatility cap
+    data[40:44] = (1_000).to_bytes(4, "little")  # volatility accumulator
+    data[44:48] = (1_000).to_bytes(4, "little")  # volatility reference
+    data[48:52] = (77).to_bytes(4, "little", signed=True)  # index reference
+    data[56:64] = (1_000).to_bytes(8, "little", signed=True)  # last update
+    data[76:80] = (77).to_bytes(4, "little", signed=True)  # active bin
+    data[80:82] = (10).to_bytes(2, "little")  # bin step
+
+    assert ONCHAIN_DISCOVERY_SLICES["meteora-dlmm"] == (8, 208, 216)
+    fresh = _decode_onchain_pool(
+        "meteora-dlmm", bytes(data), pd.Timestamp(1_005, unit="s", tz="UTC")
+    )
+    decayed = _decode_onchain_pool(
+        "meteora-dlmm", bytes(data), pd.Timestamp(1_015, unit="s", tz="UTC")
+    )
+    expired = _decode_onchain_pool(
+        "meteora-dlmm", bytes(data), pd.Timestamp(1_100, unit="s", tz="UTC")
+    )
+
+    assert fresh is not None and decayed is not None and expired is not None
+    assert fresh.pool_fee_bps == 0.11
+    assert decayed.pool_fee_bps == 0.1025
+    assert expired.pool_fee_bps == 0.1
+
+
+def test_meteora_dlmm_fee_rejects_future_or_malformed_pool_state() -> None:
+    data = bytearray(216)
+    data[:8] = _anchor_discriminator("LbPair")
+    data[80:82] = (10).to_bytes(2, "little")
+    data[56:64] = (2_000).to_bytes(8, "little", signed=True)
+
+    future_state = _decode_onchain_pool(
+        "meteora-dlmm", bytes(data), pd.Timestamp(1_000, unit="s", tz="UTC")
+    )
+    assert future_state is not None
+    assert future_state.pool_fee_bps is None
+    assert _decode_onchain_pool("meteora-dlmm", bytes(data[:215])) is None
+
+
+def test_native_spot_price_converts_raw_units_using_mint_decimals() -> None:
+    monitor = SolanaDexMarketMonitor()
+    market = DexMarketSnapshot(
+        "solana:raydium:pool",
+        "solana",
+        "raydium",
+        "pool",
+        "mint-a",
+        "mint-b",
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+    state = OnchainPoolState(
+        "raydium-cpmm",
+        "mint-a",
+        "mint-b",
+        "vault-a",
+        "vault-b",
+        decimals_a=6,
+        decimals_b=9,
+    )
+    monitor._vault_amounts = {"vault-a": 1_000_000, "vault-b": 2_000_000_000}
+
+    assert monitor._spot_price(market, state) == 2.0
+
+
+def _seed_executable_route_monitor(*, stale: bool = False, missing_fee: bool = False):
+    monitor = SolanaDexMarketMonitor()
+    now = pd.Timestamp.now(tz="UTC")
+    monitor._network_fee_estimator = lambda compute_units: NetworkFeeEstimate(
+        5_000, 1_000, compute_units, 1, 100.0, now, "fixture"
+    )
+    sol_mint = "So11111111111111111111111111111111111111112"
+    token_mints = (USDC_MINT, "token-mint", sol_mint)
+    decimals = {USDC_MINT: 6, "token-mint": 6, sol_mint: 9}
+    monitor._mint_decimals.update(decimals)
+    monitor._mint_programs.update({mint: SPL_TOKEN_PROGRAM_ID for mint in token_mints})
+    pool_rows = (
+        (
+            "pool-usdc-token",
+            "raydium-cpmm",
+            USDC_MINT,
+            "token-mint",
+            200_000_000_000,
+            200_000_000_000,
+        ),
+        (
+            "pool-token-sol",
+            "pumpswap",
+            "token-mint",
+            sol_mint,
+            200_000_000_000,
+            300_000_000_000_000,
+        ),
+        (
+            "pool-sol-usdc",
+            "raydium-cpmm",
+            sol_mint,
+            USDC_MINT,
+            300_000_000_000_000,
+            210_000_000_000,
+        ),
+    )
+    for index, (address, dex_id, mint_a, mint_b, reserve_a, reserve_b) in enumerate(pool_rows):
+        vault_a, vault_b = f"{address}-a", f"{address}-b"
+        monitor._account_roles[vault_a] = ("vault", address)
+        monitor._account_roles[vault_b] = ("vault", address)
+        monitor._pool_states[address] = OnchainPoolState(
+            dex_id,
+            mint_a,
+            mint_b,
+            vault_a,
+            vault_b,
+            decimals[mint_a],
+            decimals[mint_b],
+        )
+        monitor._vault_raw_amounts[vault_a] = reserve_a
+        monitor._vault_raw_amounts[vault_b] = reserve_b
+        monitor._vault_slots[vault_a] = 100 + index
+        monitor._vault_slots[vault_b] = 100 + index
+        vault_time = now - pd.Timedelta(seconds=10) if stale else now
+        monitor._vault_updated_at[vault_a] = vault_time
+        monitor._vault_updated_at[vault_b] = vault_time
+        monitor.markets[f"solana:{dex_id}:{address}"] = DexMarketSnapshot(
+            f"solana:{dex_id}:{address}",
+            "solana",
+            dex_id,
+            address,
+            mint_a,
+            mint_b,
+            mint_a[:8],
+            mint_b[:8],
+            1.0,
+            1.0,
+            1.0,
+            100_000.0,
+            1_000.0,
+            1,
+            1,
+            None if missing_fee else 30.0,
+            None,
+            now,
+            "solana-account-notification",
+        )
+        if dex_id == "pumpswap" and not missing_fee:
+            monitor._pumpswap_fee_components_by_pool[address] = {
+                "lp": 20,
+                "protocol": 5,
+                "creator": 0,
+            }
+    return monitor
+
+
+def test_exact_input_cycle_quotes_rank_three_hops_at_all_usdc_sizes() -> None:
+    monitor = _seed_executable_route_monitor()
+
+    monitor._refresh_route_opportunities()
+    opportunities = monitor.route_opportunities_snapshot()
+
+    assert opportunities
+    assert all(row["all_in_available"] for row in opportunities)
+    assert all(row["best_size_raw"] is not None for row in opportunities)
+    assert all(row["network_fee_usd"] > 0 for row in opportunities)
+    assert all(
+        {sample["amount_in_raw"] for sample in row["sample_quotes"]} == set(USDC_INPUT_AMOUNTS)
+        for row in opportunities
+    )
+    assert all(
+        len(sample["legs"]) == 3
+        for row in opportunities
+        for sample in row["sample_quotes"]
+        if sample["available"]
+    )
+    assert all(
+        leg["pool_fee_raw"] > 0
+        for row in opportunities
+        for sample in row["sample_quotes"]
+        for leg in sample.get("legs", [])
+    )
+    assert all(row["network_costs_excluded"] is False for row in opportunities)
+
+
+def test_exact_route_quotes_skip_stale_or_fee_unknown_pool_state() -> None:
+    stale_monitor = _seed_executable_route_monitor(stale=True)
+    stale_monitor._refresh_route_opportunities()
+    assert stale_monitor.route_opportunities_snapshot() == []
+
+    unknown_fee_monitor = _seed_executable_route_monitor(missing_fee=True)
+    unknown_fee_monitor._refresh_route_opportunities()
+    unknown_fee_routes = unknown_fee_monitor.route_opportunities_snapshot()
+    assert unknown_fee_routes
+    assert all(not row["all_in_available"] for row in unknown_fee_routes)
+    assert all("fee is unknown" in row["all_in_unavailable_reason"] for row in unknown_fee_routes)
+
+
+def test_account_reserve_updates_recompute_route_opportunity() -> None:
+    monitor = _seed_executable_route_monitor()
+    monitor._refresh_route_opportunities()
+    before = next(row for row in monitor.route_opportunities_snapshot() if row["all_in_available"])
+    before_sample = next(
+        sample for sample in before["sample_quotes"] if sample["amount_in"] == 10.0
+    )
+
+    asyncio.run(
+        monitor._account_update(
+            "pool-usdc-token-a",
+            100,
+            {"parsed": {"info": {"tokenAmount": {"amount": "150000000000"}}}},
+        )
+    )
+
+    after = next(
+        row
+        for row in monitor.route_opportunities_snapshot()
+        if row["route_id"] == before["route_id"]
+    )
+    after_sample = next(sample for sample in after["sample_quotes"] if sample["amount_in"] == 10.0)
+    assert after_sample["amount_out_before_network"] != before_sample["amount_out_before_network"]
+
+
+def test_token_account_raw_amount_parser_preserves_integer_precision() -> None:
+    amount = 9_007_199_254_740_993
+
+    parsed = SolanaDexMarketMonitor._parsed_token_raw_amount(
+        {"data": {"parsed": {"info": {"tokenAmount": {"amount": str(amount)}}}}}
+    )
+
+    assert parsed == amount

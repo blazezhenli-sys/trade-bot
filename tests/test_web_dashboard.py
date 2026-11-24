@@ -1,0 +1,334 @@
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from quant_research.crypto_data import CryptoQuoteSnapshot
+from quant_research.dex_market_data import DexMarketSnapshot
+from quant_research.web_dashboard import (
+    _DashboardState,
+    _dex_discrepancy_rows,
+    _dex_opportunity_rows,
+    _opportunity_rows,
+)
+
+
+def _quote(timestamp: pd.Timestamp, received_at: pd.Timestamp) -> CryptoQuoteSnapshot:
+    return CryptoQuoteSnapshot(
+        "binance",
+        "BTC/USDT",
+        timestamp,
+        100.0,
+        101.0,
+        1.0,
+        1.0,
+        "USDT",
+        received_at,
+    )
+
+
+def test_opportunity_uses_connected_quiet_quote() -> None:
+    received_at = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=2)
+    rows = _opportunity_rows(
+        [_quote(pd.NaT, received_at)],
+        {"binance": 0.001},
+        connected_quotes={("binance", "BTC/USDT")},
+    )
+
+    assert rows[0]["fresh"] is False
+    assert rows[0]["usable"] is True
+
+
+def test_dashboard_fresh_count_uses_local_receipt_time() -> None:
+    state = _DashboardState()
+    now = pd.Timestamp.now(tz="UTC")
+    payload = state._payload(
+        [_quote(pd.NaT, now)],
+        [],
+        "memory-fallback",
+    )
+
+    assert payload["fresh_quote_count"] == 1
+
+
+def test_dashboard_keeps_dex_markets_separate_from_cex_opportunities() -> None:
+    state = _DashboardState()
+    now = pd.Timestamp.now(tz="UTC")
+    payload = state._payload([_quote(pd.NaT, now)], [], "memory-fallback")
+
+    assert payload["dex_markets"] == []
+    assert payload["dex_discrepancies"] == []
+    assert payload["dex_opportunities"] == []
+    assert payload["dex"]["health"]["configured"] is True
+    assert payload["opportunities"][0]["market_type"] == "centralized"
+
+
+def test_dex_discrepancies_use_mint_identity_and_cex_midpoint() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    sol_mint = "So11111111111111111111111111111111111111112"
+    markets = [
+        DexMarketSnapshot(
+            "solana:raydium:a",
+            "solana",
+            "raydium",
+            "pool-a",
+            sol_mint,
+            "usdc",
+            "SOL",
+            "USDC",
+            100.0,
+            1.0,
+            1.0,
+            1000.0,
+            5000.0,
+            10,
+            8,
+            None,
+            None,
+            now,
+            "geckoterminal",
+        ),
+        DexMarketSnapshot(
+            "solana:orca:b",
+            "solana",
+            "orca",
+            "pool-b",
+            sol_mint,
+            "usdc",
+            "SOL",
+            "USDC",
+            102.0,
+            1.0,
+            1.0,
+            900.0,
+            4000.0,
+            8,
+            7,
+            None,
+            None,
+            now,
+            "geckoterminal",
+        ),
+    ]
+    cex = [CryptoQuoteSnapshot("binance", "SOL/USDT", now, 101.0, 103.0, 1, 1, "USDT", now)]
+
+    rows = _dex_discrepancy_rows(markets, cex)
+
+    assert len(rows) == 4
+    assert {row["base_mint"] for row in rows} == {sol_mint, "usdc"}
+    assert {row["comparison"] for row in rows} == {
+        "pool vs centralized midpoint",
+        "dex-pool median",
+    }
+    assert {row["comparison"] for row in rows if row["base_mint"] == sol_mint} == {
+        "pool vs centralized midpoint"
+    }
+
+
+def test_dex_payload_uses_backend_exact_route_opportunities() -> None:
+    route = {
+        "route_id": "pool-a>pool-b",
+        "amount_in": 10.0,
+        "amount_out": 10.2,
+        "profit": 0.2,
+        "return_bps": 200.0,
+        "legs": [{"pool_address": "pool-a"}, {"pool_address": "pool-b"}],
+        "network_costs_excluded": True,
+    }
+    monitor = SimpleNamespace(
+        snapshot=lambda: ([], {}),
+        route_opportunities_snapshot=lambda: [route],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    assert payload["opportunities"] == [route]
+    assert payload["health"]["executable_route_opportunities"] == 1
+
+
+def test_dex_payload_includes_fee_aware_indicative_routes() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    markets = [
+        DexMarketSnapshot(
+            "solana:raydium:a",
+            "solana",
+            "raydium",
+            "pool-a",
+            "token",
+            "usdc",
+            "TOKEN",
+            "USDC",
+            100.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            30.0,
+            None,
+            now,
+            "geckoterminal",
+            pool_fee_source="geckoterminal",
+        ),
+        DexMarketSnapshot(
+            "solana:pumpswap:b",
+            "solana",
+            "pumpswap",
+            "pool-b",
+            "token",
+            "usdc",
+            "TOKEN",
+            "USDC",
+            102.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            20.0,
+            None,
+            now,
+            "solana-account-notification",
+            pool_fee_source="pumpswap-global-config",
+        ),
+    ]
+    monitor = SimpleNamespace(
+        snapshot=lambda: (markets, {}),
+        route_opportunities_snapshot=lambda: [],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    assert len(payload["indicative_opportunities"]) == 1
+    assert payload["health"]["indicative_price_gap_routes"] == 1
+    assert payload["health"]["pool_fee_known"] == 2
+    assert payload["health"]["pool_fee_reported"] == 1
+    assert payload["health"]["pool_fee_protocol_decoded"] == 1
+
+
+def test_indicative_route_applies_both_known_pool_fees() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    markets = [
+        DexMarketSnapshot(
+            "solana:raydium:a",
+            "solana",
+            "raydium",
+            "pool-a",
+            "token",
+            "usdc",
+            "TOKEN",
+            "USDC",
+            100.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            30.0,
+            None,
+            now,
+            "geckoterminal",
+            pool_fee_source="geckoterminal",
+        ),
+        DexMarketSnapshot(
+            "solana:pumpswap:b",
+            "solana",
+            "pumpswap",
+            "pool-b",
+            "token",
+            "usdc",
+            "TOKEN",
+            "USDC",
+            102.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            20.0,
+            None,
+            now,
+            "solana-account-notification",
+            pool_fee_source="pumpswap-global-config",
+        ),
+    ]
+
+    rows = _dex_opportunity_rows(markets)
+
+    assert len(rows) == 1
+    row = rows[0]
+    expected = ((102.0 / 100.0) * (1 - 0.003) * (1 - 0.002) - 1) * 100
+    assert row["indicative_net_spread_pct"] == pytest.approx(expected)
+    assert row["fee_data_complete"] is True
+    assert row["buy_fee_source"] == "geckoterminal"
+    assert row["sell_fee_source"] == "pumpswap-global-config"
+
+
+def test_indicative_route_keeps_gross_only_when_fee_is_unknown() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    markets = [
+        DexMarketSnapshot(
+            "solana:raydium:a",
+            "solana",
+            "raydium",
+            "pool-a",
+            "token",
+            "usdc",
+            "TOKEN",
+            "USDC",
+            100.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "dexscreener",
+        ),
+        DexMarketSnapshot(
+            "solana:pumpswap:b",
+            "solana",
+            "pumpswap",
+            "pool-b",
+            "token",
+            "usdc",
+            "TOKEN",
+            "USDC",
+            102.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            20.0,
+            None,
+            now,
+            "geckoterminal",
+            pool_fee_source="geckoterminal",
+        ),
+    ]
+
+    rows = _dex_opportunity_rows(markets)
+
+    assert len(rows) == 1
+    assert rows[0]["indicative_net_spread_pct"] is None
+    assert rows[0]["fee_data_complete"] is False
+    assert rows[0]["confidence"] == "low"

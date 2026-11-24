@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Crypto Market Explorer</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b1020;
+        --panel: #121a2d;
+        --panel-2: #18223a;
+        --line: #2b3857;
+        --text: #eef3ff;
+        --muted: #9aa9c7;
+        --green: #38d39f;
+        --red: #ff7182;
+        --blue: #77a8ff;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: radial-gradient(circle at 20% 0%, #172342 0, var(--bg) 42%); color: var(--text); }
+      button, select, input { font: inherit; }
+      button { cursor: pointer; }
+      .page { width: min(1480px, calc(100% - 36px)); margin: 0 auto; padding: 28px 0 56px; }
+      .topbar { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; margin-bottom: 24px; }
+      h1 { margin: 0; font-size: clamp(26px, 4vw, 42px); letter-spacing: -0.04em; }
+      h2 { margin: 0; font-size: 19px; }
+      p { color: var(--muted); line-height: 1.55; }
+      .eyebrow { margin: 0 0 7px; color: var(--blue); font-size: 12px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
+      .connection { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: #66738d; box-shadow: 0 0 0 4px #66738d22; }
+      .dot.live { background: var(--green); box-shadow: 0 0 0 4px #38d39f22; }
+      .dot.error { background: var(--red); box-shadow: 0 0 0 4px #ff718222; }
+      .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+      .tab { border: 1px solid var(--line); border-radius: 9px; background: transparent; color: var(--muted); padding: 10px 15px; }
+      .tab.active, .tab:hover { background: var(--panel-2); border-color: #48649a; color: var(--text); }
+      .panel { border: 1px solid var(--line); border-radius: 14px; background: #10182aee; box-shadow: 0 18px 55px #0000001f; }
+      .panel-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; padding: 20px 22px 14px; }
+      .panel-head p { max-width: 770px; margin: 8px 0 0; font-size: 14px; }
+      .metrics { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)); gap: 10px; padding: 0 22px 18px; }
+      .metric { border: 1px solid var(--line); border-radius: 10px; background: #18223a88; padding: 13px 14px; }
+      .metric-label { color: var(--muted); font-size: 12px; }
+      .metric-value { margin-top: 4px; font-size: 23px; font-weight: 700; letter-spacing: -.03em; }
+      .notice { margin: 0 22px 16px; border-left: 3px solid var(--blue); background: #77a8ff0d; color: #c9d8f7; padding: 11px 13px; font-size: 13px; line-height: 1.5; }
+      .chart-shell { margin: 0 22px 20px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+      .chart-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 12px 14px; background: var(--panel-2); border-bottom: 1px solid var(--line); }
+      .toolbar-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+      .search, .toolbar-control { width: 190px; border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; background: #0c1426; color: var(--text); }
+      .toolbar-control.small { width: 105px; }
+      .check-control { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+      .chart { max-height: 650px; overflow: auto; padding: 12px; }
+      .coin-card { margin-bottom: 8px; border: 1px solid var(--line); border-radius: 9px; background: #151f35aa; overflow: hidden; }
+      .coin-card[open] { border-color: #48649a; }
+      .coin-summary { display: grid; grid-template-columns: minmax(180px, 1.5fr) 145px 145px 90px 24px; gap: 12px; align-items: center; padding: 12px 13px; cursor: pointer; list-style: none; }
+      .coin-summary::-webkit-details-marker { display: none; }
+      .coin-name { min-width: 0; font-weight: 750; }
+      .coin-name small { display: block; overflow: hidden; margin-top: 3px; color: var(--muted); font-size: 11px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+      .summary-value { font-variant-numeric: tabular-nums; text-align: right; }
+      .summary-value strong { display: block; font-size: 15px; }
+      .summary-value small { color: var(--muted); font-size: 10px; }
+      .summary-value.positive strong { color: var(--green); }
+      .summary-value.negative strong { color: var(--red); }
+      .fresh-badge { color: var(--green); font-size: 11px; text-align: center; }
+      .fresh-badge.stale { color: var(--muted); }
+      .coin-chevron { color: var(--muted); text-align: center; }
+      .coin-details { border-top: 1px solid var(--line); padding: 8px 12px 12px; }
+      .pair-group { margin-bottom: 18px; }
+      .pair-title { color: var(--text); font-size: 14px; font-weight: 750; padding: 4px 5px 7px; }
+      .pair-header, .market-row { display: grid; grid-template-columns: 185px minmax(120px, 1fr) 75px minmax(120px, 1fr) 82px; gap: 9px; align-items: center; }
+      .pair-header { color: var(--muted); font-size: 11px; padding: 0 5px 5px; }
+      .market-row { min-height: 38px; padding: 5px; border-top: 1px solid #24304a; font-size: 12px; }
+      .market-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .market-name small { display: block; overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+      .track { position: relative; height: 16px; overflow: hidden; border-radius: 5px; background: #26324b; }
+      .track::after { position: absolute; top: 0; bottom: 0; left: 50%; z-index: 1; width: 1px; background: #d7e2ff88; content: ""; }
+      .bar { position: absolute; top: 0; z-index: 0; height: 100%; border-radius: 5px; transition: width .2s ease, left .2s ease; }
+      .bar.positive { background: var(--green); }
+      .bar.negative { background: var(--red); }
+      .bar.na { width: 0 !important; }
+      .value { color: var(--text); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+      .muted { color: var(--muted); }
+      .errors { margin: 0 22px 20px; border-top: 1px solid var(--line); padding-top: 12px; }
+      .diagnostics { margin: 0 22px 20px; border-top: 1px solid var(--line); padding-top: 12px; }
+      .diagnostics-body { margin-top: 10px; overflow-x: auto; }
+      .diagnostics-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+      .diagnostics-table th, .diagnostics-table td { border-bottom: 1px solid var(--line); padding: 8px 7px; text-align: right; white-space: nowrap; }
+      .diagnostics-table th:first-child, .diagnostics-table td:first-child { text-align: left; }
+      .diagnostics-table th { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; }
+      summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+      .error-list { margin: 10px 0 0; color: #ffb8c0; font-size: 12px; line-height: 1.6; max-height: 180px; overflow: auto; }
+      .history-controls { display: grid; grid-template-columns: 1.2fr .8fr 1fr 1fr auto; gap: 10px; align-items: end; padding: 0 22px 18px; }
+      label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; }
+      select, input[type="date"] { width: 100%; border: 1px solid var(--line); border-radius: 7px; background: #0c1426; color: var(--text); padding: 9px 10px; }
+      .primary { border: 1px solid #5b8ee9; border-radius: 8px; background: #3468bd; color: white; padding: 9px 15px; }
+      .primary:hover { background: #447ad1; }
+      .market-picker { margin: 0 22px 18px; border-top: 1px solid var(--line); padding-top: 15px; }
+      .market-picker summary { margin-bottom: 12px; }
+      .market-checks { display: flex; flex-wrap: wrap; gap: 8px 15px; }
+      .market-checks label { display: flex; align-items: center; gap: 6px; color: var(--text); }
+      .history-chart { margin: 0 22px 18px; min-height: 380px; border: 1px solid var(--line); border-radius: 10px; background: #0c1426; padding: 10px; }
+      .history-chart svg { display: block; width: 100%; height: 360px; }
+      .history-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 10px 4px 0; color: var(--muted); font-size: 12px; }
+      .legend-dot { display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 50%; }
+      .history-table { margin: 0 22px 20px; width: calc(100% - 44px); border-collapse: collapse; font-size: 13px; }
+      .history-table th, .history-table td { border-bottom: 1px solid var(--line); padding: 9px 8px; text-align: left; }
+      .history-table th { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; }
+      .empty { color: var(--muted); padding: 55px 15px; text-align: center; }
+      .dex-panel { margin: 0 22px 20px; border: 1px solid #34527e; border-radius: 10px; background: #101b31; overflow: hidden; }
+      .dex-panel-head { padding: 13px 14px; border-bottom: 1px solid var(--line); }
+      .dex-panel-head h3 { margin: 0; font-size: 14px; }
+      .dex-panel-head p { margin: 5px 0 0; font-size: 12px; }
+      .dex-summary { padding: 10px 14px; color: var(--muted); font-size: 12px; }
+      .dex-stat-grid { display: grid; grid-template-columns: repeat(6, minmax(110px, 1fr)); gap: 8px; }
+      .dex-stat { border: 1px solid var(--line); border-radius: 8px; background: #18223a66; padding: 8px 10px; }
+      .dex-stat strong { display: block; color: var(--text); font-size: 16px; font-variant-numeric: tabular-nums; }
+      .dex-stat small { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; }
+      .dex-source-line { margin-top: 9px; line-height: 1.5; }
+      .dex-source-line strong { color: #c9d8f7; }
+      .dex-warning { margin-top: 7px; color: #ffcf88; line-height: 1.45; }
+      .dex-opportunities { margin: 0 14px 14px; border: 1px solid #356b62; border-radius: 9px; background: #102a2b88; overflow: hidden; }
+      .dex-opportunities-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; padding: 11px 12px; border-bottom: 1px solid var(--line); }
+      .dex-opportunities-head strong { color: var(--text); font-size: 13px; }
+      .dex-opportunities-head span { color: var(--muted); font-size: 11px; }
+      .dex-opportunity-list { display: grid; }
+      .dex-opportunity-row { display: grid; grid-template-columns: minmax(230px, 1.7fr) repeat(4, minmax(100px, .65fr)); gap: 12px; align-items: center; padding: 10px 12px; border-top: 1px solid #243d49; font-size: 12px; }
+      .dex-opportunity-row:first-child { border-top: 0; }
+      .dex-opportunity-route { min-width: 0; }
+      .dex-opportunity-route strong { display: block; color: var(--text); font-size: 13px; }
+      .dex-opportunity-route small { display: block; margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; line-height: 1.5; }
+      .dex-route-badge { display: inline-block; margin-left: 6px; border: 1px solid #bd7f42; border-radius: 999px; padding: 1px 5px; color: #ffcf88; font-size: 9px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; vertical-align: 2px; }
+      .dex-opportunity-metric { min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
+      .dex-opportunity-metric strong { display: block; color: var(--text); }
+      .dex-opportunity-metric small { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
+      .dex-opportunity-metric.positive strong { color: var(--green); }
+      .dex-opportunity-metric.warning strong { color: #ffcf88; }
+      .dex-groups { display: grid; gap: 10px; padding: 0 14px 14px; }
+      .dex-coin-card { border: 1px solid var(--line); border-radius: 10px; background: #141f35aa; overflow: hidden; }
+      .dex-coin-card[open] { border-color: #48649a; }
+      .dex-coin-head { display: grid; grid-template-columns: minmax(180px, 1.5fr) repeat(6, minmax(90px, 1fr)) 22px; gap: 10px; align-items: center; padding: 11px 12px; cursor: pointer; list-style: none; }
+      .dex-coin-head::-webkit-details-marker { display: none; }
+      .dex-coin-name { min-width: 0; }
+      .dex-coin-name strong { display: block; font-size: 14px; }
+      .dex-coin-name small, .dex-coin-stat small { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dex-coin-stat { min-width: 0; font-variant-numeric: tabular-nums; text-align: right; }
+      .dex-coin-stat strong { display: block; font-size: 13px; }
+      .dex-coin-stat small { text-transform: uppercase; }
+      .dex-coin-chevron { color: var(--muted); text-align: center; }
+      .dex-pools { border-top: 1px solid var(--line); overflow-x: auto; }
+      .dex-pool-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+      .dex-pool-table th, .dex-pool-table td { border-top: 1px solid #24304a; padding: 8px 10px; text-align: right; white-space: nowrap; }
+      .dex-pool-table th:first-child, .dex-pool-table td:first-child { text-align: left; }
+      .dex-pool-table th { background: #16233d; color: var(--muted); font-size: 10px; text-transform: uppercase; }
+      .dex-pool-table tbody tr:hover { background: #1b2a47; }
+      .dex-pool-table small { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; }
+      .dex-pool-table .pool-cell { text-align: left; }
+      .dex-pool-table .number-cell { font-variant-numeric: tabular-nums; }
+      .dex-discrepancy-list { display: grid; gap: 5px; margin-top: 5px; }
+      .dex-discrepancy-row { display: flex; flex-wrap: wrap; gap: 5px 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+      .dex-discrepancy-row strong { color: var(--text); }
+      .dex-positive { color: var(--green); }
+      .dex-negative { color: var(--red); }
+      @media (max-width: 850px) {
+        .page { width: min(100% - 20px, 1480px); padding-top: 18px; }
+        .topbar, .panel-head { display: block; }
+        .connection { margin-top: 12px; }
+        .metrics { grid-template-columns: repeat(2, minmax(120px, 1fr)); padding-left: 14px; padding-right: 14px; }
+        .notice, .chart-shell, .dex-panel, .errors, .diagnostics, .market-picker, .history-chart, .history-table { margin-left: 14px; margin-right: 14px; width: calc(100% - 28px); }
+        .history-controls { grid-template-columns: 1fr 1fr; padding-left: 14px; padding-right: 14px; }
+        .dex-stat-grid { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
+        .dex-opportunity-row { grid-template-columns: minmax(190px, 1.5fr) repeat(2, minmax(95px, 1fr)); }
+        .dex-opportunity-row .dex-opportunity-metric:nth-of-type(n+4) { display: none; }
+        .dex-coin-head { grid-template-columns: minmax(150px, 1.5fr) repeat(3, minmax(80px, 1fr)) 22px; }
+        .dex-coin-head .dex-coin-stat:nth-of-type(n+5) { display: none; }
+        .chart-toolbar { display: block; }
+        .toolbar-controls { justify-content: flex-start; margin-top: 10px; }
+        .search { width: 100%; }
+        .coin-summary { grid-template-columns: minmax(130px, 1fr) 95px 95px 55px 18px; gap: 7px; padding: 10px 8px; }
+        .pair-header, .market-row { grid-template-columns: 125px minmax(90px, 1fr) 64px minmax(90px, 1fr) 70px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Public crypto research</p>
+          <h1>Crypto Market Explorer</h1>
+          <p>Watch cross-market price differences live, then inspect real exchange candles over time. This is read-only research—there is no trading or brokerage connection.</p>
+        </div>
+        <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-text">Starting data feed…</span></div>
+      </header>
+
+      <nav class="tabs" aria-label="Dashboard views">
+        <button class="tab active" data-view="live">Live DEX markets</button>
+        <button class="tab" data-view="history" data-centralized-only hidden>Historical prices</button>
+      </nav>
+
+      <section id="live-view" class="panel">
+        <div class="panel-head">
+          <div data-centralized-only hidden>
+            <h2>Live executable edge</h2>
+          <p>Each coin must be available on at least two markets. The best current sell market becomes the baseline, and every other row asks: “If I buy on this market and sell at the best sell market, is there anything left after fees?”</p>
+          </div>
+        </div>
+        <div class="metrics" data-centralized-only hidden>
+          <div class="metric"><div class="metric-label">Markets reporting</div><div id="market-count" class="metric-value">—</div></div>
+          <div class="metric"><div class="metric-label">Coin pairs reporting</div><div id="pair-count" class="metric-value">—</div></div>
+          <div class="metric"><div class="metric-label">Recently updated (&lt;30s)</div><div id="fresh-count" class="metric-value">—</div></div>
+          <div class="metric"><div class="metric-label">After-fee positives</div><div id="positive-count" class="metric-value">—</div></div>
+        </div>
+        <div class="notice" data-centralized-only hidden><strong>How to read it:</strong> bars start at the center line. Green extending right means a potential positive edge; red extending left means fees and spread consume the opportunity. Coins shown here must currently be available on at least 2 centralized markets. The separate Solana panel below shows indicative pool prices and discrepancies; it is not folded into this executable CEX bid/ask calculation. A connected feed may keep a quote unchanged when the market is quiet; the quote remains usable while its shard is connected, and its age is still shown in diagnostics. The result still excludes slippage, transfer costs, latency, and available order-book depth.</div>
+        <div class="chart-shell" data-centralized-only hidden>
+          <div class="chart-toolbar">
+            <span id="live-updated" class="muted">Waiting for first prices…</span>
+            <div class="toolbar-controls">
+              <select id="live-view-mode" class="toolbar-control" aria-label="Live pair view"><option value="top">Top opportunities</option><option value="all">All pairs</option></select>
+              <select id="market-type" class="toolbar-control" aria-label="Market type"><option value="all">All market types</option><option value="centralized">Centralized</option></select>
+              <input id="min-edge" class="toolbar-control small" type="number" step="0.01" value="0" aria-label="Minimum after-fees edge" title="Minimum after-fees edge percentage" />
+              <label class="check-control"><input id="fresh-only" type="checkbox" checked /> Connected feeds only</label>
+              <input id="coin-filter" class="search" type="search" placeholder="Search coin pair" />
+            </div>
+          </div>
+          <div id="live-chart" class="chart"><div class="empty">Connecting to exchange feeds…</div></div>
+        </div>
+        <section id="dex-section" class="dex-panel">
+          <div class="dex-panel-head"><h3>Solana DEX market visibility</h3><p>Cards are grouped by the left/base token mint; the token after <code>/</code> is the quote asset. Indicative pool prices and public market metrics are not CEX bid/ask quotes and do not imply executable arbitrage. Pool fees are shown only when reported by metadata or decoded from a supported protocol; unknown fees remain unknown. Price observations may be about a minute old because the free API is cached; chain-account updates are shown separately.</p></div>
+          <div id="dex-summary" class="dex-summary">Discovering Solana pools…</div>
+          <div id="dex-opportunities" class="dex-opportunities"></div>
+          <div id="dex-indicative-opportunities" class="dex-opportunities"></div>
+          <div id="dex-body" class="dex-groups"><div class="empty">No DEX pool observations yet.</div></div>
+          <div id="dex-discrepancies" class="dex-summary"></div>
+        </section>
+        <details id="live-errors" class="errors" data-centralized-only hidden><summary>Feed issues · recent errors</summary><div class="muted error-note">These are the last recorded per-market errors. A market may already be reconnected; use Diagnostics for live socket status.</div><div id="live-error-list" class="error-list"></div></details>
+        <details id="live-diagnostics" class="diagnostics">
+          <summary>Diagnostics — find the current bottleneck</summary>
+          <div id="diagnostics-body" class="diagnostics-body"><div class="muted">Waiting for measurements…</div></div>
+        </details>
+      </section>
+
+      <section id="history-view" class="panel" hidden>
+        <div class="panel-head"><div><h2>Historical prices</h2><p>Load real OHLCV candles from the selected exchanges. These are closing prices, not historical bid/ask quotes.</p></div></div>
+        <div class="history-controls">
+          <label>Coin pair<select id="history-symbol"></select></label>
+          <label>Candle duration<select id="history-timeframe"><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="15m">15 minutes</option><option value="30m">30 minutes</option><option value="1h" selected>1 hour</option><option value="4h">4 hours</option><option value="1d">1 day</option><option value="1w">1 week</option></select></label>
+          <label>Start date<input id="history-start" type="date" /></label>
+          <label>End date<input id="history-end" type="date" /></label>
+          <button id="load-history" class="primary">Load history</button>
+        </div>
+        <details class="market-picker" open><summary>Markets (all selected by default)</summary><div id="history-markets" class="market-checks"></div></details>
+        <div id="history-status" class="notice">Choose a coin and date range, then load history.</div>
+        <div id="history-chart" class="history-chart"><div class="empty">No historical data loaded yet.</div></div>
+        <table id="history-table" class="history-table" hidden><thead><tr><th>Market</th><th>Latest candle</th><th>Latest close</th></tr></thead><tbody></tbody></table>
+      </section>
+    </main>
+    <script>
+      const state = { config: null, opportunities: [], socket: null, historyRows: [], lastPayload: null, visibleSymbols: new Set(), visibilityObserver: null, sortOrder: [], sortKey: '', lastSortedAt: 0 };
+      const colors = ['#77a8ff', '#38d39f', '#ffb86b', '#c48bff', '#ff7182', '#52d5dd', '#f6d365', '#a6e3a1'];
+      const $ = id => document.getElementById(id);
+      const escapeHtml = value => String(value).replace(/[&<>'"]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[character]));
+      const formatPct = value => value === null || value === undefined ? 'Fee unavailable' : `${value >= 0 ? '+' : ''}${value.toFixed(3)}%`;
+      const dateString = date => date.toISOString().slice(0, 10);
+
+      function setConnection(kind, text) {
+        $('connection-dot').className = `dot ${kind || ''}`;
+        $('connection-text').textContent = text;
+      }
+
+      function renderErrors(errors) {
+        const box = $('live-errors');
+        if (!errors || !errors.length) { box.hidden = true; return; }
+        box.hidden = false;
+        $('live-error-list').innerHTML = errors.slice(0, 80).map(item => {
+          const count = item.symbols ? ` (${item.symbols} pair${item.symbols === 1 ? '' : 's'})` : '';
+          return `<div>${escapeHtml(item.exchange_id || item.market || '')}${count} ${escapeHtml(item.symbol || '')}: ${escapeHtml(item.error || '')}</div>`;
+        }).join('');
+      }
+
+      function renderDex(payload) {
+        const dex = payload.dex || {};
+        const health = dex.health || {};
+        const rows = dex.markets || payload.dex_markets || [];
+        const discrepancies = dex.discrepancies || payload.dex_discrepancies || [];
+        const opportunities = dex.opportunities || payload.dex_opportunities || [];
+        const indicativeOpportunities = dex.indicative_opportunities || payload.dex_indicative_opportunities || [];
+        const source = health.price_source || 'public API';
+        const age = value => value === null || value === undefined ? null : Math.max(0, Number(value));
+        const isoAge = value => value ? Math.max(0, (Date.now() - Date.parse(value)) / 1000) : null;
+        const ageLabel = value => value === null || value === undefined || !Number.isFinite(Number(value)) ? '—' : `${Number(value).toFixed(1)}s`;
+        const money = (value, compact = false) => {
+          const number = Number(value);
+          if (value === null || value === undefined || !Number.isFinite(number)) return '—';
+          if (compact && Math.abs(number) >= 1000) return '$' + new Intl.NumberFormat(undefined, {notation: 'compact', maximumFractionDigits: 2}).format(number);
+          if (Math.abs(number) < 0.01) return '$' + number.toPrecision(6);
+          return '$' + number.toLocaleString(undefined, {maximumFractionDigits: 6});
+        };
+        const lastApiAge = isoAge(health.last_api_success_at);
+        const apiStatus = health.last_api_success_at ? `${ageLabel(lastApiAge)} ago` : 'never';
+        const programHealth = Object.entries(health.programs || {}).map(([name, item]) => `<span>${escapeHtml(name)} <strong>${item.healthy ? 'live' : 'down'}</strong> · ${(item.updates || 0).toLocaleString()} updates</span>`).join('');
+        const feeWarning = health.last_fee_error ? `<div class="dex-warning"><strong>Fee lookup issue:</strong> ${escapeHtml(health.last_fee_error)}</div>` : '';
+        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>eligible pools (≥2 each)</small></div><div class="dex-stat"><strong>${(health.monitored_pools || 0).toLocaleString()}</strong><small>pools selected for refresh</small></div><div class="dex-stat"><strong>${(health.eligible_tokens || 0).toLocaleString()}</strong><small>eligible mints</small></div><div class="dex-stat"><strong>${(health.native_price_pools || 0).toLocaleString()}</strong><small>native-price pools</small></div><div class="dex-stat"><strong>${(health.api_successes || 0).toLocaleString()}</strong><small>successful Gecko refreshes</small></div><div class="dex-stat"><strong>${(health.onchain_price_updates || 0).toLocaleString()}</strong><small>native price updates</small></div></div><div class="dex-source-line"><strong>Filter:</strong> showing tokens on either side of at least 2 active pools · <strong>Discovery:</strong> on-chain ${health.onchain_catalog_pools || 0} observed pools · Gecko ${health.api_successes || 0}/${health.api_requests || 0} successful · DEX Screener ${health.dexscreener_successes || 0}/${health.dexscreener_requests || 0} successful · <strong>Price source:</strong> ${escapeHtml(source)} · <strong>refresh loop:</strong> every ${health.api_refresh_interval_seconds ?? '—'}s · <strong>last successful Gecko response:</strong> ${apiStatus} · <strong>API errors:</strong> ${(health.api_failures || 0).toLocaleString()} Gecko / ${(health.dexscreener_failures || 0).toLocaleString()} DEX Screener (${(health.api_rate_limits || 0).toLocaleString()} Gecko rate limits)</div><div class="dex-source-line"><strong>Pool fee coverage:</strong> ${health.pool_fee_reported || 0} reported · ${health.pool_fee_protocol_decoded || 0} protocol/config · ${health.pool_fee_unknown || 0} unknown · ${health.fee_resolution_failures || 0} lookup failures · <strong>Token-2022 transfer fees:</strong> ${health.token_2022_transfer_fee_known || 0}/${health.token_2022_mints || 0} known · <strong>all-in routes:</strong> ${health.all_in_optimized_routes || 0} optimized / ${health.all_in_unavailable_routes || 0} unavailable</div><div class="dex-source-line"><strong>Solana stream:</strong> ${(health.onchain_messages_per_second || 0).toFixed(1)}/s program notifications · ${(health.account_messages_per_second || 0).toFixed(1)}/s account notifications · max handler ${(health.onchain_processing_ms_max || 0).toFixed(1)}ms · ${health.healthy_subscriptions || 0}/${health.subscriptions || 0} pool programs · ${health.healthy_account_subscriptions || 0}/${health.account_subscriptions || 0} pool/mint/fee-config accounts healthy · bounded catalog RPC ${(health.onchain_discovery_requests || 0).toLocaleString()} requests / ${(health.onchain_discovery_failures || 0).toLocaleString()} failures</div><div class="dex-source-line"><strong>Programs:</strong> ${programHealth || 'not connected'}</div>${health.last_error ? `<div class="dex-warning"><strong>API/RPC warning:</strong> ${escapeHtml(health.last_error)}</div>` : ''}${feeWarning}`;
+        const exactQuoteProtocols = (health.protocols_with_exact_quote_adapters || []).map(escapeHtml).join(', ');
+        $('dex-summary').insertAdjacentHTML('beforeend', `<div class="dex-source-line"><strong>Exact quote coverage:</strong> ${health.pool_program_owner_resolved || 0}/${health.monitored_pools || 0} selected pool owners resolved · current quote adapters: ${exactQuoteProtocols || 'none'} · other registered DEXs remain visible as indicative price gaps until their quote state is supported.</div>`);
+        if (!rows.length && !opportunities.length && !indicativeOpportunities.length) {
+          $('dex-body').innerHTML = '<div class="empty">No DEX pool observations yet.</div>';
+          $('dex-opportunities').innerHTML = '';
+          $('dex-indicative-opportunities').innerHTML = '';
+          $('dex-discrepancies').textContent = '';
+          return;
+        }
+        const shortMint = mint => mint ? `${String(mint).slice(0, 4)}…${String(mint).slice(-4)}` : '';
+        const feeSourceLabel = source => source === 'geckoterminal' ? 'reported' : source ? 'protocol/config' : 'unknown';
+        const opportunityRows = opportunities.slice(0, 10).map(row => {
+          const displayLegs = row.legs?.length ? row.legs : (row.sample_quotes || []).find(sample => sample.legs?.length)?.legs || [];
+          const path = displayLegs.map(leg =>
+            `${escapeHtml(leg.dex_id)} ${shortMint(leg.pool_address)} · ${shortMint(leg.token_in)}→${shortMint(leg.token_out)} · ${Number(leg.amount_in).toLocaleString(undefined, {maximumFractionDigits: 6})}→${Number(leg.amount_out).toLocaleString(undefined, {maximumFractionDigits: 6})}`
+          ).join(' &nbsp;›&nbsp; ');
+          const feeImpact = displayLegs.map(leg => {
+            const components = Object.entries(leg.pool_fee_components_bps || {})
+              .filter(([, bps]) => Number(bps) > 0)
+              .map(([name, bps]) => `${name} ${Number(bps).toFixed(1)} bps`)
+              .join(' + ');
+            const componentLabel = components ? ` · ${components}` : '';
+            return `${escapeHtml(leg.dex_id)} pool fee ${Number(leg.pool_fee_bps).toFixed(1)} bps (${escapeHtml(feeSourceLabel(leg.pool_fee_source))})${componentLabel} · ${Number(leg.pool_fee).toLocaleString(undefined, {maximumFractionDigits: 8})} ${shortMint(leg.pool_fee_mint || leg.token_in)} · transfer in/out ${Number(leg.transfer_fee_in).toLocaleString(undefined, {maximumFractionDigits: 8})}/${Number(leg.transfer_fee_out).toLocaleString(undefined, {maximumFractionDigits: 8})} · ${Number(leg.price_impact_bps).toFixed(1)} bps impact`;
+          }).join(' · ');
+          const sampleSummary = (row.sample_quotes || []).map(sample => sample.available
+            ? `${money(sample.amount_in)}: ${sample.estimated_net_profit === undefined ? `before network ${money(sample.profit_before_network)}` : `net ${money(sample.estimated_net_profit)}`}`
+            : `${money(sample.amount_in)}: unavailable`).join(' · ');
+          const status = row.all_in_available
+            ? `best size ${money(row.best_size)} · net ${money(row.profit)} · one network fee ${money(row.network_fee_usd)}`
+            : `all-in unavailable · ${escapeHtml(row.all_in_unavailable_reason || 'required fee or quote state is missing')}`;
+          const profitClass = Number(row.profit) > 0 ? 'positive' : 'warning';
+          const returnLabel = row.return_bps === null || row.return_bps === undefined ? '—' : `${Number(row.return_bps).toFixed(1)} bps`;
+          const impactLabel = row.total_price_impact_bps === null || row.total_price_impact_bps === undefined ? '—' : `${Number(row.total_price_impact_bps).toFixed(1)} bps`;
+          return `<div class="dex-opportunity-row"><div class="dex-opportunity-route"><strong>${escapeHtml(status)}</strong><small>${path || (row.pool_addresses || []).map(shortMint).join(' → ')}<br>${feeImpact}<br>Samples: ${sampleSummary}</small></div><div class="dex-opportunity-metric"><strong>${money(row.amount_out)}</strong><small>estimated USDC output</small></div><div class="dex-opportunity-metric ${profitClass}"><strong>${money(row.profit)} · ${returnLabel}</strong><small>net after pool, token, and network fees</small></div><div class="dex-opportunity-metric"><strong>${impactLabel}</strong><small>composed price impact</small></div><div class="dex-opportunity-metric"><strong>${ageLabel(row.freshness_seconds)}</strong><small>oldest pool state</small></div></div>`;
+        }).join('');
+        $('dex-opportunities').innerHTML = opportunities.length
+          ? `<div class="dex-opportunities-head"><strong>Estimated all-in route sizing</strong><span>Samples at $10, $100, and $1,000 · maximize net dollars up to current quote depth · includes pool fees, Token-2022 fees, and one estimated transaction network fee. Current-state estimate; excludes latency, failed transactions, and account rent.</span></div><div class="dex-opportunity-list">${opportunityRows}</div>`
+          : '<div class="dex-opportunities-head"><strong>No exact route state available yet</strong><span>Gross cross-DEX price gaps remain listed below; all-in sizing needs fresh pool reserves, known fees, and a network-cost estimate.</span></div>';
+        const indicativeRows = indicativeOpportunities.slice(0, 10).map(row => {
+          const feeStatus = row.fee_data_complete
+            ? `after pool fees · ${((Number(row.indicative_net_spread_pct) || 0) * 100).toFixed(1)} bps · buy ${Number(row.buy_fee_bps).toFixed(1)} bps (${escapeHtml(feeSourceLabel(row.buy_fee_source))}) / sell ${Number(row.sell_fee_bps).toFixed(1)} bps (${escapeHtml(feeSourceLabel(row.sell_fee_source))})`
+            : 'fees unavailable · gross only';
+          const sizingStatus = row.all_in_available
+            ? `best size ${money(row.best_size)} · estimated net ${money(row.estimated_net_profit)} · network ${money(row.network_fee_usd)}`
+            : `all-in sizing unavailable · ${escapeHtml(row.all_in_unavailable_reason || 'required quote or fee data is missing')}`;
+          const displayedBps = row.fee_data_complete ? Number(row.indicative_net_spread_pct) * 100 : Number(row.gross_spread_pct) * 100;
+          const liquidity = money(row.route_liquidity_usd, true);
+          return `<div class="dex-opportunity-row"><div class="dex-opportunity-route"><strong>${escapeHtml(row.token)}</strong><small>Buy ${escapeHtml(row.buy_dex_id)} ${money(row.buy_price_usd)} → sell ${escapeHtml(row.sell_dex_id)} ${money(row.sell_price_usd)}</small></div><div class="dex-opportunity-metric ${displayedBps > 0 ? 'positive' : 'warning'}"><strong>${displayedBps >= 0 ? '+' : ''}${displayedBps.toFixed(1)} bps</strong><small>${feeStatus}<br>${sizingStatus}</small></div><div class="dex-opportunity-metric"><strong>${liquidity}</strong><small>smaller pool liquidity</small></div><div class="dex-opportunity-metric"><strong>${ageLabel(row.freshness_seconds)}</strong><small>oldest quote · ${escapeHtml(row.confidence)} confidence</small></div></div>`;
+        }).join('');
+        $('dex-indicative-opportunities').innerHTML = indicativeOpportunities.length
+          ? `<div class="dex-opportunities-head"><strong>Indicative cross-DEX price gaps</strong><span>Fresh ≤ ${Number(health.indicative_route_max_age_seconds || 90).toFixed(1)}s · pool liquidity ≥ ${money(health.indicative_route_min_liquidity_usd || 1000)} · excludes price impact, latency, and transaction costs.</span></div><div class="dex-opportunity-list">${indicativeRows}</div>`
+          : '';
+        const grouped = new Map();
+        rows.slice(0, 1000).forEach(row => {
+          [{mint: row.base_mint, symbol: row.base_symbol, price: row.price_usd, role: 'base'}, {mint: row.quote_mint, symbol: row.quote_symbol, price: row.quote_price_usd, role: 'quote'}].forEach(side => {
+            const price = Number(side.price);
+            if (!side.mint || !Number.isFinite(price) || price <= 0) return;
+            const group = grouped.get(side.mint) || {mint: side.mint, symbol: side.symbol || side.mint.slice(0, 8), pools: []};
+            group.pools.push({...row, token_price_usd: price, token_role: side.role});
+            grouped.set(side.mint, group);
+          });
+        });
+        const groups = [...grouped.values()].map(group => {
+          const prices = group.pools.map(row => row.token_price_usd).sort((a, b) => a - b);
+          const median = prices.length % 2 ? prices[(prices.length - 1) / 2] : (prices[prices.length / 2 - 1] + prices[prices.length / 2]) / 2;
+          const liquidity = group.pools.reduce((total, row) => total + (Number(row.liquidity_usd) || 0), 0);
+          const volume = group.pools.reduce((total, row) => total + (Number(row.volume_24h_usd) || 0), 0);
+          return {...group, prices, median, low: prices[0], high: prices[prices.length - 1], spread: prices[0] ? (prices[prices.length - 1] / prices[0] - 1) * 100 : 0, liquidity, volume};
+        }).sort((a, b) => b.liquidity - a.liquidity || b.volume - a.volume);
+        const percent = value => `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
+        $('dex-body').innerHTML = groups.map((group, index) => {
+          const mint = group.mint;
+          const poolRows = group.pools.slice().sort((a, b) => (b.liquidity_usd || 0) - (a.liquidity_usd || 0)).map(row => {
+            const pool = row.pool_address || '';
+            const onchainAge = isoAge(row.onchain_last_update_at);
+            const relative = (row.token_price_usd / group.median - 1) * 100;
+            const relativeClass = relative >= 0 ? 'dex-positive' : 'dex-negative';
+            const fee = row.pool_fee_bps === null || row.pool_fee_bps === undefined ? '—' : `${Number(row.pool_fee_bps).toFixed(2)} bps`;
+            const feeSource = `<small>${row.pool_fee_bps === null || row.pool_fee_bps === undefined ? 'unknown' : `${feeSourceLabel(row.pool_fee_source)} · ${escapeHtml(row.pool_fee_source || '')}`}</small>`;
+            return `<tr><td class="pool-cell" title="${escapeHtml(pool)}"><strong>${escapeHtml(row.dex_id || '')}</strong><small>${escapeHtml(pool.slice(0, 10))}… · ${escapeHtml(row.symbol || '')}</small></td><td class="number-cell">${money(row.token_price_usd)}</td><td class="number-cell ${relativeClass}">${percent(relative)}</td><td class="number-cell">${money(row.liquidity_usd, true)}</td><td class="number-cell">${money(row.volume_24h_usd, true)}</td><td class="number-cell">${fee}${feeSource}</td><td class="number-cell">${ageLabel(age(row.freshness_seconds))}</td><td class="number-cell">${ageLabel(onchainAge)}</td><td>${escapeHtml(row.source || '')}</td></tr>`;
+          }).join('');
+          return `<details class="dex-coin-card" ${index < 12 ? 'open' : ''}><summary class="dex-coin-head"><div class="dex-coin-name" title="${escapeHtml(mint)}"><strong>${escapeHtml(group.symbol)}</strong><small>${escapeHtml(mint)}</small></div><div class="dex-coin-stat"><strong>${group.pools.length}</strong><small>pools</small></div><div class="dex-coin-stat"><strong>${money(group.median)}</strong><small>median USD</small></div><div class="dex-coin-stat"><strong>${money(group.low)}–${money(group.high)}</strong><small>price range</small></div><div class="dex-coin-stat"><strong>${percent(group.spread)}</strong><small>pool spread</small></div><div class="dex-coin-stat"><strong>${money(group.liquidity, true)}</strong><small>total liquidity</small></div><div class="dex-coin-stat"><strong>${money(group.volume, true)}</strong><small>24h volume</small></div><div class="dex-coin-chevron">▾</div></summary><div class="dex-pools"><table class="dex-pool-table"><thead><tr><th>DEX / pool</th><th>Token price</th><th>vs median</th><th>Liquidity</th><th>24h volume</th><th>Fee</th><th>API age</th><th>Chain update</th><th>Source</th></tr></thead><tbody>${poolRows}</tbody></table></div></details>`;
+        }).join('');
+        if (!discrepancies.length) {
+          $('dex-discrepancies').textContent = 'No token has multiple priced pools or a reliable centralized comparison yet.';
+          return;
+        }
+        const top = discrepancies.slice(0, 10).map(row => {
+          const percentage = Number(row.discrepancy_pct || 0);
+          const css = percentage >= 0 ? 'dex-positive' : 'dex-negative';
+          return `<div class="dex-discrepancy-row"><strong>${escapeHtml(row.token || row.base_mint || '')}</strong><span class="${css}">${percentage >= 0 ? '+' : ''}${percentage.toFixed(2)}%</span><span>${escapeHtml(row.comparison || '')}</span><span>${escapeHtml(row.dex_id || '')} · ${money(row.price_usd)}</span><span class="muted">${ageLabel(row.freshness_seconds)} old</span></div>`;
+        }).join('');
+        $('dex-discrepancies').innerHTML = `<strong>Largest indicative discrepancies</strong><div class="dex-discrepancy-list">${top}</div>`;
+      }
+
+      function sendVisibleSymbols() {
+        if (state.socket?.readyState !== WebSocket.OPEN) return;
+        state.socket.send(JSON.stringify({type: 'visible_symbols', symbols: [...state.visibleSymbols]}));
+      }
+
+      function observeVisibleCards() {
+        if (state.visibilityObserver) state.visibilityObserver.disconnect();
+        state.visibleSymbols.clear();
+        const chart = $('live-chart');
+        state.visibilityObserver = new IntersectionObserver(entries => {
+          entries.forEach(entry => {
+            const symbol = entry.target.dataset.symbol;
+            if (entry.isIntersecting) state.visibleSymbols.add(symbol);
+            else state.visibleSymbols.delete(symbol);
+          });
+          sendVisibleSymbols();
+        }, {root: chart, threshold: 0.1});
+        chart.querySelectorAll('.coin-card').forEach(card => state.visibilityObserver.observe(card));
+        sendVisibleSymbols();
+      }
+
+      function captureLiveAnchor() {
+        const chart = $('live-chart');
+        const chartRect = chart.getBoundingClientRect();
+        const cards = [...chart.querySelectorAll('.coin-card')];
+        const visible = cards.filter(card => {
+          const rect = card.getBoundingClientRect();
+          return rect.bottom > chartRect.top && rect.top < chartRect.bottom;
+        });
+        const card = visible.find(item => item.open) || visible[0] || cards.find(item => item.open);
+        if (!card) return null;
+        return {symbol: card.dataset.symbol, contentTop: card.getBoundingClientRect().top - chartRect.top + chart.scrollTop};
+      }
+
+      function restoreLiveAnchor(anchor) {
+        if (!anchor) return;
+        const chart = $('live-chart');
+        const card = [...chart.querySelectorAll('.coin-card')].find(item => item.dataset.symbol === anchor.symbol);
+        if (!card) return;
+        const chartRect = chart.getBoundingClientRect();
+        const contentTop = card.getBoundingClientRect().top - chartRect.top + chart.scrollTop;
+        chart.scrollTop += contentTop - anchor.contentTop;
+      }
+
+      function renderDiagnostics(payload) {
+        const diagnostics = payload.diagnostics || {};
+        const health = diagnostics.market_health || [];
+        const streams = diagnostics.stream_health || [];
+        const streamByMarket = Object.fromEntries(streams.map(item => [item.exchange_id, item]));
+        const marketIds = [...new Set([...health.map(item => item.exchange_id), ...streams.map(item => item.exchange_id)])].sort();
+        const ms = value => value === null || value === undefined ? '—' : `${Number(value).toFixed(1)} ms`;
+        const healthByMarket = Object.fromEntries(health.map(item => [item.exchange_id, item]));
+        const marketRows = marketIds.map(exchangeId => {
+          const item = healthByMarket[exchangeId] || {quotes: 0, fresh: 0, oldest_age_seconds: null, errors: 0};
+          const stream = streamByMarket[exchangeId] || {};
+          const limit = stream.subscription_limit;
+          const load = limit ? `${stream.max_shard_symbols || 0}/${limit}` : `${stream.max_shard_symbols || 0}/?`;
+          const shardStatus = stream.shards ? `${stream.healthy_shards || 0}/${stream.shards}` : '—';
+          const shardStates = Object.values(stream.shard_states || {});
+          const inflight = shardStates.length ? Math.max(...shardStates.map(shard => shard.watch_calls_inflight || 0)) : 0;
+          const processingMax = shardStates.length ? Math.max(...shardStates.map(shard => shard.processing_ms_max || 0)) : 0;
+          const pressure = `${inflight} / ${processingMax.toFixed(1)} ms`;
+          const watchMessages = shardStates.reduce((total, shard) => total + (shard.watch_messages || 0), 0);
+          const processedUpdates = shardStates.reduce((total, shard) => total + (shard.processed_updates || 0), 0);
+          const events = `${watchMessages.toLocaleString()} / ${processedUpdates.toLocaleString()}`;
+          const socketClients = shardStates.reduce((total, shard) => total + (shard.socket_clients || 0), 0);
+          const socketConnected = shardStates.reduce((total, shard) => total + (shard.socket_connected || 0), 0);
+          const pongAges = shardStates.map(shard => shard.socket_pong_age_ms).filter(value => value !== null && value !== undefined);
+          const bufferedFrames = shardStates.reduce((total, shard) => total + (shard.socket_buffered_frames || 0), 0);
+          const wire = `${socketConnected}/${socketClients} · ${pongAges.length ? `${Math.max(...pongAges).toFixed(0)} ms pong` : 'no pong'} · buf ${bufferedFrames}`;
+          const loopLag = stream.event_loop_lag_ms === null || stream.event_loop_lag_ms === undefined ? '—' : `${Number(stream.event_loop_lag_ms).toFixed(1)} / ${Number(stream.event_loop_lag_max_ms || 0).toFixed(1)} ms`;
+          const reconnectReason = stream.last_reconnect_reason ? `${stream.last_reconnect_reason} (${stream.batch_timeouts || 0} batch / ${stream.transport_failures || 0} transport)` : '—';
+          const lastUpdate = stream.last_update_at ? `${Math.max(0, Math.round((Date.now() - Date.parse(stream.last_update_at)) / 1000))}s ago` : '—';
+          return `<tr><td>${escapeHtml(exchangeId)}<small class="muted"> ${escapeHtml(stream.state || 'unknown')}</small></td><td>${(item.quotes || 0).toLocaleString()}</td><td>${(item.fresh || 0).toLocaleString()}</td><td>${item.oldest_age_seconds === null ? '—' : `${Number(item.oldest_age_seconds).toFixed(1)} s`}</td><td>${shardStatus}</td><td>${stream.subscriptions || 0}</td><td>${load}</td><td>${pressure}</td><td>${events}</td><td>${wire}</td><td>${stream.reconnects || 0}</td><td>${escapeHtml(reconnectReason)}</td><td>${loopLag}</td><td>${lastUpdate}</td><td>${item.errors || 0}</td></tr>`;
+        }).join('');
+        const dex = diagnostics.dex || {};
+        const dexPrograms = Object.entries(dex.programs || {}).map(([name, item]) => `${name}: ${item.healthy ? 'healthy' : 'down'} · ${item.updates || 0} updates`).join(' · ');
+        $('diagnostics-body').innerHTML = `<p class="muted">Redis read ${ms(diagnostics.redis_read_ms)} · Redis write ${ms(diagnostics.redis_write_ms)} · build ${ms(diagnostics.payload_build_ms)}. “Quotes” is the number of unique symbols cached; “Events” is watch messages / individual quote updates processed. “Wire” is connected CCXT clients / known clients, oldest recent pong age, and buffered incoming frames. A growing Events value means the app is still receiving updates even when Quotes stays flat. “Reconnect reason” distinguishes a silent batch watchdog from a transport/keepalive failure. “Backpressure / shard” is max in-flight watch calls / max ticker-processing time on any one shard. “Loop lag” is current / maximum delayed heartbeat time for this exchange’s asyncio loop; high values indicate local event-loop starvation. “Healthy shards” shows active sockets out of the configured total.</p><p class="muted">Solana DEX: ${dex.discovered_pools || 0} discovered pools · ${dex.monitored_pools || 0} API-monitored pools · ${dex.unique_tokens || 0} unique mints · ${dex.onchain_updates || 0} on-chain updates · ${dexPrograms || 'no program subscriptions yet'}.</p><table class="diagnostics-table"><thead><tr><th>Market</th><th>Quotes</th><th>Fresh</th><th>Oldest</th><th>Healthy shards</th><th>Subscriptions</th><th>Max/shard</th><th>Backpressure / shard</th><th>Events<br><small>messages / updates</small></th><th>Wire<br><small>clients / pong / buffer</small></th><th>Reconnects</th><th>Reconnect reason</th><th>Loop lag</th><th>Last update</th><th>Errors</th></tr></thead><tbody>${marketRows || '<tr><td colspan="15">No market measurements yet.</td></tr>'}</tbody></table>`;
+      }
+
+      function renderLive(payload) {
+        setConnection('live', state.config?.centralized_enabled === false ? 'DEX market monitor connected' : (payload.storage === 'redis' ? 'Live feed · Redis-backed' : 'Live feed · memory fallback'));
+        const scrollAnchor = captureLiveAnchor();
+        const expandedSymbols = new Set([...document.querySelectorAll('.coin-card[open]')].map(card => card.dataset.symbol));
+        state.opportunities = payload.opportunities || [];
+        state.lastPayload = payload;
+        const filter = $('coin-filter').value.trim().toUpperCase();
+        const minimumEdge = Number($('min-edge').value || 0);
+        const connectedOnly = $('fresh-only').checked;
+        const marketType = $('market-type').value;
+        const grouped = {};
+        state.opportunities.filter(item => marketType === 'all' || item.market_type === marketType).forEach(item => (grouped[item.symbol] ||= []).push(item));
+        let summaries = Object.entries(grouped).map(([symbol, marketRows]) => {
+          const withNet = marketRows.filter(item => item.net_pct !== null && item.net_pct !== undefined);
+          const best = [...(withNet.length ? withNet : marketRows)].sort((a, b) => (b.net_pct ?? b.gross_pct ?? -Infinity) - (a.net_pct ?? a.gross_pct ?? -Infinity))[0];
+          return { symbol, rows: marketRows, best, fresh: Boolean(best?.fresh), usable: Boolean(best?.usable), markets: marketRows.length };
+        }).filter(item => (!filter || item.symbol.includes(filter)) && (!connectedOnly || item.usable) && (item.best?.net_pct ?? -Infinity) >= minimumEdge);
+        const mode = $('live-view-mode').value;
+        const sortKey = `${mode}|${filter}|${minimumEdge}|${connectedOnly}|${marketType}`;
+        const comparator = (a, b) => (b.best?.net_pct ?? b.best?.gross_pct ?? -Infinity) - (a.best?.net_pct ?? a.best?.gross_pct ?? -Infinity);
+        const now = Date.now();
+        if (state.sortKey !== sortKey || !state.sortOrder.length || now - state.lastSortedAt >= 2000) {
+          summaries.sort(comparator);
+          state.sortOrder = summaries.map(item => item.symbol);
+          state.sortKey = sortKey;
+          state.lastSortedAt = now;
+        } else {
+          const order = new Map(state.sortOrder.map((symbol, index) => [symbol, index]));
+          summaries.sort((a, b) => (order.get(a.symbol) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.symbol) ?? Number.MAX_SAFE_INTEGER));
+        }
+        if (mode === 'top') summaries = summaries.slice(0, 25);
+        $('market-count').textContent = payload.market_count ?? '—';
+        $('pair-count').textContent = payload.pair_count ?? '—';
+        $('fresh-count').textContent = payload.fresh_quote_count ?? '—';
+        $('positive-count').textContent = Object.values(grouped).filter(rows => rows.some(item => item.net_pct > 0)).length.toLocaleString();
+        const staleText = payload.stale_quote_count ? ` · ${payload.stale_quote_count} older than 30s` : '';
+        $('live-updated').textContent = `Updated ${new Date().toLocaleTimeString()} · showing ${summaries.length.toLocaleString()} coin pairs${staleText}`;
+        renderErrors(payload.errors || []);
+        renderDiagnostics(payload);
+        renderDex(payload);
+        if (!summaries.length) { $('live-chart').innerHTML = '<div class="empty">No pairs match these filters yet. Try “All pairs” or lower the minimum edge.</div>'; observeVisibleCards(); return; }
+        let html = '';
+        summaries.forEach(summary => {
+          const symbol = summary.symbol;
+          const pairRows = summary.rows;
+          const values = pairRows.flatMap(item => [Math.abs(item.gross_pct || 0), Math.abs(item.net_pct || 0)]);
+          const scale = Math.max(1, ...values);
+          const best = summary.best;
+          const bestNet = best.net_pct;
+          const summaryClass = bestNet === null ? 'negative' : (bestNet >= 0 ? 'positive' : 'negative');
+          html += `<details class="coin-card" data-symbol="${escapeHtml(symbol)}"${expandedSymbols.has(symbol) ? ' open' : ''}><summary class="coin-summary"><div class="coin-name">${escapeHtml(symbol)}<small>${summary.markets} market${summary.markets === 1 ? '' : 's'} · ${escapeHtml(best.direction)}</small></div><div class="summary-value ${summaryClass}"><strong>${formatPct(bestNet)}</strong><small>After fees</small></div><div class="summary-value ${best.gross_pct >= 0 ? 'positive' : 'negative'}"><strong>${formatPct(best.gross_pct)}</strong><small>Before costs</small></div><div class="fresh-badge ${summary.usable ? '' : 'stale'}">${summary.usable ? 'Live' : 'Unavailable'}</div><div class="coin-chevron">▾</div></summary><div class="coin-details"><div class="pair-header"><span>Market / direction</span><span>Before costs</span><span></span><span>After fees</span><span></span></div>`;
+          pairRows.forEach(item => {
+            const gross = item.gross_pct;
+            const net = item.net_pct;
+            const grossWidth = Math.min(45, Math.abs(gross || 0) / scale * 45);
+            const netWidth = net === null ? 0 : Math.min(45, Math.abs(net || 0) / scale * 45);
+            const grossLeft = gross >= 0 ? 50 : 50 - grossWidth;
+            const netLeft = net === null ? 50 : (net >= 0 ? 50 : 50 - netWidth);
+            html += `<div class="market-row"><div class="market-name" title="${escapeHtml(item.direction)}">${escapeHtml(item.exchange)}<small>${escapeHtml(item.direction)}</small></div>`;
+            html += `<div class="track"><span class="bar ${gross >= 0 ? 'positive' : 'negative'}" style="left:${grossLeft}%;width:${grossWidth}%"></span></div><div class="value">${formatPct(gross)}</div>`;
+            html += `<div class="track"><span class="bar ${net === null ? 'na' : (net >= 0 ? 'positive' : 'negative')}" style="left:${netLeft}%;width:${netWidth}%"></span></div><div class="value ${net === null ? 'muted' : ''}">${formatPct(net)}</div></div>`;
+          });
+          html += '</div></details>';
+        });
+        $('live-chart').innerHTML = html;
+        restoreLiveAnchor(scrollAnchor);
+        observeVisibleCards();
+      }
+
+      function populateConfig(config) {
+        state.config = config;
+        const centralizedEnabled = config.centralized_enabled !== false;
+        document.querySelectorAll('[data-centralized-only]').forEach(item => { item.hidden = !centralizedEnabled; });
+        document.querySelector('.tab[data-view="live"]').textContent = centralizedEnabled ? 'Live opportunities' : 'Live DEX markets';
+        if (!centralizedEnabled) {
+          $('live-view-mode').value = 'all';
+          $('fresh-only').checked = false;
+          setConnection('live', 'DEX market monitor starting');
+        }
+        $('history-symbol').innerHTML = config.symbols.map(symbol => `<option value="${escapeHtml(symbol)}">${escapeHtml(symbol)}</option>`).join('');
+        const checks = config.markets.map(market => `<label title="${market.available ? 'Public API available' : 'Excluded because its market metadata API is currently unavailable'}"><input type="checkbox" value="${escapeHtml(market.id)}" ${market.available ? 'checked' : 'disabled'} /> ${escapeHtml(market.label)}${market.available ? '' : ' <span class="muted">(unavailable)</span>'}</label>`).join('');
+        $('history-markets').innerHTML = checks;
+        const today = new Date();
+        const earlier = new Date(today.getTime() - 30 * 86400000);
+        $('history-end').value = dateString(today);
+        $('history-start').value = dateString(earlier);
+        if (config.discovery_errors?.length || config.fee_errors?.length) {
+          const errors = [...config.discovery_errors, ...config.fee_errors];
+          renderErrors(errors);
+        }
+      }
+
+      function connectQuotes() {
+        if (state.socket) state.socket.close();
+        const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
+        state.socket = new WebSocket(`${protocol}://${location.host}/ws/quotes`);
+        const label = state.config?.centralized_enabled === false ? 'DEX market monitor connected' : 'Live exchange feed connected';
+        state.socket.onopen = () => { setConnection('live', label); sendVisibleSymbols(); };
+        state.socket.onmessage = event => { setConnection('live', label); renderLive(JSON.parse(event.data)); };
+        state.socket.onerror = () => setConnection('error', 'Feed connection problem');
+        state.socket.onclose = () => { setConnection('', 'Feed disconnected; reconnecting…'); setTimeout(connectQuotes, 1500); };
+      }
+
+      function showView(view) {
+        document.querySelectorAll('.tab').forEach(tab => tab.classList.toggle('active', tab.dataset.view === view));
+        $('live-view').hidden = view !== 'live';
+        $('history-view').hidden = view !== 'history';
+      }
+
+      function drawHistory(rows) {
+        const grouped = {};
+        rows.forEach(row => (grouped[row.exchange] ||= []).push(row));
+        const series = Object.entries(grouped).map(([name, values]) => ({name, values: values.sort((a,b) => a.timestamp.localeCompare(b.timestamp))}));
+        if (!series.length) { $('history-chart').innerHTML = '<div class="empty">No historical candles were returned.</div>'; $('history-table').hidden = true; return; }
+        const timestamps = [...new Set(rows.map(row => row.timestamp))].sort();
+        const allValues = rows.map(row => row.close);
+        const min = Math.min(...allValues), max = Math.max(...allValues), range = max - min || 1;
+        const x = timestamp => 48 + (timestamps.indexOf(timestamp) / Math.max(1, timestamps.length - 1)) * 930;
+        const y = value => 320 - ((value - min) / range) * 270;
+        let svg = '<svg viewBox="0 0 1000 360" role="img" aria-label="Historical closing prices"><line x1="48" y1="320" x2="978" y2="320" stroke="#33415f"/><line x1="48" y1="40" x2="48" y2="320" stroke="#33415f"/>';
+        series.forEach((item, index) => {
+          const points = item.values.map(row => `${x(row.timestamp)},${y(row.close)}`).join(' ');
+          svg += `<polyline fill="none" stroke="${colors[index % colors.length]}" stroke-width="2" points="${points}"/>`;
+        });
+        svg += `<text x="52" y="28" fill="#9aa9c7" font-size="12">${max.toLocaleString(undefined, {maximumSignificantDigits: 9})}</text><text x="52" y="345" fill="#9aa9c7" font-size="12">${min.toLocaleString(undefined, {maximumSignificantDigits: 9})}</text></svg>`;
+        const legend = series.map((item, index) => `<span><i class="legend-dot" style="background:${colors[index % colors.length]}"></i>${escapeHtml(item.name)}</span>`).join('');
+        $('history-chart').innerHTML = svg + `<div class="history-legend">${legend}</div>`;
+        const latest = series.map(item => item.values[item.values.length - 1]);
+        $('history-table').hidden = false;
+        $('history-table').querySelector('tbody').innerHTML = latest.map(row => `<tr><td>${escapeHtml(row.exchange)}</td><td>${new Date(row.timestamp).toLocaleString()}</td><td>${row.close.toLocaleString(undefined, {maximumSignificantDigits: 10})}</td></tr>`).join('');
+      }
+
+      async function loadHistory() {
+        const selectedMarkets = [...document.querySelectorAll('#history-markets input:checked')].map(input => input.value);
+        const params = new URLSearchParams({symbol: $('history-symbol').value, timeframe: $('history-timeframe').value, start: $('history-start').value, end: $('history-end').value, exchanges: selectedMarkets.join(',')});
+        $('history-status').textContent = 'Loading candles from the selected exchanges…';
+        try {
+          const response = await fetch(`/api/history?${params}`);
+          const payload = await response.json();
+          state.historyRows = payload.rows || [];
+          drawHistory(state.historyRows);
+          $('history-status').textContent = `${state.historyRows.length.toLocaleString()} candles loaded across ${new Set(state.historyRows.map(row => row.exchange)).size} markets.` + (payload.errors?.length ? ` ${payload.errors.length} market(s) could not be loaded.` : '');
+        } catch (error) {
+          $('history-status').textContent = `Historical data could not be loaded: ${error.message}`;
+        }
+      }
+
+      document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', () => showView(tab.dataset.view)));
+      const rerenderLiveFilters = () => { if (state.lastPayload) renderLive(state.lastPayload); };
+      $('coin-filter').addEventListener('input', rerenderLiveFilters);
+      $('live-view-mode').addEventListener('change', rerenderLiveFilters);
+      $('market-type').addEventListener('change', rerenderLiveFilters);
+      $('min-edge').addEventListener('input', rerenderLiveFilters);
+      $('fresh-only').addEventListener('change', rerenderLiveFilters);
+      $('load-history').addEventListener('click', loadHistory);
+      (async function start() {
+        try {
+          const response = await fetch('/api/config');
+          populateConfig(await response.json());
+          connectQuotes();
+        } catch (error) {
+          setConnection('error', `Could not load configuration: ${error.message}`);
+        }
+      })();
+    </script>
+  </body>
+</html>
