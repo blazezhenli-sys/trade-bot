@@ -24,7 +24,7 @@ class DexProtocol(str, Enum):
     PUMPSWAP = "pumpswap"
     PUMP_FUN = "pump-fun"
     BYREAL = "byreal"
-
+    PANCAKESWAP = "pancakeswap"
 
 class PoolKind(str, Enum):
     CPMM = "cpmm"
@@ -134,6 +134,8 @@ class PoolMetadata:
     active: bool = True
     metadata: Mapping[str, object] | None = None
     fee_tiers: tuple[PoolFeeTier, ...] = ()
+    fee_rate_numerator: int | None = None
+    fee_rate_denominator: int = BASIS_POINTS
 
     def __post_init__(self) -> None:
         if not self.address:
@@ -142,6 +144,11 @@ class PoolMetadata:
             raise ValueError("pool tokens must be different")
         if self.fee_bps is not None and not 0 <= self.fee_bps < BASIS_POINTS:
             raise ValueError("pool fee must be between 0 and 9999 bps")
+        if self.fee_rate_denominator <= 0 or (
+            self.fee_rate_numerator is not None
+            and not 0 <= self.fee_rate_numerator < self.fee_rate_denominator
+        ):
+            raise ValueError("pool fee fraction is invalid")
         thresholds = [tier.minimum_input for tier in self.fee_tiers]
         if thresholds != sorted(set(thresholds)):
             raise ValueError("pool fee tiers must have unique ascending input thresholds")
@@ -318,7 +325,7 @@ class ConcentratedLiquiditySegment:
         if (
             self.lower_sqrt_price_x64 <= 0
             or self.upper_sqrt_price_x64 <= self.lower_sqrt_price_x64
-            or self.liquidity <= 0
+            or self.liquidity < 0
         ):
             raise ValueError("invalid concentrated-liquidity segment")
 
@@ -800,6 +807,7 @@ class ConcentratedLiquidityQuoteAdapter:
     """Exact-input quote walker for explicit CLMM/Whirlpool ranges."""
 
     _Q64 = 1 << 64
+    _U64_MAX = (1 << 64) - 1
 
     def quote_exact_in(
         self,
@@ -808,8 +816,8 @@ class ConcentratedLiquidityQuoteAdapter:
         token_in: str,
         amount_in: int,
     ) -> SwapQuote:
-        if amount_in <= 0:
-            raise ValueError("swap input must be positive")
+        if amount_in <= 0 or amount_in > self._U64_MAX:
+            raise ValueError("swap input must fit in a positive Solana token amount")
         if not isinstance(state.state, ConcentratedLiquidityState):
             raise UnsupportedPoolState(
                 f"pool {pool.address} does not contain concentrated-liquidity ranges"
@@ -825,21 +833,35 @@ class ConcentratedLiquidityQuoteAdapter:
         )
         after_transfer = amount_in - input_transfer_fee
         pool_fee_bps, pool_fee_source = pool.fee_for_input(after_transfer)
-        pool_fee_amount = _fee_amount(after_transfer, pool_fee_bps)
-        remaining = after_transfer - pool_fee_amount
-        if remaining <= 0:
+        fee_denominator = pool.fee_rate_denominator
+        fee_numerator = (
+            pool.fee_rate_numerator
+            if pool.fee_rate_numerator is not None
+            else round(pool_fee_bps * fee_denominator / BASIS_POINTS)
+        )
+        if fee_numerator >= fee_denominator:
+            raise UnsupportedPoolState(f"pool fee is invalid for {pool.address}")
+        gross_remaining = after_transfer
+        pool_fee_amount = 0
+        if gross_remaining <= 0:
             raise ValueError("swap input is consumed by transfer/pool fees")
 
         zero_for_one = token_in == pool.token_a.mint
         current = state.state.sqrt_price_x64
         output_before_fee = 0
-        first_price: float | None = None
+        first_price = (
+            current * current / (self._Q64 * self._Q64)
+            if zero_for_one
+            else (self._Q64 * self._Q64) / (current * current)
+        )
         for segment in self._segments_for_walk(state.state.segments, current, zero_for_one):
             if zero_for_one:
                 if not segment.lower_sqrt_price_x64 < current <= segment.upper_sqrt_price_x64:
                     continue
             elif not segment.lower_sqrt_price_x64 <= current < segment.upper_sqrt_price_x64:
                 continue
+            if segment.liquidity == 0:
+                raise ValueError("concentrated-liquidity depth ends at an empty range")
             target = segment.lower_sqrt_price_x64 if zero_for_one else segment.upper_sqrt_price_x64
             if zero_for_one:
                 capacity = _ceil_div(
@@ -848,51 +870,73 @@ class ConcentratedLiquidityQuoteAdapter:
                 )
                 output_capacity = segment.liquidity * (current - target) // self._Q64
             else:
-                capacity = segment.liquidity * (target - current) // self._Q64
-                output_capacity = _ceil_div(
-                    segment.liquidity * (target - current) * self._Q64,
-                    target * current,
+                capacity = _ceil_div(
+                    segment.liquidity * (target - current), self._Q64
                 )
-            if capacity <= 0 or output_capacity <= 0:
+                output_capacity = (
+                    segment.liquidity * (target - current) * self._Q64
+                    // (target * current)
+                )
+            if capacity <= 0 or output_capacity <= 0 or segment.liquidity <= 0:
                 continue
-            if first_price is None:
-                first_price = output_capacity / capacity
-            consumed = min(remaining, capacity)
+            net_available = (
+                gross_remaining * (fee_denominator - fee_numerator) // fee_denominator
+            )
+            reaches_target = net_available >= capacity
+            if reaches_target:
+                net_consumed = capacity
+                fee = _ceil_div(
+                    net_consumed * fee_numerator,
+                    fee_denominator - fee_numerator,
+                )
+                gross_consumed = net_consumed + fee
+                if gross_consumed > gross_remaining:
+                    reaches_target = False
+            if not reaches_target:
+                net_consumed = net_available
+                gross_consumed = gross_remaining
+                fee = gross_consumed - net_consumed
+            if net_consumed <= 0:
+                raise ValueError("swap input rounds to zero after pool fee")
             if zero_for_one:
                 output = (
                     segment.liquidity
-                    * (current - target if consumed == capacity else 0)
+                    * (current - target)
                     // self._Q64
-                    if consumed == capacity
-                    else self._amount1_from_amount0(segment.liquidity, current, consumed)
+                    if reaches_target
+                    else self._amount1_from_amount0(segment.liquidity, current, net_consumed)
                 )
             else:
                 output = (
                     output_capacity
-                    if consumed == capacity
-                    else self._amount0_from_amount1(segment.liquidity, current, consumed)
+                    if reaches_target
+                    else self._amount0_from_amount1(segment.liquidity, current, net_consumed)
                 )
             output = min(output, output_capacity)
             if output <= 0:
                 raise ValueError("concentrated-liquidity output rounds to zero")
             output_before_fee += output
-            remaining -= consumed
+            pool_fee_amount += fee
+            gross_remaining -= gross_consumed
             current = (
                 target
-                if consumed == capacity
-                else self._next_price(segment.liquidity, current, consumed, zero_for_one)
+                if reaches_target
+                else self._next_price(segment.liquidity, current, net_consumed, zero_for_one)
             )
-            if remaining == 0:
+            if not reaches_target or gross_remaining == 0:
                 break
-        if remaining:
+        if gross_remaining:
             raise ValueError("concentrated-liquidity state has insufficient range")
-        if first_price is None or output_before_fee <= 0:
+        if output_before_fee <= 0:
             raise ValueError("concentrated-liquidity state has no active range")
+        if output_before_fee > self._U64_MAX:
+            raise ValueError("swap output exceeds the Solana token amount range")
         output_token = pool.other_token(token_in)
         output_transfer_fee, output_transfer_bps, output_transfer_source = (
             output_token.transfer_fee_for(output_before_fee)
         )
-        execution_price = output_before_fee / (after_transfer - pool_fee_amount)
+        effective_input = after_transfer - pool_fee_amount
+        execution_price = output_before_fee / effective_input
         price_impact_bps = max(0.0, (1.0 - execution_price / first_price) * BASIS_POINTS)
         return SwapQuote(
             pool.address,
@@ -916,6 +960,82 @@ class ConcentratedLiquidityQuoteAdapter:
             output_transfer_source,
             state.observed_at,
         )
+
+    def maximum_input(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str
+    ) -> int:
+        """Return the gross input depth represented by the loaded tick ranges."""
+
+        if not isinstance(state.state, ConcentratedLiquidityState) or token_in not in pool.mints:
+            return 0
+        fee_bps, _ = pool.fee_for_input(1)
+        denominator = pool.fee_rate_denominator
+        numerator = (
+            pool.fee_rate_numerator
+            if pool.fee_rate_numerator is not None
+            else round(fee_bps * denominator / BASIS_POINTS)
+        )
+        if numerator >= denominator:
+            return 0
+        zero_for_one = token_in == pool.token_a.mint
+        current = state.state.sqrt_price_x64
+        depth = 0
+        for segment in self._segments_for_walk(state.state.segments, current, zero_for_one):
+            if zero_for_one:
+                if not segment.lower_sqrt_price_x64 < current <= segment.upper_sqrt_price_x64:
+                    continue
+                target = segment.lower_sqrt_price_x64
+                net_capacity = _ceil_div(
+                    segment.liquidity
+                    * (current - target)
+                    * self._Q64,
+                    current * target,
+                )
+            else:
+                if not segment.lower_sqrt_price_x64 <= current < segment.upper_sqrt_price_x64:
+                    continue
+                target = segment.upper_sqrt_price_x64
+                net_capacity = _ceil_div(
+                    segment.liquidity * (target - current), self._Q64
+                )
+            if segment.liquidity <= 0 or net_capacity <= 0:
+                break
+            depth += net_capacity + _ceil_div(
+                net_capacity * numerator, denominator - numerator
+            )
+            current = target
+        if depth <= 0:
+            return 0
+        input_token = pool.token(token_in)
+        try:
+            input_token.transfer_fee_for(0)
+        except UnsupportedPoolState:
+            return 0
+        if input_token.transfer_fee_config is not None:
+            schedule = input_token.transfer_fee_config.active(
+                input_token.transfer_fee_epoch or 0
+            )
+            transfer_bps = schedule.basis_points
+            transfer_cap = schedule.maximum_fee
+        else:
+            transfer_bps = input_token.transfer_fee_bps or 0
+            transfer_cap = input_token.transfer_fee_maximum
+        if transfer_bps == 0:
+            return min(depth, self._U64_MAX)
+        if transfer_bps >= BASIS_POINTS:
+            if transfer_cap is None:
+                return 0
+            return min(depth + transfer_cap, self._U64_MAX)
+        high = _ceil_div(depth * BASIS_POINTS, BASIS_POINTS - transfer_bps) + 1
+        low = depth
+        while low < high:
+            midpoint = (low + high + 1) // 2
+            transfer_fee, _, _ = input_token.transfer_fee_for(midpoint)
+            if midpoint - transfer_fee <= depth:
+                low = midpoint
+            else:
+                high = midpoint - 1
+        return min(low, self._U64_MAX)
 
     @staticmethod
     def _segments_for_walk(
@@ -1202,6 +1322,64 @@ class RouteOptimizationResult:
     unavailable_reason: str | None = None
 
 
+def maximum_quoteable_input(
+    evaluator: RouteEvaluator,
+    route: SwapRoute,
+    *,
+    minimum_input: int,
+    maximum_input: int,
+    sample_inputs: Iterable[int] = (),
+    now: object | None = None,
+) -> int:
+    """Find the largest input the complete route can quote from current state.
+
+    The supplied upper bound is usually the first pool's loaded depth. A later
+    route leg can be shallower, so validate the whole route and binary-search
+    its actual depth. A few logarithmic probes handle small-input rounding that
+    can make the minimum fail even though a larger input is quoteable.
+    """
+
+    if minimum_input <= 0:
+        raise ValueError("minimum route input must be positive")
+    if maximum_input < minimum_input:
+        return 0
+
+    def quoteable(amount: int) -> bool:
+        try:
+            evaluator.quote(route, amount, now=now)
+        except (KeyError, ValueError):
+            return False
+        return True
+
+    if quoteable(maximum_input):
+        return maximum_input
+
+    lower = 0
+    probes = {amount for amount in sample_inputs if minimum_input <= amount < maximum_input}
+    probes.add(minimum_input)
+    steps = 16
+    if maximum_input > minimum_input:
+        ratio = (maximum_input / minimum_input) ** (1.0 / steps)
+        probes.update(
+            round(minimum_input * ratio**index)
+            for index in range(1, steps)
+        )
+    for amount in sorted(probes):
+        if quoteable(amount):
+            lower = max(lower, amount)
+    if lower == 0:
+        return 0
+
+    low, high = lower, maximum_input
+    while low < high:
+        midpoint = (low + high + 1) // 2
+        if quoteable(midpoint):
+            low = midpoint
+        else:
+            high = midpoint - 1
+    return low
+
+
 def optimize_route(
     evaluator: RouteEvaluator,
     route: SwapRoute,
@@ -1332,11 +1510,15 @@ class RouteEvaluator:
         registry: DexPoolRegistry,
         *,
         max_state_age: pd.Timedelta = pd.Timedelta(seconds=5),
+        max_slot_skew: int | None = None,
     ) -> None:
         if max_state_age <= pd.Timedelta(0):
             raise ValueError("max_state_age must be positive")
+        if max_slot_skew is not None and max_slot_skew < 0:
+            raise ValueError("maximum route slot skew cannot be negative")
         self.registry = registry
         self.max_state_age = max_state_age
+        self.max_slot_skew = max_slot_skew
 
     def quote(
         self,
@@ -1357,7 +1539,7 @@ class RouteEvaluator:
             if not market.metadata.active:
                 raise ValueError(f"pool {pool_address} is inactive")
             age = timestamp - market.state.observed_at
-            if age > self.max_state_age:
+            if age < pd.Timedelta(0) or age > self.max_state_age:
                 raise StalePoolState(f"pool {pool_address} state is {age.total_seconds():.3f}s old")
             leg = market.adapter.quote_exact_in(
                 market.metadata, market.state, current_mint, current_amount
@@ -1367,6 +1549,13 @@ class RouteEvaluator:
             current_amount = leg.amount_out
         if current_mint != route.end_mint:
             raise ValueError(f"route ends at {current_mint}, expected {route.end_mint}")
+        slots = [leg.slot for leg in legs if leg.slot > 0]
+        if (
+            self.max_slot_skew is not None
+            and slots
+            and max(slots) - min(slots) > self.max_slot_skew
+        ):
+            raise StalePoolState("route pool states are too far apart in slot height")
         route_costs = costs or RouteCostModel()
         return RouteQuote(
             route,

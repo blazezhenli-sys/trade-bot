@@ -31,6 +31,7 @@ from quant_research.dex import (
     TransferFeeSchedule,
     UnsupportedPoolState,
     find_cycles,
+    maximum_quoteable_input,
     optimize_route,
 )
 
@@ -80,6 +81,27 @@ def test_route_evaluation_composes_complete_multi_hop_output() -> None:
     assert quote.legs[1].token_out == SOL.mint
     assert quote.legs[2].token_out == USDC.mint
     assert quote.net_amount_out == quote.amount_out - 30
+
+
+def test_route_evaluator_rejects_pool_states_with_excess_slot_skew() -> None:
+    registry = DexPoolRegistry()
+    first = market("pool-usdc-token", USDC, TOKEN, 2_000_000, 2_000_000)
+    second = market("pool-token-sol", TOKEN, SOL, 2_000_000, 3_000_000_000)
+    second = PoolMarket(
+        second.metadata,
+        PoolStateSnapshot(133, NOW, second.state.state),
+        second.adapter,
+    )
+    registry.upsert(first)
+    registry.upsert(second)
+    route = SwapRoute(
+        USDC.mint,
+        SOL.mint,
+        ("pool-usdc-token", "pool-token-sol"),
+    )
+
+    with pytest.raises(StalePoolState, match="too far apart in slot height"):
+        RouteEvaluator(registry, max_slot_skew=32).quote(route, 100_000, now=NOW)
 
 
 def test_token_2022_fee_selects_epoch_schedule_and_applies_cap() -> None:
@@ -311,6 +333,151 @@ def test_byreal_static_clmm_quotes_both_directions_and_stops_at_tick_boundary() 
     assert a_to_b.slot == 123 and a_to_b.state_observed_at == NOW
     with pytest.raises(ValueError, match="insufficient range"):
         adapter.quote_exact_in(pool, state, USDC.mint, 10_000_000)
+
+def test_concentrated_quote_crosses_ticks_and_charges_fee_per_step_both_directions() -> None:
+    token_b = SolanaToken("token-without-transfer-fee", 6)
+    pool = PoolMetadata(
+        "clmm-tick-crossing",
+        DexProtocol.RAYDIUM,
+        PoolKind.CLMM,
+        USDC,
+        token_b,
+        30,
+        metadata={"fee_source": "raydium-clmm-amm-config"},
+        fee_rate_numerator=3_000,
+        fee_rate_denominator=1_000_000,
+    )
+    q64 = 1 << 64
+    lower_tick = q64 * 99 // 100
+    lower_tick_2 = q64 * 98 // 100
+    upper_tick = q64 * 101 // 100
+    upper_tick_2 = q64 * 102 // 100
+    adapter = ConcentratedLiquidityQuoteAdapter()
+
+    down_state = PoolStateSnapshot(
+        110,
+        NOW,
+        ConcentratedLiquidityState(
+            q64,
+            (
+                ConcentratedLiquiditySegment(lower_tick, q64, 1_000_000),
+                ConcentratedLiquiditySegment(lower_tick_2, lower_tick, 1_200_000),
+            ),
+        ),
+    )
+    down_quote = adapter.quote_exact_in(pool, down_state, USDC.mint, 15_000)
+
+    up_state = PoolStateSnapshot(
+        111,
+        NOW,
+        ConcentratedLiquidityState(
+            q64,
+            (
+                ConcentratedLiquiditySegment(q64, upper_tick, 1_000_000),
+                ConcentratedLiquiditySegment(upper_tick, upper_tick_2, 1_200_000),
+            ),
+        ),
+    )
+    up_quote = adapter.quote_exact_in(pool, up_state, token_b.mint, 15_000)
+
+    assert down_quote.amount_out > 0
+    assert up_quote.amount_out > 0
+    assert down_quote.pool_fee_amount == 46
+    assert up_quote.pool_fee_amount == 46
+    assert down_quote.pool_fee_source == "raydium-clmm-amm-config"
+    assert down_quote.slot == 110
+    assert down_quote.state_observed_at == NOW
+
+
+def test_concentrated_quote_rejects_trade_beyond_loaded_tick_depth() -> None:
+    token_b = SolanaToken("token-without-transfer-fee", 6)
+    pool = PoolMetadata(
+        "clmm-limited",
+        DexProtocol.ORCA,
+        PoolKind.WHIRLPOOL,
+        USDC,
+        token_b,
+        0,
+        fee_rate_numerator=0,
+        fee_rate_denominator=1_000_000,
+    )
+    q64 = 1 << 64
+    state = PoolStateSnapshot(
+        112,
+        NOW,
+        ConcentratedLiquidityState(
+            q64,
+            (ConcentratedLiquiditySegment(q64 * 99 // 100, q64, 1_000_000),),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="insufficient range"):
+        ConcentratedLiquidityQuoteAdapter().quote_exact_in(
+            pool, state, USDC.mint, 15_000
+        )
+
+
+def test_maximum_quoteable_input_uses_the_shallowest_route_leg() -> None:
+    bridge = SolanaToken("bridge-mint", 6)
+    destination = SolanaToken("destination-mint", 6)
+    registry = DexPoolRegistry()
+    first = PoolMarket(
+        PoolMetadata(
+            "wide-first-pool",
+            DexProtocol.RAYDIUM,
+            PoolKind.CPMM,
+            USDC,
+            bridge,
+            0,
+        ),
+        PoolStateSnapshot(100, NOW, ConstantProductState(1_000_000, 1_000_000)),
+        ConstantProductQuoteAdapter(),
+    )
+    q64 = 1 << 64
+    second = PoolMarket(
+        PoolMetadata(
+            "shallow-second-pool",
+            DexProtocol.ORCA,
+            PoolKind.WHIRLPOOL,
+            destination,
+            bridge,
+            0,
+            fee_rate_numerator=0,
+            fee_rate_denominator=1_000_000,
+        ),
+        PoolStateSnapshot(
+            100,
+            NOW,
+            ConcentratedLiquidityState(
+                q64,
+                (ConcentratedLiquiditySegment(q64, q64 * 101 // 100, 10_000),),
+            ),
+        ),
+        ConcentratedLiquidityQuoteAdapter(),
+    )
+    registry.upsert(first)
+    registry.upsert(second)
+    evaluator = RouteEvaluator(registry)
+    route = SwapRoute(
+        USDC.mint,
+        destination.mint,
+        ("wide-first-pool", "shallow-second-pool"),
+    )
+
+    maximum = maximum_quoteable_input(
+        evaluator,
+        route,
+        minimum_input=10,
+        maximum_input=1_000,
+        sample_inputs=(10, 100, 500),
+        now=NOW,
+    )
+
+    assert 10 <= maximum < 1_000
+    evaluator.quote(route, maximum, now=NOW)
+    with pytest.raises(ValueError):
+        evaluator.quote(route, maximum + 1, now=NOW)
+
 
 
 def test_dlmm_quote_consumes_multiple_on_chain_bins() -> None:

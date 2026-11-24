@@ -4,7 +4,12 @@ import hashlib
 
 import pandas as pd
 
-from quant_research.dex import NetworkFeeEstimate
+from quant_research.dex import (
+    ConcentratedLiquidityQuoteAdapter,
+    DexProtocol,
+    NetworkFeeEstimate,
+    PoolKind,
+)
 from quant_research.dex_market_data import (
     METEORA_BIN_ARRAY_HEADER_SIZE,
     METEORA_BIN_ARRAY_SIZE,
@@ -17,15 +22,20 @@ from quant_research.dex_market_data import (
     DexMarketDataError,
     DexMarketSnapshot,
     DexScreenerClient,
+    ConcentratedTickArray,
     GeckoTerminalClient,
     GeckoTerminalRateLimitError,
     OnchainPoolState,
+    SolanaProgramPoolDiscovery,
     SolanaDexMarketMonitor,
     _anchor_discriminator,
     _base58_encode,
     _byreal_array_ticks,
     _decode_meteora_bin_array,
+    _concentrated_state_from_arrays,
+    _decode_concentrated_tick_array,
     _decode_onchain_pool,
+    _decode_raydium_clmm_fee_rate,
     normalize_dex_id,
 )
 from quant_research.solana_dex import (
@@ -795,6 +805,376 @@ def test_native_pool_decoders_extract_protocol_state_fields() -> None:
     tick_array[64:80] = (456).to_bytes(16, "little")
     parsed_array = _byreal_array_ticks(bytes(tick_array))
     assert parsed_array == (-600, ((-600, -123),))
+
+
+def test_clmm_pool_decoders_include_verified_tick_and_fee_state() -> None:
+    mint_a = bytes([1]) * 32
+    mint_b = bytes([2]) * 32
+    vault_a = bytes([3]) * 32
+    vault_b = bytes([4]) * 32
+    config = bytes([5]) * 32
+
+    raydium = bytearray(1_176)
+    raydium[:8] = _anchor_discriminator("PoolState")
+    raydium[9:41] = config
+    raydium[73:105] = mint_a
+    raydium[105:137] = mint_b
+    raydium[137:169] = vault_a
+    raydium[169:201] = vault_b
+    raydium[233:235] = bytes((6, 9))
+    raydium[235:237] = (8).to_bytes(2, "little")
+    raydium[237:253] = (1_000_000).to_bytes(16, "little")
+    raydium[253:269] = (2**64).to_bytes(16, "little")
+    raydium[269:273] = (0).to_bytes(4, "little", signed=True)
+
+    decoded = _decode_onchain_pool("raydium-clmm", bytes(raydium))
+
+    assert decoded is not None
+    assert decoded.tick_spacing == 8
+    assert decoded.tick_current_index == 0
+    assert decoded.liquidity == 1_000_000
+    assert decoded.fee_config_address == _base58_encode(config)
+    assert decoded.dynamic_fee_active is False
+    assert decoded.fee_rate_numerator is None
+    assert decoded.swaps_enabled is True
+    assert decoded.fee_mode == 0
+
+    raydium[389] = 1 << 4
+    disabled = _decode_onchain_pool("raydium-clmm", bytes(raydium))
+    assert disabled is not None
+    assert disabled.swaps_enabled is False
+    raydium[389] = 0
+    raydium[390] = 7
+    raydium[1_100] = 1
+
+    decoded_pancake = _decode_onchain_pool("pancakeswap-clmm", bytes(raydium))
+    assert decoded_pancake is not None
+    assert decoded_pancake.tick_spacing == 8
+    assert decoded_pancake.dynamic_fee_active is False
+    assert decoded_pancake.fee_mode == 0
+    assert decoded_pancake.swaps_enabled is True
+    raydium[390] = 0
+    raydium[1_100] = 0
+
+    config_data = bytearray(51)
+    config_data[:8] = _anchor_discriminator("AmmConfig")
+    config_data[47:51] = (2_500).to_bytes(4, "little")
+    assert _decode_raydium_clmm_fee_rate(bytes(config_data)) == 2_500
+
+
+def test_ray_clmm_and_pancakeswap_tick_array_layouts_decode_initialized_ticks() -> None:
+    pool_address = _base58_encode(bytes([7]) * 32)
+    for dex_id in ("raydium-clmm", "pancakeswap-clmm"):
+        data = bytearray(44 + 60 * 168)
+        data[:8] = _anchor_discriminator("TickArrayState")
+        data[8:40] = bytes([7]) * 32
+        data[40:44] = (-60).to_bytes(4, "little", signed=True)
+        tick_offset = 44 + 2 * 168
+        data[tick_offset : tick_offset + 4] = (-58).to_bytes(4, "little", signed=True)
+        data[tick_offset + 4 : tick_offset + 20] = (-123).to_bytes(
+            16, "little", signed=True
+        )
+        data[tick_offset + 20 : tick_offset + 36] = (123).to_bytes(16, "little")
+
+        decoded = _decode_concentrated_tick_array(dex_id, bytes(data), pool_address, 1)
+
+        assert decoded is not None
+        assert decoded.start_tick_index == -60
+        assert decoded.ticks == ((-58, -123),)
+
+
+def test_orca_fixed_and_dynamic_tick_array_layouts_decode_liquidity_net() -> None:
+    pool_address = _base58_encode(bytes([8]) * 32)
+    fixed = bytearray(12 + 88 * 113 + 32)
+    fixed[:8] = _anchor_discriminator("FixedTickArray")
+    fixed[8:12] = (-88).to_bytes(4, "little", signed=True)
+    fixed_tick = 12 + 3 * 113
+    fixed[fixed_tick] = 1
+    fixed[fixed_tick + 1 : fixed_tick + 17] = (-44).to_bytes(
+        16, "little", signed=True
+    )
+    fixed[12 + 88 * 113 :] = bytes([8]) * 32
+
+    decoded_fixed = _decode_concentrated_tick_array(
+        "orca-whirlpool", bytes(fixed), pool_address, 1
+    )
+    assert decoded_fixed is not None
+    assert decoded_fixed.start_tick_index == -88
+    assert decoded_fixed.ticks == ((-85, -44),)
+
+    dynamic = bytearray(60 + 88)
+    dynamic[:8] = _anchor_discriminator("DynamicTickArray")
+    dynamic[8:12] = (0).to_bytes(4, "little", signed=True)
+    dynamic[12:44] = bytes([8]) * 32
+    dynamic[44:60] = (1 << 2).to_bytes(16, "little")
+    dynamic[60 + 2] = 1
+    dynamic[60 + 3 : 60 + 19] = (55).to_bytes(16, "little", signed=True)
+    dynamic.extend(bytes(112))
+
+    decoded_dynamic = _decode_concentrated_tick_array(
+        "orca-whirlpool", bytes(dynamic), pool_address, 1
+    )
+    assert decoded_dynamic is not None
+    assert decoded_dynamic.start_tick_index == 0
+    assert decoded_dynamic.ticks == ((2, 55),)
+
+
+def test_concentrated_state_applies_liquidity_net_at_crossed_ticks() -> None:
+    state = OnchainPoolState(
+        "raydium-clmm",
+        "mint-a",
+        "mint-b",
+        sqrt_price_x64=2**64,
+        tick_spacing=1,
+        tick_current_index=0,
+        liquidity=100,
+    )
+
+    concentrated = _concentrated_state_from_arrays(
+        "raydium-clmm",
+        state,
+        (
+            ConcentratedTickArray(-60, ((-1, -100),)),
+            ConcentratedTickArray(0, ((1, 100),)),
+        ),
+    )
+
+    assert concentrated is not None
+    assert any(
+        segment.lower_sqrt_price_x64 < 2**64 <= segment.upper_sqrt_price_x64
+        and segment.liquidity == 100
+        for segment in concentrated.segments
+    )
+    assert any(segment.liquidity == 200 for segment in concentrated.segments)
+
+
+def test_tick_array_account_refresh_is_owner_checked_and_rejects_older_slots() -> None:
+    pool_bytes = bytes([9]) * 32
+    pool_address = _base58_encode(pool_bytes)
+    tick_array_address = _base58_encode(bytes([10]) * 32)
+    monitor = SolanaDexMarketMonitor()
+    monitor._pool_states[pool_address] = OnchainPoolState(
+        "raydium-clmm",
+        "mint-a",
+        "mint-b",
+        tick_spacing=1,
+        tick_current_index=0,
+        liquidity=100,
+        sqrt_price_x64=2**64,
+        dynamic_fee_active=False,
+    )
+    monitor._tick_array_expected_starts[tick_array_address] = (pool_address, 0)
+    monitor._account_roles[tick_array_address] = ("tick_array", pool_address)
+
+    def notification(net: int) -> dict:
+        raw = bytearray(44 + 60 * 168)
+        raw[:8] = _anchor_discriminator("TickArrayState")
+        raw[8:40] = pool_bytes
+        raw[40:44] = (0).to_bytes(4, "little", signed=True)
+        offset = 44 + 168
+        raw[offset : offset + 4] = (1).to_bytes(4, "little", signed=True)
+        raw[offset + 4 : offset + 20] = net.to_bytes(16, "little", signed=True)
+        raw[offset + 20 : offset + 36] = (1).to_bytes(16, "little")
+        return {
+            "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-clmm"],
+            "data": [base64.b64encode(raw).decode(), "base64"],
+        }
+
+    asyncio.run(monitor._account_update(tick_array_address, 200, notification(10)))
+    asyncio.run(monitor._account_update(tick_array_address, 199, notification(20)))
+
+    assert monitor._tick_array_slots[tick_array_address] == 200
+    assert monitor._tick_arrays[tick_array_address].ticks == ((1, 10),)
+
+    asyncio.run(monitor._account_update(tick_array_address, 201, None))
+    assert tick_array_address not in monitor._tick_arrays
+    assert monitor._tick_array_slots[tick_array_address] == 201
+
+
+def test_multiple_account_snapshots_retain_each_accounts_context_slot(monkeypatch) -> None:
+    discovery = SolanaProgramPoolDiscovery(max_account_batch=1)
+    slots = {"pool-a": 300, "pool-b": 305}
+
+    def fake_rpc(method, params):
+        address = params[0][0]
+        return {
+            "context": {"slot": slots[address]},
+            "value": [
+                {
+                    "owner": "program",
+                    "lamports": 1,
+                    "data": [base64.b64encode(b"fixture").decode(), "base64"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(discovery, "_rpc", fake_rpc)
+
+    accounts = discovery.get_multiple_accounts(("pool-a", "pool-b"))
+
+    assert set(accounts) == {"pool-a", "pool-b"}
+    assert discovery.last_multiple_accounts_slot == 305
+    assert discovery.last_account_slots == slots
+
+
+def test_concentrated_pool_state_refresh_rejects_older_slots() -> None:
+    monitor = SolanaDexMarketMonitor()
+    pool_address = "clmm-pool"
+    monitor._apply_pool_state(
+        pool_address,
+        OnchainPoolState(
+            "raydium-clmm", "mint-a", "mint-b", tick_current_index=1
+        ),
+        slot=200,
+    )
+    monitor._apply_pool_state(
+        pool_address,
+        OnchainPoolState(
+            "raydium-clmm", "mint-a", "mint-b", tick_current_index=2
+        ),
+        slot=199,
+    )
+
+    assert monitor._pool_slots[pool_address] == 200
+    assert monitor._pool_states[pool_address].tick_current_index == 1
+
+
+def test_verified_clmm_states_enter_executable_pool_registry() -> None:
+    monitor = SolanaDexMarketMonitor()
+    now = pd.Timestamp.now(tz="UTC")
+    q64 = 1 << 64
+    expected_protocols = {
+        "raydium-clmm": DexProtocol.RAYDIUM,
+        "orca-whirlpool": DexProtocol.ORCA,
+        "pancakeswap-clmm": DexProtocol.PANCAKESWAP,
+    }
+    for index, (dex_id, protocol) in enumerate(expected_protocols.items()):
+        pool_address = f"pool-{dex_id}"
+        token_mint = f"token-{dex_id}"
+        tick_array_address = f"tick-array-{dex_id}"
+        fee_on = 0 if dex_id != "orca-whirlpool" else None
+        state = OnchainPoolState(
+            dex_id,
+            USDC_MINT,
+            token_mint,
+            decimals_a=6,
+            decimals_b=6,
+            sqrt_price_x64=q64,
+            tick_spacing=1,
+            tick_current_index=0,
+            liquidity=100_000,
+            pool_fee_bps=30,
+            fee_rate_numerator=3_000,
+            fee_rate_denominator=1_000_000,
+            fee_config_address=("fee-config" if fee_on == 0 else None),
+            dynamic_fee_active=False if fee_on == 0 else None,
+            fee_mode=fee_on,
+            swaps_enabled=True if fee_on == 0 else None,
+        )
+        monitor._pool_states[pool_address] = state
+        monitor._pool_state_updated_at[pool_address] = now
+        monitor._pool_slots[pool_address] = 100 + index
+        monitor._tick_arrays[tick_array_address] = ConcentratedTickArray(0, ())
+        monitor._tick_array_expected_starts[tick_array_address] = (pool_address, 0)
+        monitor._account_roles[tick_array_address] = ("tick_array", pool_address)
+        monitor.markets[f"solana:{dex_id}:{pool_address}"] = DexMarketSnapshot(
+            f"solana:{dex_id}:{pool_address}",
+            "solana",
+            dex_id,
+            pool_address,
+            USDC_MINT,
+            token_mint,
+            "USDC",
+            dex_id,
+            1.0,
+            1.0,
+            1.0,
+            10_000.0,
+            1_000.0,
+            1,
+            1,
+            30.0,
+            None,
+            now,
+            "fixture",
+        )
+        monitor._mint_programs[USDC_MINT] = SPL_TOKEN_PROGRAM_ID
+        monitor._mint_programs[token_mint] = SPL_TOKEN_PROGRAM_ID
+
+    pools = monitor._executable_pool_markets(now)
+
+    assert {market.metadata.protocol for market in pools} == set(expected_protocols.values())
+    assert all(isinstance(market.adapter, ConcentratedLiquidityQuoteAdapter) for market in pools)
+    assert {market.metadata.kind for market in pools} == {PoolKind.CLMM, PoolKind.WHIRLPOOL}
+    for market in pools:
+        quote = market.adapter.quote_exact_in(
+            market.metadata,
+            market.state,
+            market.metadata.token_b.mint,
+            100,
+        )
+        assert quote.amount_out > 0
+        assert quote.pool_fee_amount > 0
+
+    raydium_pool = "pool-raydium-clmm"
+    raydium_tick_array = "tick-array-raydium-clmm"
+    monitor._tick_arrays.pop(raydium_tick_array)
+    assert raydium_pool not in {
+        market.metadata.address for market in monitor._executable_pool_markets(now)
+    }
+
+    monitor._tick_arrays[raydium_tick_array] = ConcentratedTickArray(0, ())
+    monitor._pool_state_updated_at[raydium_pool] = now - pd.Timedelta(seconds=10)
+    assert raydium_pool not in {
+        market.metadata.address for market in monitor._executable_pool_markets(now)
+    }
+
+
+def test_clmm_pool_registry_rejects_unverified_fee_and_disabled_swap_modes() -> None:
+    monitor = SolanaDexMarketMonitor()
+    now = pd.Timestamp.now(tz="UTC")
+    cases = (
+        ("dynamic", OnchainPoolState(
+            "raydium-clmm", USDC_MINT, "dynamic-token", decimals_a=6, decimals_b=6,
+            sqrt_price_x64=1 << 64, tick_spacing=1, tick_current_index=0,
+            liquidity=100_000, pool_fee_bps=30, fee_rate_numerator=3_000,
+            fee_config_address="dynamic-config", dynamic_fee_active=True,
+            fee_mode=0, swaps_enabled=True,
+        )),
+        ("unknown-fee", OnchainPoolState(
+            "pancakeswap-clmm", USDC_MINT, "unknown-fee-token", decimals_a=6,
+            decimals_b=6, sqrt_price_x64=1 << 64, tick_spacing=1,
+            tick_current_index=0, liquidity=100_000, pool_fee_bps=None,
+            fee_rate_numerator=None, fee_config_address="unknown-config",
+            dynamic_fee_active=False, fee_mode=0, swaps_enabled=True,
+        )),
+        ("disabled", OnchainPoolState(
+            "raydium-clmm", USDC_MINT, "disabled-token", decimals_a=6, decimals_b=6,
+            sqrt_price_x64=1 << 64, tick_spacing=1, tick_current_index=0,
+            liquidity=100_000, pool_fee_bps=30, fee_rate_numerator=3_000,
+            fee_config_address="disabled-config", dynamic_fee_active=False,
+            fee_mode=0, swaps_enabled=False,
+        )),
+    )
+    for index, (label, state) in enumerate(cases):
+        pool_address = f"pool-{label}"
+        token_mint = state.mint_b
+        tick_array_address = f"tick-array-{label}"
+        monitor._pool_states[pool_address] = state
+        monitor._pool_state_updated_at[pool_address] = now
+        monitor._pool_slots[pool_address] = 100 + index
+        monitor._tick_arrays[tick_array_address] = ConcentratedTickArray(0, ())
+        monitor._tick_array_expected_starts[tick_array_address] = (pool_address, 0)
+        monitor._account_roles[tick_array_address] = ("tick_array", pool_address)
+        monitor.markets[f"solana:{state.dex_id}:{pool_address}"] = DexMarketSnapshot(
+            f"solana:{state.dex_id}:{pool_address}", "solana", state.dex_id,
+            pool_address, USDC_MINT, token_mint, "USDC", label, 1.0, 1.0, 1.0,
+            10_000.0, 1_000.0, 1, 1, None, None, now, "fixture",
+        )
+        monitor._mint_programs[USDC_MINT] = SPL_TOKEN_PROGRAM_ID
+        monitor._mint_programs[token_mint] = SPL_TOKEN_PROGRAM_ID
+
+    assert monitor._executable_pool_markets(now) == ()
 
 
 def test_meteora_dlmm_fee_uses_live_volatility_state_and_time_decay() -> None:
