@@ -2041,7 +2041,7 @@ class SolanaDexMarketMonitor:
                 if mint not in desired:
                     desired[mint] = "base64"
                     roles[mint] = ("mint", mint)
-            if market.dex_id == "pump-fun":
+            if market.dex_id in {"pump-fun", "raydium-launchlab"}:
                 desired[market.pool_address] = "base64"
                 roles[market.pool_address] = ("pool_state", market.pool_address)
         if len(desired) > self.max_account_subscriptions:
@@ -2219,12 +2219,14 @@ class SolanaDexMarketMonitor:
         if kind == "pool_state":
             raw = self._raw_account_data(data)
             owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
-            if raw is None or owner != PUMP_PROGRAM_ID:
+            dex_id = SOLANA_DEX_OWNER_TO_ID.get(owner)
+            if raw is None or dex_id is None or self._pool_program_owners.get(key, owner) != owner:
                 return
-            state = _decode_onchain_pool("pump-fun", raw)
+            state = _decode_onchain_pool(dex_id, raw)
             if state is not None:
                 self._apply_pool_state(key, state, slot)
-                self._refresh_pumpswap_fee_rates()
+                if dex_id in {"pumpswap", "pump-fun"}:
+                    self._refresh_pumpswap_fee_rates()
             return
         if kind == "fee_config":
             raw = self._raw_account_data(data)
