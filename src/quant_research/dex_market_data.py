@@ -2555,11 +2555,15 @@ class SolanaDexMarketMonitor:
         self._byreal_tick_arrays.update(byreal_tick_arrays)
         if not discoveries and not self._prioritized_addresses():
             return
+        # Fee resolution covers every pool shown in the dashboard, not only
+        # the smaller websocket watch set used for live price updates. Fetch
+        # the remaining market accounts directly so pools outside the top
+        # monitored set can still have their protocol fees decoded.
         target_pool_addresses = {
-            address
-            for address in self._prioritized_addresses()
-            if address not in self._pool_program_owners
-            or self._pool_program_owners[address] == PUMP_PROGRAM_ID
+            market.pool_address
+            for market in self._eligible_markets()
+            if market.pool_address not in self._pool_program_owners
+            or self._pool_program_owners[market.pool_address] == PUMP_PROGRAM_ID
         }
         concentrated_ids = {
             "raydium-cpmm",
@@ -2881,7 +2885,9 @@ class SolanaDexMarketMonitor:
                 if discovery.dex_id == "meteora-dlmm" and pool_account is not None:
                     self._meteora_pool_raw[discovery.pool_address] = (
                         pool_account.data,
-                        pool_account.slot,
+                        pool_account_slots.get(
+                            discovery.pool_address, pool_snapshot_slot
+                        ),
                         _utc_now(),
                     )
                 pool_slot = pool_account_slots.get(
@@ -2917,7 +2923,8 @@ class SolanaDexMarketMonitor:
                     continue
                 if address in mints and len(raw) >= 45:
                     self._mint_raw_data[address] = raw
-                    self._mint_slots[address] = account.slot
+                    account_slot = pool_account_slots.get(address, pool_snapshot_slot)
+                    self._mint_slots[address] = account_slot
                     self._mint_decimals[address] = raw[44]
                     self._mint_programs[address] = account.owner
                     if len(raw) >= 44:
@@ -2934,12 +2941,16 @@ class SolanaDexMarketMonitor:
                 elif address in vaults and len(raw) >= 72:
                     self._vault_amounts[address] = float(_u64(raw, 64))
                     self._vault_raw_amounts[address] = _u64(raw, 64)
-                    self._vault_slots[address] = 0
+                    self._vault_slots[address] = pool_account_slots.get(
+                        address, pool_snapshot_slot
+                    )
                     self._vault_updated_at[address] = _utc_now()
             snapshots = [
                 self._snapshot_from_onchain_state(discovery.pool_address, discovery.state)
                 for discovery in discoveries
                 if f"solana:{discovery.dex_id}:{discovery.pool_address}" not in self.markets
+                and discovery.state.mint_a
+                and discovery.state.mint_b
             ]
             self._canonicalize_market_program_owners()
         if snapshots:
@@ -3065,19 +3076,6 @@ class SolanaDexMarketMonitor:
                 state is None
                 or state.dex_id != "pumpswap"
                 or state.creator is None
-                or state.vault_a is None
-                or state.vault_b is None
-            ):
-                continue
-            base_reserve = self._vault_raw_amounts.get(state.vault_a)
-            quote_reserve = self._vault_raw_amounts.get(state.vault_b)
-            base_supply = self._mint_supplies.get(state.mint_a)
-            if (
-                base_reserve is None
-                or quote_reserve is None
-                or base_supply is None
-                or base_reserve <= 0
-                or base_supply <= 0
             ):
                 continue
             try:
@@ -3085,12 +3083,25 @@ class SolanaDexMarketMonitor:
                     [b"pool-authority", _base58_decode(state.mint_a)], PUMP_PROGRAM_ID
                 )
                 canonical = state.creator == canonical_creator
-                effective_quote_reserve = quote_reserve + state.virtual_quote_reserves
-                market_cap = (
-                    base_supply * effective_quote_reserve // base_reserve
-                    if canonical and effective_quote_reserve > 0
-                    else None
-                )
+                market_cap = None
+                if canonical:
+                    if state.vault_a is None or state.vault_b is None:
+                        continue
+                    base_reserve = self._vault_raw_amounts.get(state.vault_a)
+                    quote_reserve = self._vault_raw_amounts.get(state.vault_b)
+                    base_supply = self._mint_supplies.get(state.mint_a)
+                    if (
+                        base_reserve is None
+                        or quote_reserve is None
+                        or base_supply is None
+                        or base_reserve <= 0
+                        or base_supply <= 0
+                    ):
+                        continue
+                    effective_quote_reserve = quote_reserve + state.virtual_quote_reserves
+                    if effective_quote_reserve <= 0:
+                        continue
+                    market_cap = base_supply * effective_quote_reserve // base_reserve
                 fees = fee_config.fees_for_pool(
                     canonical=canonical,
                     market_cap=market_cap,
@@ -5126,12 +5137,20 @@ class SolanaDexMarketMonitor:
         snapshots = list(self.client.discover())
         snapshots.extend(self.secondary_client.discover())
         self._merge(snapshots)
+        onchain_error = None
         if self.onchain_discovery is not None:
-            self._discover_onchain()
+            try:
+                self._discover_onchain()
+            except Exception as exc:
+                # A malformed or unavailable pool account must not prevent
+                # independent API/config fee resolvers from updating rows.
+                onchain_error = f"On-chain pool refresh failed: {exc}"
         self._resolve_protocol_fees()
         errors = [
             error for error in (self.client.last_error, self.secondary_client.last_error) if error
         ]
+        if onchain_error:
+            errors.append(onchain_error)
         self.stats.last_error = " | ".join(errors) if errors else None
         self._sync_api_stats()
         self._last_discovery = time.monotonic()
