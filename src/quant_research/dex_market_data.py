@@ -53,8 +53,10 @@ from .dex import (
     RouteEvaluator,
     SolanaToken,
     TokenTransferFeeConfig,
+    UnsupportedPoolState,
     find_cycles,
     maximum_quoteable_input,
+    meteora_damm_v2_fee_numerator,
     optimize_route,
 )
 from .meteora_dlmm_bridge import quote_exact_in as meteora_sdk_quote_exact_in
@@ -439,6 +441,10 @@ class OnchainPoolState:
     damm_fee_period_frequency: int = 0
     damm_fee_number_of_periods: int = 0
     damm_fee_reduction_factor: int = 0
+    damm_sqrt_price_step_bps: int = 0
+    damm_scheduler_expiration_duration: int = 0
+    damm_init_sqrt_price_x64: int = 0
+    damm_current_sqrt_price_x64: int = 0
     fee_config: str | None = None
     tick_spacing: int | None = None
     tick_current: int | None = None
@@ -670,10 +676,10 @@ def _decode_onchain_pool(
     if dex_id == "meteora-damm-v2":
         # cp-amm::state::Pool is a zero-copy 1104-byte account. These offsets
         # are from MeteoraAg/damm-v2's Pool and PoolFeesStruct definitions.
-        # This decoder intentionally enables only compounding pools using the
-        # deprecated flat RateLimiter base fee, with dynamic fees disabled.
-        # Other fee modes need their current slot/time or price-scheduler
-        # inputs and remain explicitly unquotable.
+        # The pool's base-fee union is stored in PoolFeesStruct's 32-byte
+        # BaseFeeInfo. Its union members share the same bytes but have
+        # mode-specific meanings, so decode those fields only after reading
+        # base_fee_mode.
         if len(data) < 1112 or data[:8] != _anchor_discriminator("Pool"):
             return None
         collect_fee_mode = data[8 + 476]
@@ -692,7 +698,8 @@ def _decode_onchain_pool(
         fee_numerator = _u64(data, 8 + 8)
         if (
             collect_fee_mode != 2
-            or base_fee_mode not in (0, 1, 2)
+            or base_fee_mode not in (0, 1, 2, 3, 4)
+            or fee_version not in (0, 1)
             or dynamic_fee_initialized not in (0, 1)
             or (
                 dynamic_fee_initialized == 1
@@ -705,7 +712,24 @@ def _decode_onchain_pool(
             or number_of_periods == 0
             or period_frequency == 0
             or reduction_factor == 0
-            or reduction_factor >= 10_000
+            or (base_fee_mode == 1 and reduction_factor >= 10_000)
+            or (base_fee_mode == 0 and reduction_factor * number_of_periods > fee_numerator)
+        ):
+            return None
+        sqrt_price_step_bps = _u32(data, 32) if base_fee_mode in (3, 4) else 0
+        scheduler_expiration_duration = _u32(data, 36) if base_fee_mode in (3, 4) else 0
+        if base_fee_mode in (3, 4) and (
+            activation_type not in (0, 1)
+            or number_of_periods == 0
+            or sqrt_price_step_bps == 0
+            or scheduler_expiration_duration == 0
+            or reduction_factor == 0
+            or (base_fee_mode == 4 and reduction_factor >= 10_000)
+            or (base_fee_mode == 3 and reduction_factor * number_of_periods > fee_numerator)
+        ):
+            return None
+        if base_fee_mode in (3, 4) and (
+            _u128(data, 152) == 0 or _u128(data, 456) == 0
         ):
             return None
         if protocol_fee_percent > 100 or compounding_fee_bps > 10_000:
@@ -738,6 +762,10 @@ def _decode_onchain_pool(
             damm_fee_period_frequency=period_frequency,
             damm_fee_number_of_periods=number_of_periods,
             damm_fee_reduction_factor=reduction_factor,
+            damm_sqrt_price_step_bps=sqrt_price_step_bps,
+            damm_scheduler_expiration_duration=scheduler_expiration_duration,
+            damm_init_sqrt_price_x64=_u128(data, 152),
+            damm_current_sqrt_price_x64=_u128(data, 456),
         )
     if dex_id == "meteora-dbc":
         if len(data) < 424 or data[:8] != _anchor_discriminator("VirtualPool"):
@@ -1879,6 +1907,7 @@ class DexMonitorStats:
 
 ProgramUpdateHandler = Callable[[str, str, int, bytes], Awaitable[None]]
 AccountUpdateHandler = Callable[[str, int, object], Awaitable[None]]
+SlotUpdateHandler = Callable[[int], Awaitable[None]]
 
 
 class SolanaProgramWatcher:
@@ -2042,6 +2071,7 @@ class SolanaAccountWatcher:
         descriptors: Callable[[], Mapping[str, str]],
         on_update: AccountUpdateHandler,
         stop_event: asyncio.Event,
+        on_slot: SlotUpdateHandler | None = None,
     ) -> None:
         try:
             from websockets.asyncio.client import connect
@@ -2063,6 +2093,19 @@ class SolanaAccountWatcher:
                     address_subscriptions: dict[str, int] = {}
                     active_descriptors: dict[str, str] = {}
                     next_request_id = 1
+                    slot_request_id = 0
+                    slot_subscription: int | None = None
+                    if on_slot is not None:
+                        await socket.send(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": slot_request_id,
+                                    "method": "slotSubscribe",
+                                    "params": [],
+                                }
+                            )
+                        )
 
                     async def subscribe(address: str, encoding: str) -> None:
                         nonlocal next_request_id
@@ -2132,6 +2175,9 @@ class SolanaAccountWatcher:
                             await reconcile()
                             continue
                         if "result" in message and isinstance(message["result"], int):
+                            if message.get("id") == slot_request_id:
+                                slot_subscription = message["result"]
+                                continue
                             address = pending.pop(message.get("id"), None)
                             if address is not None:
                                 subscriptions[message["result"]] = address
@@ -2141,10 +2187,25 @@ class SolanaAccountWatcher:
                                 )
                             continue
                         if "error" in message:
+                            if message.get("id") == slot_request_id:
+                                self.stats.last_error = f"slotSubscribe failed: {message['error']}"
+                                continue
                             address = pending.pop(message.get("id"), None)
                             if address is not None:
                                 active_descriptors.pop(address, None)
                             self.stats.last_error = str(message["error"])
+                            continue
+                        if message.get("method") == "slotNotification":
+                            params = message.get("params") or {}
+                            if (
+                                slot_subscription is not None
+                                and params.get("subscription") == slot_subscription
+                                and on_slot is not None
+                            ):
+                                slot_info = (params.get("result") or {})
+                                slot = int(slot_info.get("slot", 0))
+                                if slot > 0:
+                                    await on_slot(slot)
                             continue
                         if message.get("method") != "accountNotification":
                             continue
@@ -2224,6 +2285,8 @@ class SolanaDexMarketMonitor:
         self._account_roles: dict[str, tuple[str, str]] = {}
         self._pool_states: dict[str, OnchainPoolState] = {}
         self._pool_state_slots: dict[str, int] = {}
+        self._current_slot: int | None = None
+        self._current_slot_updated_at: pd.Timestamp | None = None
         self._dbc_configs: dict[str, DbcConfigState] = {}
         self._pool_slots: dict[str, int] = {}
         self._meteora_bin_arrays: dict[tuple[str, int], MeteoraBinArray] = {}
@@ -3250,6 +3313,11 @@ class SolanaDexMarketMonitor:
         if state is None:
             return
         with self._state_lock:
+            if slot is not None and slot > 0:
+                self._current_slot = max(self._current_slot or 0, slot)
+                self._current_slot_updated_at = _utc_now()
+            if state.dex_id == "meteora-damm-v2":
+                state = self._resolve_damm_pool_fee(state, slot)
             previous_slot = self._pool_slots.get(pool_address)
             if slot and previous_slot is not None and slot < previous_slot:
                 return
@@ -3329,7 +3397,73 @@ class SolanaDexMarketMonitor:
                 self._refresh_pumpswap_fee_rates()
             self._refresh_route_opportunities()
 
+    def _resolve_damm_pool_fee(
+        self, state: OnchainPoolState, observed_slot: int | None = None
+    ) -> OnchainPoolState:
+        """Set dashboard fee metadata from the active DAMM v2 fee schedule."""
+
+        if state.pool_fee_numerator is None:
+            return replace(state, pool_fee_bps=None)
+        point = (
+            (self._current_slot or observed_slot)
+            if state.damm_activation_type == 0
+            else int(time.time())
+        )
+        fee_state = MeteoraDammV2CompoundingState(
+            reserve_a=state.reserve_a or 1,
+            reserve_b=state.reserve_b or 1,
+            fee_numerator=state.pool_fee_numerator,
+            protocol_fee_percent=state.protocol_fee_percent,
+            compounding_fee_bps=state.compounding_fee_bps,
+            volatility_accumulator=state.damm_volatility_accumulator,
+            variable_fee_control=state.damm_variable_fee_control,
+            bin_step=state.damm_bin_step,
+            max_volatility_accumulator=state.damm_max_volatility_accumulator,
+            maximum_fee_numerator=state.damm_max_fee_numerator,
+            base_fee_mode=state.damm_base_fee_mode,
+            activation_point=state.damm_activation_point,
+            activation_type=state.damm_activation_type,
+            fee_period_frequency=state.damm_fee_period_frequency,
+            fee_number_of_periods=state.damm_fee_number_of_periods,
+            fee_reduction_factor=state.damm_fee_reduction_factor,
+            sqrt_price_step_bps=state.damm_sqrt_price_step_bps,
+            scheduler_expiration_duration=state.damm_scheduler_expiration_duration,
+            init_sqrt_price_x64=state.damm_init_sqrt_price_x64,
+            current_sqrt_price_x64=state.damm_current_sqrt_price_x64,
+            current_slot=self._current_slot or observed_slot,
+        )
+        try:
+            numerator = meteora_damm_v2_fee_numerator(fee_state, point)
+        except (UnsupportedPoolState, ValueError):
+            return replace(state, pool_fee_bps=None)
+        return replace(state, pool_fee_bps=numerator * 10_000 / 1_000_000_000)
+
+    async def _slot_update(self, slot: int) -> None:
+        if slot <= 0:
+            return
+        with self._state_lock:
+            if self._current_slot is not None and slot <= self._current_slot:
+                return
+            self._current_slot = slot
+            self._current_slot_updated_at = _utc_now()
+            updates: dict[str, tuple[float, str]] = {}
+            for address, state in tuple(self._pool_states.items()):
+                if state.dex_id != "meteora-damm-v2":
+                    continue
+                resolved = self._resolve_damm_pool_fee(state, slot)
+                self._pool_states[address] = resolved
+                if resolved.pool_fee_bps is not None:
+                    updates[address] = (
+                        resolved.pool_fee_bps,
+                        ONCHAIN_POOL_FEE_SOURCES["meteora-damm-v2"],
+                    )
+            self._apply_protocol_fee_updates(updates)
+
     async def _account_update(self, address: str, slot: int, data: object) -> None:
+        if slot > 0:
+            with self._state_lock:
+                self._current_slot = max(self._current_slot or 0, slot)
+                self._current_slot_updated_at = _utc_now()
         role = self._account_roles.get(address)
         if role is None:
             return
@@ -3929,6 +4063,15 @@ class SolanaDexMarketMonitor:
                     or state.pool_fee_numerator is None
                     or state.collect_fee_mode != 2
                     or slot_a <= 0
+                    or (
+                        state.damm_activation_type == 0
+                        and state.damm_base_fee_mode in (0, 1, 3, 4)
+                        and (
+                            self._current_slot is None
+                            or self._current_slot_updated_at is None
+                            or (now - self._current_slot_updated_at).total_seconds() > 10.0
+                        )
+                    )
                 ):
                     continue
             elif is_dbc:
@@ -4124,6 +4267,11 @@ class SolanaDexMarketMonitor:
                     fee_period_frequency=state.damm_fee_period_frequency,
                     fee_number_of_periods=state.damm_fee_number_of_periods,
                     fee_reduction_factor=state.damm_fee_reduction_factor,
+                    sqrt_price_step_bps=state.damm_sqrt_price_step_bps,
+                    scheduler_expiration_duration=state.damm_scheduler_expiration_duration,
+                    init_sqrt_price_x64=state.damm_init_sqrt_price_x64,
+                    current_sqrt_price_x64=state.damm_current_sqrt_price_x64,
+                    current_slot=self._current_slot,
                 ) if is_damm_v2 else ConstantProductState(
                     reserve_a,
                     reserve_b,
@@ -4561,6 +4709,10 @@ class SolanaDexMarketMonitor:
     def onchain_update(self, dex_id: str, pool_address: str, slot: int, data: bytes) -> None:
         """Decode native pool state and update its current indicative price."""
         now = _utc_now()
+        if slot > 0:
+            with self._state_lock:
+                self._current_slot = max(self._current_slot or 0, slot)
+                self._current_slot_updated_at = _utc_now()
         state = _decode_onchain_pool(dex_id, data)
         if state is not None:
             if dex_id == "meteora-dlmm":
@@ -4595,6 +4747,7 @@ class SolanaDexMarketMonitor:
                     self._account_descriptors_snapshot,
                     self._account_update,
                     self.stop_event,
+                    self._slot_update,
                 )
             )
         try:
