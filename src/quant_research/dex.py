@@ -31,6 +31,7 @@ class PoolKind(str, Enum):
     CLMM = "clmm"
     DLMM = "dlmm"
     DYNAMIC_AMM = "dynamic_amm"
+    DYNAMIC_BONDING_CURVE = "dynamic_bonding_curve"
     WHIRLPOOL = "whirlpool"
 
 
@@ -212,6 +213,88 @@ class ConstantProductState:
     def __post_init__(self) -> None:
         if self.reserve_a <= 0 or self.reserve_b <= 0:
             raise ValueError("constant-product reserves must be positive")
+
+
+@dataclass(frozen=True)
+class MeteoraDammV2CompoundingState:
+    """Verified DAMM v2 compounding-pool reserves and fee for one quote point.
+
+    DAMM v2 compounding pools use the constant-product liquidity handler. Fee
+    resolution is deliberately done by the account decoder for the quote's
+    current slot/time; unknown scheduler or dynamic-fee state must not be
+    represented by this state.
+    """
+
+    reserve_a: int
+    reserve_b: int
+    fee_numerator: int
+    fee_denominator: int = 1_000_000_000
+    fee_in_token_b: bool = True
+    protocol_fee_percent: int = 20
+    compounding_fee_bps: int = 0
+    volatility_accumulator: int = 0
+    variable_fee_control: int = 0
+    bin_step: int = 0
+    max_volatility_accumulator: int = 0
+    maximum_fee_numerator: int = 990_000_000
+    base_fee_mode: int = 2
+    activation_point: int = 0
+    activation_type: int = 1
+    fee_period_frequency: int = 0
+    fee_number_of_periods: int = 0
+    fee_reduction_factor: int = 0
+
+    def __post_init__(self) -> None:
+        if self.reserve_a <= 0 or self.reserve_b <= 0:
+            raise ValueError("DAMM v2 reserves must be positive")
+        if not 0 <= self.fee_numerator < self.fee_denominator:
+            raise ValueError("DAMM v2 fee numerator is invalid")
+        if (
+            not 0 <= self.protocol_fee_percent <= 100
+            or not 0 <= self.compounding_fee_bps <= BASIS_POINTS
+        ):
+            raise ValueError("DAMM v2 fee split is invalid")
+
+
+@dataclass(frozen=True)
+class DynamicBondingCurveState:
+    """DBC curve points and the verified flat fee for one exact-in quote."""
+
+    sqrt_price_x64: int
+    curve: tuple[tuple[int, int], ...]
+    fee_numerator: int
+    activation_point: int
+    quote_to_base_fee: bool = True
+    fee_denominator: int = 1_000_000_000
+    maximum_base_input: int = 0
+    maximum_quote_input: int = 0
+    fee_mode: int = 2
+    fee_period_frequency: int = 0
+    fee_number_of_periods: int = 0
+    fee_reduction_factor: int = 0
+    volatility_accumulator: int = 0
+    variable_fee_control: int = 0
+    bin_step: int = 0
+    activation_type: int = 1
+    migration_sqrt_price_x64: int = 0
+    sqrt_start_price_x64: int = 0
+    max_volatility_accumulator: int = 0
+
+    def __post_init__(self) -> None:
+        if self.sqrt_price_x64 <= 0 or not self.curve:
+            raise ValueError("DBC curve state is incomplete")
+        if any(price <= 0 or liquidity <= 0 for price, liquidity in self.curve):
+            raise ValueError("DBC curve contains an invalid price or liquidity")
+        prices = [price for price, _ in self.curve]
+        if prices != sorted(set(prices)):
+            raise ValueError("DBC curve prices must be strictly ascending")
+        if not 0 <= self.fee_numerator < self.fee_denominator:
+            raise ValueError("DBC fee numerator is invalid")
+        if self.activation_type not in (0, 1):
+            raise ValueError("DBC activation type is invalid")
+        if self.migration_sqrt_price_x64 and self.sqrt_start_price_x64:
+            if self.migration_sqrt_price_x64 <= self.sqrt_start_price_x64:
+                raise ValueError("DBC price bounds are invalid")
 
 
 @dataclass(frozen=True)
@@ -682,6 +765,305 @@ class ConstantProductQuoteAdapter:
             input_transfer_source,
             output_transfer_source,
             state.observed_at,
+        )
+
+
+class MeteoraDammV2QuoteAdapter:
+    """Quote DAMM v2 compounding pools using Meteora's exact-in invariant."""
+
+    def quote_exact_in(
+        self,
+        pool: PoolMetadata,
+        state: PoolStateSnapshot,
+        token_in: str,
+        amount_in: int,
+        *,
+        now: object | None = None,
+    ) -> SwapQuote:
+        if amount_in <= 0:
+            raise ValueError("swap input must be positive")
+        if pool.protocol != DexProtocol.METEORA or pool.kind != PoolKind.DYNAMIC_AMM:
+            raise UnsupportedPoolState("DAMM v2 adapter requires a Meteora dynamic AMM pool")
+        if not isinstance(state.state, MeteoraDammV2CompoundingState):
+            raise UnsupportedPoolState(f"DAMM v2 quote state is unavailable for {pool.address}")
+        if token_in not in pool.mints:
+            raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
+
+        s = state.state
+        fee_numerator = s.fee_numerator
+        if s.base_fee_mode in (0, 1) and s.fee_period_frequency:
+            current_point = (
+                int((_utc(now) if now is not None else state.observed_at).timestamp())
+                if s.activation_type == 1
+                else state.slot
+            )
+            elapsed = max(0, current_point - s.activation_point)
+            period = min(s.fee_number_of_periods, elapsed // s.fee_period_frequency)
+            if s.base_fee_mode == 0:
+                fee_numerator = max(0, fee_numerator - period * s.fee_reduction_factor)
+            else:
+                q64 = 1 << 64
+                factor = q64 - s.fee_reduction_factor * q64 // 10_000
+                result = q64
+                exponent = int(period)
+                while exponent:
+                    if exponent & 1:
+                        result = result * factor >> 64
+                    factor = factor * factor >> 64
+                    exponent >>= 1
+                fee_numerator = fee_numerator * result >> 64
+        if s.variable_fee_control:
+            volatility = min(
+                s.volatility_accumulator,
+                s.max_volatility_accumulator or s.volatility_accumulator,
+            )
+            volatility_step = volatility * s.bin_step
+            fee_numerator = min(
+                s.maximum_fee_numerator,
+                fee_numerator
+                + _ceil_div(
+                    volatility_step * volatility_step * s.variable_fee_control,
+                    100_000_000_000,
+                ),
+            )
+        token_a_to_b = token_in == pool.token_a.mint
+        reserve_in, reserve_out = (
+            (s.reserve_a, s.reserve_b) if token_a_to_b else (s.reserve_b, s.reserve_a)
+        )
+        token_out = pool.other_token(token_in)
+        input_token = pool.token(token_in)
+        input_fee, input_bps, input_source = input_token.transfer_fee_for(amount_in)
+        net_input = amount_in - input_fee
+        # DAMM v2 rounds each fee up. Depending on fee collection mode the
+        # fee may be taken from input or output; Only-B/compounding pools
+        # always collect in token B.
+        fees_on_input = not s.fee_in_token_b or token_a_to_b is False
+        fee = (
+            (net_input * fee_numerator + s.fee_denominator - 1) // s.fee_denominator
+            if fees_on_input
+            else 0
+        )
+        curve_input = net_input - fee
+        if curve_input <= 0:
+            raise ValueError("swap input is consumed by DAMM v2 fees")
+        gross_out = reserve_out * curve_input // (reserve_in + curve_input)
+        if gross_out <= 0:
+            raise ValueError("swap output rounds to zero")
+        if not fees_on_input:
+            fee = (gross_out * fee_numerator + s.fee_denominator - 1) // s.fee_denominator
+        raw_out = gross_out - fee
+        if raw_out <= 0:
+            raise ValueError("DAMM v2 fee consumes the swap output")
+        out_fee, out_bps, out_source = token_out.transfer_fee_for(raw_out)
+        price_impact = max(
+            0.0,
+            (1.0 - (raw_out / curve_input) / (reserve_out / reserve_in)) * BASIS_POINTS,
+        )
+        total_fee_bps = fee_numerator * BASIS_POINTS / s.fee_denominator
+        fee_mint = token_in if fees_on_input else token_out.mint
+        protocol_bps = int(total_fee_bps * s.protocol_fee_percent / 100)
+        distributable_bps = max(0, total_fee_bps - protocol_bps)
+        compounding_bps = int(distributable_bps * s.compounding_fee_bps / BASIS_POINTS)
+        claiming_bps = max(0, distributable_bps - compounding_bps)
+        return SwapQuote(
+            pool.address, pool.protocol, pool.kind, token_in, token_out.mint,
+            amount_in, raw_out - out_fee, raw_out, fee, input_fee, out_fee,
+            price_impact, state.slot, round(total_fee_bps),
+            "meteora-damm-v2-pool-fee-state", input_bps, out_bps,
+            input_source, out_source, state.observed_at, fee_mint,
+            (
+                ("protocol", protocol_bps),
+                ("compounding", compounding_bps),
+                ("claiming", claiming_bps),
+            ),
+        )
+
+
+class DynamicBondingCurveQuoteAdapter:
+    """Meteora DBC exact-input walker over verified Q64 liquidity points."""
+
+    _Q64 = 1 << 64
+
+    def quote_exact_in(
+        self,
+        pool: PoolMetadata,
+        state: PoolStateSnapshot,
+        token_in: str,
+        amount_in: int,
+        *,
+        now: object | None = None,
+    ) -> SwapQuote:
+        if amount_in <= 0:
+            raise ValueError("swap input must be positive")
+        if pool.protocol != DexProtocol.METEORA or pool.kind != PoolKind.DYNAMIC_BONDING_CURVE:
+            raise UnsupportedPoolState("DBC adapter requires a Meteora bonding-curve pool")
+        if not isinstance(state.state, DynamicBondingCurveState):
+            raise UnsupportedPoolState(f"DBC quote state is unavailable for {pool.address}")
+        if token_in not in pool.mints:
+            raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
+
+        curve_state = state.state
+        fee_numerator = curve_state.fee_numerator
+        if curve_state.fee_mode in (0, 1) and curve_state.fee_period_frequency:
+            current_point = (
+                state.slot
+                if curve_state.activation_type == 0
+                else int((_utc(now) if now is not None else state.observed_at).timestamp())
+            )
+            elapsed = max(0, current_point - curve_state.activation_point)
+            period = min(
+                curve_state.fee_number_of_periods,
+                elapsed // curve_state.fee_period_frequency,
+            )
+            if curve_state.fee_mode == 0:
+                fee_numerator = max(
+                    0,
+                    fee_numerator - period * curve_state.fee_reduction_factor,
+                )
+            else:
+                q64 = 1 << 64
+                factor = q64 - curve_state.fee_reduction_factor * q64 // 10_000
+                result = q64
+                exponent = int(period)
+                while exponent:
+                    if exponent & 1:
+                        result = result * factor >> 64
+                    factor = factor * factor >> 64
+                    exponent >>= 1
+                fee_numerator = fee_numerator * result >> 64
+        if curve_state.variable_fee_control:
+            volatility = min(
+                curve_state.volatility_accumulator,
+                curve_state.max_volatility_accumulator
+                or curve_state.volatility_accumulator,
+            )
+            volatility_step = volatility * curve_state.bin_step
+            variable_fee = _ceil_div(
+                volatility_step * volatility_step * curve_state.variable_fee_control,
+                100_000_000_000,
+            )
+            fee_numerator = min(990_000_000, fee_numerator + variable_fee)
+        base_to_quote = token_in == pool.token_a.mint
+        token_out = pool.other_token(token_in)
+        input_token = pool.token(token_in)
+        input_transfer_fee, input_transfer_bps, input_transfer_source = (
+            input_token.transfer_fee_for(amount_in)
+        )
+        amount_after_transfer = amount_in - input_transfer_fee
+        fee_on_input = curve_state.quote_to_base_fee and not base_to_quote
+        fee = (
+            _ceil_div(
+                amount_after_transfer * fee_numerator,
+                curve_state.fee_denominator,
+            )
+            if fee_on_input
+            else 0
+        )
+        amount_left = amount_after_transfer - fee
+        sqrt_price = curve_state.sqrt_price_x64
+        output_before_fee = 0
+
+        if base_to_quote:
+            for index in range(len(curve_state.curve) - 2, -1, -1):
+                target_price, _ = curve_state.curve[index]
+                liquidity = curve_state.curve[index + 1][1]
+                if not target_price or not liquidity or target_price >= sqrt_price:
+                    continue
+                maximum = _ceil_div(
+                    liquidity * (sqrt_price - target_price) * self._Q64,
+                    sqrt_price * target_price,
+                )
+                if amount_left < maximum:
+                    next_price = (
+                        liquidity * sqrt_price * self._Q64
+                        // (liquidity * self._Q64 + amount_left * sqrt_price)
+                    )
+                    output_before_fee += liquidity * (sqrt_price - next_price) // self._Q64
+                    sqrt_price = next_price
+                    amount_left = 0
+                    break
+                output_before_fee += liquidity * (sqrt_price - target_price) // self._Q64
+                sqrt_price = target_price
+                amount_left -= maximum
+            if amount_left:
+                target_price = curve_state.sqrt_start_price_x64 or curve_state.curve[0][0]
+                liquidity = curve_state.curve[0][1]
+                next_price = liquidity * sqrt_price * self._Q64 // (
+                    liquidity * self._Q64 + amount_left * sqrt_price
+                )
+                if next_price < target_price:
+                    next_price = target_price
+                    consumed = _ceil_div(
+                        liquidity * (sqrt_price - next_price) * self._Q64,
+                        sqrt_price * next_price,
+                    )
+                    amount_left -= consumed
+                else:
+                    amount_left = 0
+                output_before_fee += liquidity * (sqrt_price - next_price) // self._Q64
+                sqrt_price = next_price
+        else:
+            for target_price, liquidity in curve_state.curve:
+                if not target_price or not liquidity:
+                    break
+                if target_price <= sqrt_price:
+                    continue
+                if curve_state.migration_sqrt_price_x64:
+                    target_price = min(target_price, curve_state.migration_sqrt_price_x64)
+                maximum = _ceil_div(liquidity * (target_price - sqrt_price), self._Q64)
+                if amount_left < maximum:
+                    next_price = sqrt_price + amount_left * self._Q64 // liquidity
+                    output_before_fee += (
+                        liquidity * (next_price - sqrt_price) * self._Q64
+                        // (next_price * sqrt_price)
+                    )
+                    sqrt_price = next_price
+                    amount_left = 0
+                    break
+                output_before_fee += (
+                    liquidity * (target_price - sqrt_price) * self._Q64
+                    // (target_price * sqrt_price)
+                )
+                sqrt_price = target_price
+                amount_left -= maximum
+                if (
+                    curve_state.migration_sqrt_price_x64
+                    and sqrt_price == curve_state.migration_sqrt_price_x64
+                ):
+                    break
+        if amount_left or output_before_fee <= 0:
+            raise ValueError("DBC curve has insufficient quote depth")
+        if not fee_on_input:
+            fee = _ceil_div(
+                output_before_fee * fee_numerator,
+                curve_state.fee_denominator,
+            )
+        curve_output = output_before_fee - fee
+        if curve_output <= 0:
+            raise ValueError("DBC fee consumes the swap output")
+        output_transfer_fee, output_transfer_bps, output_transfer_source = (
+            token_out.transfer_fee_for(curve_output)
+        )
+        spot_price = (curve_state.sqrt_price_x64 / self._Q64) ** 2
+        curve_input = amount_after_transfer - (fee if fee_on_input else 0)
+        execution_price = curve_output / max(1, curve_input)
+        if not base_to_quote:
+            spot_price = 1 / spot_price
+        price_impact_bps = max(
+            0.0, (1 - execution_price / spot_price) * BASIS_POINTS
+        )
+        fee_mint = token_in if fee_on_input else token_out.mint
+        fee_bps = round(fee_numerator * BASIS_POINTS / curve_state.fee_denominator)
+        protocol_fee_bps = fee_bps * 20 // 100
+        return SwapQuote(
+            pool.address, pool.protocol, pool.kind, token_in, token_out.mint,
+            amount_in, curve_output - output_transfer_fee, curve_output, fee,
+            input_transfer_fee, output_transfer_fee, price_impact_bps, state.slot,
+            fee_bps, "meteora-dbc-pool-config", input_transfer_bps,
+            output_transfer_bps, input_transfer_source, output_transfer_source,
+            state.observed_at,
+            fee_mint,
+            (("protocol", protocol_fee_bps), ("partner_and_lp", fee_bps - protocol_fee_bps)),
         )
 
 
@@ -1541,9 +1923,21 @@ class RouteEvaluator:
             age = timestamp - market.state.observed_at
             if age < pd.Timedelta(0) or age > self.max_state_age:
                 raise StalePoolState(f"pool {pool_address} state is {age.total_seconds():.3f}s old")
-            leg = market.adapter.quote_exact_in(
-                market.metadata, market.state, current_mint, current_amount
-            )
+            if isinstance(
+                market.adapter,
+                (DynamicBondingCurveQuoteAdapter, MeteoraDammV2QuoteAdapter),
+            ):
+                leg = market.adapter.quote_exact_in(
+                    market.metadata,
+                    market.state,
+                    current_mint,
+                    current_amount,
+                    now=timestamp,
+                )
+            else:
+                leg = market.adapter.quote_exact_in(
+                    market.metadata, market.state, current_mint, current_amount
+                )
             legs.append(leg)
             current_mint = leg.token_out
             current_amount = leg.amount_out

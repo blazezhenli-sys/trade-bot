@@ -3,12 +3,20 @@ import base64
 import hashlib
 
 import pandas as pd
+import pytest
 
 from quant_research.dex import (
     ConcentratedLiquidityQuoteAdapter,
     DexProtocol,
+    DynamicBondingCurveQuoteAdapter,
+    DynamicBondingCurveState,
+    MeteoraDammV2CompoundingState,
+    MeteoraDammV2QuoteAdapter,
     NetworkFeeEstimate,
     PoolKind,
+    PoolMetadata,
+    PoolStateSnapshot,
+    SolanaToken,
 )
 from quant_research.dex_market_data import (
     METEORA_BIN_ARRAY_HEADER_SIZE,
@@ -19,21 +27,22 @@ from quant_research.dex_market_data import (
     USDC_INPUT_AMOUNTS,
     USDC_MINT,
     WRAPPED_SOL_MINT,
+    ConcentratedTickArray,
     DexMarketDataError,
     DexMarketSnapshot,
     DexScreenerClient,
-    ConcentratedTickArray,
     GeckoTerminalClient,
     GeckoTerminalRateLimitError,
     OnchainPoolState,
-    SolanaProgramPoolDiscovery,
     SolanaDexMarketMonitor,
+    SolanaProgramPoolDiscovery,
     _anchor_discriminator,
     _base58_encode,
     _byreal_array_ticks,
-    _decode_meteora_bin_array,
     _concentrated_state_from_arrays,
     _decode_concentrated_tick_array,
+    _decode_dbc_config,
+    _decode_meteora_bin_array,
     _decode_onchain_pool,
     _decode_raydium_clmm_fee_rate,
     normalize_dex_id,
@@ -1175,6 +1184,226 @@ def test_clmm_pool_registry_rejects_unverified_fee_and_disabled_swap_modes() -> 
         monitor._mint_programs[token_mint] = SPL_TOKEN_PROGRAM_ID
 
     assert monitor._executable_pool_markets(now) == ()
+
+
+def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -> None:
+    mint_a = bytes(range(1, 33))
+    mint_b = bytes(range(33, 65))
+    vault_a = bytes(range(65, 97))
+    vault_b = bytes(range(97, 129))
+    data = bytearray(1112)
+    data[:8] = _anchor_discriminator("Pool")
+    data[16:24] = (2_500_000).to_bytes(8, "little")
+    data[24] = 2  # RateLimiter base fee mode; verified flat cliff fee path.
+    data[56] = 0  # Dynamic fee disabled.
+    data[168:200] = mint_a
+    data[200:232] = mint_b
+    data[232:264] = vault_a
+    data[264:296] = vault_b
+    data[484] = 2  # CollectFeeMode::Compounding.
+    data[680:688] = (10_000_000).to_bytes(8, "little")
+    data[688:696] = (20_000_000).to_bytes(8, "little")
+
+    decoded = _decode_onchain_pool("meteora-damm-v2", bytes(data))
+    assert decoded is not None
+    assert decoded.mint_a == _base58_encode(mint_a)
+    assert decoded.vault_b == _base58_encode(vault_b)
+    assert decoded.reserve_a == 10_000_000
+    assert decoded.reserve_b == 20_000_000
+    assert decoded.pool_fee_numerator == 2_500_000
+    assert decoded.collect_fee_mode == 2
+
+    data[24] = 0
+    data[30:32] = (3).to_bytes(2, "little")
+    data[32:40] = (10).to_bytes(8, "little")
+    data[40:48] = (1_000).to_bytes(8, "little")
+    data[480] = 1
+    scheduled = _decode_onchain_pool("meteora-damm-v2", bytes(data))
+    assert scheduled is not None
+    assert scheduled.damm_base_fee_mode == 0
+    assert scheduled.damm_fee_period_frequency == 10
+    data[24] = 2
+    data[56] = 1
+    data[64:68] = (1_000_000).to_bytes(4, "little")
+    data[68:72] = (1_000).to_bytes(4, "little")
+    data[72:74] = (10).to_bytes(2, "little")
+    data[120:136] = (100_000).to_bytes(16, "little")
+    dynamic = _decode_onchain_pool("meteora-damm-v2", bytes(data))
+    assert dynamic is not None
+    assert dynamic.damm_variable_fee_control == 1_000
+    assert dynamic.damm_volatility_accumulator == 100_000
+
+    data[56] = 1
+    data[72:74] = b"\x00\x00"
+    assert _decode_onchain_pool("meteora-damm-v2", bytes(data)) is None
+    assert _decode_onchain_pool("meteora-damm-v2", bytes(data[:1111])) is None
+
+
+def test_meteora_damm_v2_compounding_quote_handles_both_directions_and_fee_rounding() -> None:
+    pool = PoolMetadata(
+        "pool",
+        DexProtocol.METEORA,
+        PoolKind.DYNAMIC_AMM,
+        SolanaToken("a", 6),
+        SolanaToken("b", 6),
+        25,
+    )
+    state = PoolStateSnapshot(
+        10,
+        pd.Timestamp("2026-11-24T00:00:00Z"),
+        MeteoraDammV2CompoundingState(1_000_000, 2_000_000, 2_500_000),
+    )
+    adapter = MeteoraDammV2QuoteAdapter()
+    a_to_b = adapter.quote_exact_in(pool, state, "a", 100_000)
+    b_to_a = adapter.quote_exact_in(pool, state, "b", 100_000)
+    assert a_to_b.amount_out == 181_363
+    assert a_to_b.pool_fee_amount == 455
+    assert a_to_b.pool_fee_mint == "b"
+    assert dict(a_to_b.pool_fee_components_bps) == {
+        "protocol": 5,
+        "compounding": 0,
+        "claiming": 20,
+    }
+    assert b_to_a.amount_out == 47_255
+    assert b_to_a.pool_fee_amount == 250
+    assert b_to_a.pool_fee_mint == "b"
+    scheduler_state = MeteoraDammV2CompoundingState(
+        1_000_000,
+        2_000_000,
+        2_500_000,
+        base_fee_mode=0,
+        activation_point=1_000,
+        fee_period_frequency=10,
+        fee_number_of_periods=3,
+        fee_reduction_factor=100_000,
+    )
+    scheduled = adapter.quote_exact_in(
+        pool,
+        PoolStateSnapshot(10, state.observed_at, scheduler_state),
+        "a",
+        100_000,
+        now=pd.Timestamp(1_020, unit="s", tz="UTC"),
+    )
+    assert scheduled.pool_fee_amount < a_to_b.pool_fee_amount
+
+
+def test_meteora_dbc_decodes_pool_and_flat_fee_config_only() -> None:
+    base_mint = bytes(range(1, 33))
+    config_key = bytes(range(33, 65))
+    virtual_pool = bytearray(424)
+    virtual_pool[:8] = _anchor_discriminator("VirtualPool")
+    virtual_pool[72:104] = config_key
+    virtual_pool[136:168] = base_mint
+    virtual_pool[232:240] = (2_000_000).to_bytes(8, "little")
+    virtual_pool[240:248] = (1_000_000).to_bytes(8, "little")
+    virtual_pool[280:296] = (2**64).to_bytes(16, "little")
+    decoded_pool = _decode_onchain_pool("meteora-dbc", bytes(virtual_pool))
+    assert decoded_pool is not None
+    assert decoded_pool.config_address == _base58_encode(config_key)
+    assert decoded_pool.mint_a == _base58_encode(base_mint)
+
+    quote_mint = bytes(range(129, 161))
+    config = bytearray(1048)
+    config[:8] = _anchor_discriminator("PoolConfig")
+    config[8:40] = quote_mint
+    config[104:112] = (2_500_000).to_bytes(8, "little")
+    config[130] = 2
+    config[232] = 0
+    config[234] = 1
+    config[280:296] = (2 * 2**64).to_bytes(16, "little")
+    config[392:408] = (2**64).to_bytes(16, "little")
+    config[408:424] = (2**64).to_bytes(16, "little")
+    config[424:440] = (1_000_000).to_bytes(16, "little")
+    config[440:456] = (2 * 2**64).to_bytes(16, "little")
+    config[456:472] = (1_000_000).to_bytes(16, "little")
+    decoded_config = _decode_dbc_config(bytes(config))
+    assert decoded_config is not None
+    assert decoded_config.quote_mint == _base58_encode(quote_mint)
+    assert len(decoded_config.curve) == 2
+    config[112:120] = (10).to_bytes(8, "little")
+    config[120:128] = (100).to_bytes(8, "little")
+    config[128:130] = (3).to_bytes(2, "little")
+    config[130] = 0
+    scheduled_config = _decode_dbc_config(bytes(config))
+    assert scheduled_config is not None
+    assert scheduled_config.fee_mode == 0
+    assert scheduled_config.number_of_periods == 3
+    config[136] = 1
+    config[144:148] = (500_000).to_bytes(4, "little")
+    config[148:152] = (1_000).to_bytes(4, "little")
+    config[152:154] = (10).to_bytes(2, "little")
+    assert _decode_dbc_config(bytes(config)) is not None
+    config[234] = 0
+    slot_activated_config = _decode_dbc_config(bytes(config))
+    assert slot_activated_config is not None
+    assert slot_activated_config.activation_type == 0
+    config[234] = 1
+    config[152:154] = b"\x00\x00"
+    assert _decode_dbc_config(bytes(config)) is None
+
+
+def test_meteora_dbc_quote_walks_curve_in_both_directions() -> None:
+    pool = PoolMetadata(
+        "dbc-pool", DexProtocol.METEORA, PoolKind.DYNAMIC_BONDING_CURVE,
+        SolanaToken("base", 6), SolanaToken("quote", 6), 25,
+    )
+    state = PoolStateSnapshot(
+        10, pd.Timestamp("2026-11-24T00:00:00Z"),
+        DynamicBondingCurveState(
+            3 * (2**63),
+            ((2**64, 1_000_000), (2 * (2**64), 1_000_000)),
+            2_500_000, 10,
+        ),
+    )
+    adapter = DynamicBondingCurveQuoteAdapter()
+    base_to_quote = adapter.quote_exact_in(pool, state, "base", 10_000)
+    quote_to_base = adapter.quote_exact_in(pool, state, "quote", 10_000)
+    assert base_to_quote.amount_out > 0
+    assert quote_to_base.amount_out > 0
+    assert base_to_quote.pool_fee_mint == "quote"
+    assert quote_to_base.pool_fee_mint == "quote"
+    assert dict(quote_to_base.pool_fee_components_bps) == {"protocol": 5, "partner_and_lp": 20}
+
+    scheduled = DynamicBondingCurveState(
+        3 * (2**63),
+        ((2**64, 1_000_000_000), (2 * (2**64), 1_000_000_000)),
+        2_500_000,
+        1_000,
+        fee_mode=0,
+        fee_period_frequency=10,
+        fee_number_of_periods=3,
+        fee_reduction_factor=100_000,
+    )
+    scheduled_snapshot = PoolStateSnapshot(state.slot, state.observed_at, scheduled)
+    early = adapter.quote_exact_in(
+        pool, scheduled_snapshot, "quote", 1_000_000,
+        now=pd.Timestamp(1_020, unit="s", tz="UTC"),
+    )
+    later = adapter.quote_exact_in(
+        pool, scheduled_snapshot, "quote", 1_000_000,
+        now=pd.Timestamp(1_030, unit="s", tz="UTC"),
+    )
+    assert early.pool_fee_amount == 2_300
+    assert later.pool_fee_amount == 2_200
+    dynamic_state = DynamicBondingCurveState(
+        3 * (2**63),
+        ((2**64, 1_000_000_000), (2 * (2**64), 1_000_000_000)),
+        2_500_000,
+        1_000,
+        volatility_accumulator=100_000,
+        variable_fee_control=1_000,
+        bin_step=10,
+    )
+    dynamic_quote = adapter.quote_exact_in(
+        pool,
+        PoolStateSnapshot(state.slot, state.observed_at, dynamic_state),
+        "quote",
+        1_000_000,
+    )
+    assert dynamic_quote.pool_fee_amount == 2_510
+    with pytest.raises(ValueError, match="insufficient quote depth"):
+        adapter.quote_exact_in(pool, state, "base", 1_000_000_000)
+
 
 
 def test_meteora_dlmm_fee_uses_live_volatility_state_and_time_decay() -> None:

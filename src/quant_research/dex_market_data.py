@@ -30,7 +30,6 @@ import pandas as pd
 from .dex import (
     BondingCurveQuoteAdapter,
     BondingCurveState,
-
     ConcentratedLiquidityQuoteAdapter,
     ConcentratedLiquiditySegment,
     ConcentratedLiquidityState,
@@ -38,6 +37,10 @@ from .dex import (
     ConstantProductState,
     DexPoolRegistry,
     DexProtocol,
+    DynamicBondingCurveQuoteAdapter,
+    DynamicBondingCurveState,
+    MeteoraDammV2CompoundingState,
+    MeteoraDammV2QuoteAdapter,
     MeteoraRustQuoteAdapter,
     MeteoraSdkQuoteState,
     NetworkFeeEstimate,
@@ -108,6 +111,8 @@ ONCHAIN_POOL_FEE_SOURCES = {
     "raydium-clmm": "raydium-clmm-amm-config",
     "pancakeswap-clmm": "pancakeswap-clmm-amm-config",
     "meteora-dlmm": "meteora-dlmm-account",
+    "meteora-damm-v2": "meteora-damm-v2-pool-account",
+    "meteora-dbc": "meteora-dbc-pool-config",
     "byreal": "byreal-amm-config-account",
 }
 
@@ -410,6 +415,30 @@ class OnchainPoolState:
     curve_fee_rate: int | None = None
     curve_quote_mint: str | None = None
     pool_fee_bps: float | None = None
+    reserve_a: int | None = None
+    reserve_b: int | None = None
+    pool_fee_numerator: int | None = None
+    collect_fee_mode: int | None = None
+    config_address: str | None = None
+    dbc_sqrt_price_x64: int | None = None
+    dbc_activation_point: int = 0
+    dbc_slot: int = 0
+    dbc_timestamp: int = 0
+    dbc_volatility_accumulator: int = 0
+    dbc_config_state: DbcConfigState | None = None
+    protocol_fee_percent: int = 20
+    compounding_fee_bps: int = 0
+    damm_volatility_accumulator: int = 0
+    damm_variable_fee_control: int = 0
+    damm_bin_step: int = 0
+    damm_max_volatility_accumulator: int = 0
+    damm_max_fee_numerator: int = 990_000_000
+    damm_base_fee_mode: int = 2
+    damm_activation_point: int = 0
+    damm_activation_type: int = 1
+    damm_fee_period_frequency: int = 0
+    damm_fee_number_of_periods: int = 0
+    damm_fee_reduction_factor: int = 0
     fee_config: str | None = None
     tick_spacing: int | None = None
     tick_current: int | None = None
@@ -424,6 +453,24 @@ class OnchainPoolState:
     status: int | None = None
     pool_trade_fee_rate: int | None = None
     decay_fee_flag: int | None = None
+
+
+@dataclass(frozen=True)
+class DbcConfigState:
+    quote_mint: str
+    collect_fee_mode: int
+    activation_type: int
+    fee_numerator: int
+    curve: tuple[tuple[int, int], ...]
+    fee_mode: int = 2
+    period_frequency: int = 0
+    number_of_periods: int = 0
+    reduction_factor: int = 0
+    variable_fee_control: int = 0
+    bin_step: int = 0
+    max_volatility_accumulator: int = 0
+    migration_sqrt_price_x64: int = 0
+    sqrt_start_price_x64: int = 0
 
 
 @dataclass(frozen=True)
@@ -620,7 +667,161 @@ def _decode_onchain_pool(
             bin_step=_u16(data, 80),
             pool_fee_bps=fee_bps,
         )
+    if dex_id == "meteora-damm-v2":
+        # cp-amm::state::Pool is a zero-copy 1104-byte account. These offsets
+        # are from MeteoraAg/damm-v2's Pool and PoolFeesStruct definitions.
+        # This decoder intentionally enables only compounding pools using the
+        # deprecated flat RateLimiter base fee, with dynamic fees disabled.
+        # Other fee modes need their current slot/time or price-scheduler
+        # inputs and remain explicitly unquotable.
+        if len(data) < 1112 or data[:8] != _anchor_discriminator("Pool"):
+            return None
+        collect_fee_mode = data[8 + 476]
+        fee_version = data[8 + 478]
+        protocol_fee_percent = data[48]
+        compounding_fee_bps = _u16(data, 54)
+        base_fee_mode = data[8 + 8 + 8]
+        dynamic_fee_initialized = data[8 + 48]
+        dynamic_fee_control = _u32(data, 68)
+        dynamic_bin_step = _u16(data, 72)
+        dynamic_max_volatility = _u32(data, 64)
+        activation_type = data[480]
+        number_of_periods = _u16(data, 30)
+        period_frequency = _u64(data, 32)
+        reduction_factor = _u64(data, 40)
+        fee_numerator = _u64(data, 8 + 8)
+        if (
+            collect_fee_mode != 2
+            or base_fee_mode not in (0, 1, 2)
+            or dynamic_fee_initialized not in (0, 1)
+            or (
+                dynamic_fee_initialized == 1
+                and (dynamic_bin_step == 0 or dynamic_max_volatility == 0)
+            )
+        ):
+            return None
+        if base_fee_mode in (0, 1) and (
+            activation_type not in (0, 1)
+            or number_of_periods == 0
+            or period_frequency == 0
+            or reduction_factor == 0
+            or reduction_factor >= 10_000
+        ):
+            return None
+        if protocol_fee_percent > 100 or compounding_fee_bps > 10_000:
+            return None
+        reserve_a, reserve_b = _u64(data, 680), _u64(data, 688)
+        maximum_fee = 500_000_000 if fee_version == 0 else 990_000_000
+        if reserve_a <= 0 or reserve_b <= 0 or fee_numerator > maximum_fee:
+            return None
+        return OnchainPoolState(
+            dex_id,
+            _pubkey(data, 168),
+            _pubkey(data, 200),
+            _pubkey(data, 232),
+            _pubkey(data, 264),
+            pool_fee_bps=fee_numerator * 10_000 / 1_000_000_000,
+            reserve_a=reserve_a,
+            reserve_b=reserve_b,
+            pool_fee_numerator=fee_numerator,
+            collect_fee_mode=collect_fee_mode,
+            protocol_fee_percent=protocol_fee_percent,
+            compounding_fee_bps=compounding_fee_bps,
+            damm_volatility_accumulator=_u128(data, 120),
+            damm_variable_fee_control=dynamic_fee_control,
+            damm_bin_step=dynamic_bin_step,
+            damm_max_volatility_accumulator=dynamic_max_volatility,
+            damm_max_fee_numerator=maximum_fee,
+            damm_base_fee_mode=base_fee_mode,
+            damm_activation_point=_u64(data, 472),
+            damm_activation_type=activation_type,
+            damm_fee_period_frequency=period_frequency,
+            damm_fee_number_of_periods=number_of_periods,
+            damm_fee_reduction_factor=reduction_factor,
+        )
+    if dex_id == "meteora-dbc":
+        if len(data) < 424 or data[:8] != _anchor_discriminator("VirtualPool"):
+            return None
+        return OnchainPoolState(
+            dex_id,
+            _pubkey(data, 136),  # base mint
+            "",  # filled from the referenced PoolConfig account
+            _pubkey(data, 168),
+            _pubkey(data, 200),
+            sqrt_price_x64=_u128(data, 280),
+            virtual_token_reserves=_u64(data, 232),
+            virtual_quote_reserves=_u64(data, 240),
+            config_address=_pubkey(data, 72),
+            dbc_sqrt_price_x64=_u128(data, 280),
+            dbc_activation_point=_u64(data, 296),
+            dbc_timestamp=_u64(data, 8),
+            dbc_volatility_accumulator=_u128(data, 40),
+        )
     return None
+
+
+def _decode_dbc_config(data: bytes) -> DbcConfigState | None:
+    """Decode the flat-fee, no-dynamic-fee subset of DBC PoolConfig."""
+
+    if len(data) < 1048 or data[:8] != _anchor_discriminator("PoolConfig"):
+        return None
+    base_fee_mode = data[130]
+    dynamic_fee_initialized = data[136]
+    max_volatility_accumulator = _u32(data, 144)
+    variable_fee_control = _u32(data, 148)
+    bin_step = _u16(data, 152)
+    limiter_duration = _u64(data, 112)
+    limiter_reference_amount = _u64(data, 120)
+    limiter_increment_bps = _u16(data, 128)
+    collect_fee_mode = data[232]
+    activation_type = data[234]
+    fee_numerator = _u64(data, 104)
+    number_of_periods = _u16(data, 128)
+    period_frequency = _u64(data, 112)
+    reduction_factor = _u64(data, 120)
+    unsupported_limiter = base_fee_mode == 2 and any(
+        (limiter_duration, limiter_reference_amount, limiter_increment_bps)
+    )
+    unsupported_mode = base_fee_mode not in (0, 1, 2)
+    invalid_scheduler = base_fee_mode in (0, 1) and any(
+        (number_of_periods == 0, period_frequency == 0, reduction_factor == 0)
+    )
+    if (
+        (dynamic_fee_initialized != 0 and (bin_step == 0 or max_volatility_accumulator == 0))
+        or unsupported_limiter
+        or unsupported_mode
+        or invalid_scheduler
+        or collect_fee_mode not in (0, 1)
+        or activation_type not in (0, 1)
+        or fee_numerator > 990_000_000
+    ):
+        return None
+    curve = tuple(
+        (_u128(data, 408 + index * 32), _u128(data, 424 + index * 32))
+        for index in range(20)
+    )
+    valid_curve = tuple((price, liquidity) for price, liquidity in curve if price and liquidity)
+    prices = [price for price, _ in valid_curve]
+    if (
+        not valid_curve
+        or valid_curve != curve[: len(valid_curve)]
+        or prices != sorted(set(prices))
+    ):
+        return None
+    migration_sqrt_price = _u128(data, 280)
+    sqrt_start_price = _u128(data, 392)
+    if (
+        migration_sqrt_price <= sqrt_start_price
+        or sqrt_start_price <= 0
+        or migration_sqrt_price > valid_curve[-1][0]
+    ):
+        return None
+    return DbcConfigState(
+        _pubkey(data, 8), collect_fee_mode, activation_type, fee_numerator, valid_curve,
+        base_fee_mode, period_frequency, number_of_periods, reduction_factor,
+        variable_fee_control, bin_step, max_volatility_accumulator,
+        migration_sqrt_price, sqrt_start_price,
+    )
 
 
 @dataclass(frozen=True)
@@ -664,7 +865,8 @@ def _concentrated_tick_array_addresses(
         start = current_start + offset * width
         if start + width < -443_636 or start > 443_636:
             continue
-        encoded_start = start.to_bytes(4, "little" if dex_id == "orca-whirlpool" else "big", signed=True)
+        byteorder = "little" if dex_id == "orca-whirlpool" else "big"
+        encoded_start = start.to_bytes(4, byteorder, signed=True)
         seeds = (
             (b"tick_array", pool_bytes, encoded_start)
             if dex_id != "orca-whirlpool"
@@ -1055,6 +1257,12 @@ class DexMarketSnapshot:
             "sells_24h": self.sells_24h,
             "pool_fee_bps": self.pool_fee_bps,
             "pool_fee_source": self.pool_fee_source,
+            "quote_unavailable_reason": (
+                "verified on-chain fee and quote state are unavailable"
+                if self.dex_id in {"meteora-damm-v2", "meteora-dbc"}
+                and (self.pool_fee_bps is None or self.pool_fee_source is None)
+                else None
+            ),
             "pair_created_at": self.pair_created_at.isoformat()
             if self.pair_created_at is not None
             else None,
@@ -2015,6 +2223,8 @@ class SolanaDexMarketMonitor:
         self._account_descriptors: dict[str, str] = {}
         self._account_roles: dict[str, tuple[str, str]] = {}
         self._pool_states: dict[str, OnchainPoolState] = {}
+        self._pool_state_slots: dict[str, int] = {}
+        self._dbc_configs: dict[str, DbcConfigState] = {}
         self._pool_slots: dict[str, int] = {}
         self._meteora_bin_arrays: dict[tuple[str, int], MeteoraBinArray] = {}
         self._meteora_pool_raw: dict[str, tuple[bytes, int, pd.Timestamp]] = {}
@@ -2306,7 +2516,9 @@ class SolanaDexMarketMonitor:
             getattr(self.onchain_discovery, "last_account_slots", {})
         )
         arrays_by_address: dict[str, ConcentratedTickArray] = {}
-        for address, (pool_address, expected_start, dex_id, tick_spacing) in tick_array_expected.items():
+        for address, (
+            pool_address, expected_start, dex_id, tick_spacing
+        ) in tick_array_expected.items():
             account = tick_accounts.get(address)
             expected_owner = SOLANA_DEX_PROGRAM_OWNERS.get(dex_id)
             if account is None or account.owner != expected_owner:
@@ -2450,7 +2662,9 @@ class SolanaDexMarketMonitor:
                 program_id = SOLANA_DEX_PROGRAMS.get(discovery.dex_id, (None, ""))[0]
                 if program_id:
                     self._pool_program_owners[discovery.pool_address] = program_id
-            for address, (pool_address, expected_start, dex_id, tick_spacing) in tick_array_expected.items():
+            for address, (
+                pool_address, expected_start, dex_id, tick_spacing
+            ) in tick_array_expected.items():
                 decoded = arrays_by_address.get(address)
                 if decoded is None:
                     continue
@@ -2849,6 +3063,12 @@ class SolanaDexMarketMonitor:
             if market.dex_id in {"pump-fun", "raydium-launchlab", "byreal"}:
                 desired[market.pool_address] = "base64"
                 roles[market.pool_address] = ("pool_state", market.pool_address)
+            elif market.dex_id == "meteora-damm-v2":
+                desired[market.pool_address] = "base64"
+                roles[market.pool_address] = ("meteora_damm_v2_pool", market.pool_address)
+            elif market.dex_id == "meteora-dbc":
+                desired[market.pool_address] = "base64"
+                roles[market.pool_address] = ("meteora_dbc_pool", market.pool_address)
             if (
                 state is not None
                 and state.dex_id in {"raydium-clmm", "orca-whirlpool", "pancakeswap-clmm"}
@@ -2875,6 +3095,10 @@ class SolanaDexMarketMonitor:
                         market.pool_address,
                         start_index,
                     )
+        for pool_address, state in self._pool_states.items():
+            if state.dex_id == "meteora-dbc" and state.config_address:
+                desired[state.config_address] = "base64"
+                roles[state.config_address] = ("dbc_config", pool_address)
         if len(desired) > self.max_account_subscriptions:
             desired = dict(list(desired.items())[: self.max_account_subscriptions])
             roles = {address: roles[address] for address in desired}
@@ -3026,6 +3250,29 @@ class SolanaDexMarketMonitor:
         if state is None:
             return
         with self._state_lock:
+            previous_slot = self._pool_slots.get(pool_address)
+            if slot and previous_slot is not None and slot < previous_slot:
+                return
+            if slot is not None and slot >= 0:
+                self._pool_state_slots[pool_address] = slot
+            if state.dex_id == "meteora-dbc":
+                config = self._dbc_configs.get(state.config_address or "")
+                if config is None:
+                    self._pool_states[pool_address] = state
+                    if state.config_address:
+                        self._register_account(
+                            state.config_address, "base64", ("dbc_config", pool_address)
+                        )
+                        self._refresh_account_descriptors()
+                    return
+                state = replace(
+                    state,
+                    mint_b=config.quote_mint,
+                    pool_fee_bps=config.fee_numerator * 10_000 / 1_000_000_000,
+                    pool_fee_numerator=config.fee_numerator,
+                    collect_fee_mode=config.collect_fee_mode,
+                    dbc_config_state=config,
+                )
             previous_slot = self._pool_slots.get(pool_address)
             if slot and previous_slot is not None and slot < previous_slot:
                 return
@@ -3203,6 +3450,37 @@ class SolanaDexMarketMonitor:
                             decoded.append(parsed)
                     self._byreal_tick_arrays[key] = tuple(decoded)
             return
+        if kind == "meteora_damm_v2_pool":
+            raw = self._raw_account_data(data)
+            owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
+            if raw is None or owner != SOLANA_DEX_PROGRAM_OWNERS["meteora-damm-v2"]:
+                return
+            state = _decode_onchain_pool("meteora-damm-v2", raw)
+            if state is not None:
+                self._apply_pool_state(key, state, slot)
+            return
+        if kind == "meteora_dbc_pool":
+            raw = self._raw_account_data(data)
+            owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
+            if raw is None or owner != SOLANA_DEX_PROGRAM_OWNERS["meteora-dbc"]:
+                return
+            state = _decode_onchain_pool("meteora-dbc", raw)
+            if state is not None:
+                self._apply_pool_state(key, state, slot)
+            return
+        if kind == "dbc_config":
+            raw = self._raw_account_data(data)
+            owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
+            if raw is None or owner != SOLANA_DEX_PROGRAM_OWNERS["meteora-dbc"]:
+                return
+            config = _decode_dbc_config(raw)
+            if config is None:
+                return
+            self._dbc_configs[address] = config
+            pool_state = self._pool_states.get(key)
+            if pool_state is not None:
+                self._apply_pool_state(key, pool_state, slot)
+            return
         if kind == "fee_config":
             raw = self._raw_account_data(data)
             owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
@@ -3341,6 +3619,8 @@ class SolanaDexMarketMonitor:
             if state.dex_id not in {
                 "raydium-cpmm",
                 "pumpswap",
+                "meteora-damm-v2",
+                "meteora-dbc",
                 "pump-fun",
                 "raydium-launchlab",
                 "meteora-dlmm",
@@ -3626,8 +3906,6 @@ class SolanaDexMarketMonitor:
             )
             if fee_bps is not None and not 0 <= fee_bps < 10_000:
                 continue
-            if state.vault_a is None or state.vault_b is None:
-                continue
             decimals_a = (
                 state.decimals_a
                 if state.decimals_a is not None
@@ -3640,6 +3918,44 @@ class SolanaDexMarketMonitor:
             )
             if decimals_a is None or decimals_b is None:
                 continue
+            is_damm_v2 = state.dex_id == "meteora-damm-v2"
+            is_dbc = state.dex_id == "meteora-dbc"
+            if is_damm_v2:
+                reserve_a, reserve_b = state.reserve_a, state.reserve_b
+                observed_at = snapshot.onchain_last_update_at or snapshot.observed_at
+                slot_a = slot_b = self._pool_state_slots.get(pool_address, 0)
+                if (
+                    reserve_a is None or reserve_b is None
+                    or state.pool_fee_numerator is None
+                    or state.collect_fee_mode != 2
+                    or slot_a <= 0
+                ):
+                    continue
+            elif is_dbc:
+                reserve_a = state.virtual_token_reserves
+                reserve_b = state.virtual_quote_reserves
+                observed_at = snapshot.onchain_last_update_at or snapshot.observed_at
+                slot_a = slot_b = self._pool_state_slots.get(pool_address, 0)
+                if (
+                    state.dbc_config_state is None or state.dbc_sqrt_price_x64 is None
+                    or reserve_a <= 0 or reserve_b <= 0 or slot_a <= 0
+                ):
+                    continue
+            elif state.dex_id != "meteora-dlmm":
+                if state.vault_a is None or state.vault_b is None:
+                    continue
+                reserve_a = self._vault_raw_amounts.get(state.vault_a)
+                reserve_b = self._vault_raw_amounts.get(state.vault_b)
+                updated_a = self._vault_updated_at.get(state.vault_a)
+                updated_b = self._vault_updated_at.get(state.vault_b)
+                slot_a = self._vault_slots.get(state.vault_a)
+                slot_b = self._vault_slots.get(state.vault_b)
+                if (
+                    reserve_a is None or reserve_b is None or reserve_a <= 0 or reserve_b <= 0
+                    or updated_a is None or updated_b is None or slot_a is None or slot_b is None
+                ):
+                    continue
+                observed_at = min(updated_a, updated_b)
             if state.dex_id == "meteora-dlmm":
                 pair_state = self._meteora_pool_raw.get(pool_address)
                 mint_x_data = self._mint_raw_data.get(state.mint_a)
@@ -3737,30 +4053,13 @@ class SolanaDexMarketMonitor:
                     )
                 )
                 continue
-            reserve_a = self._vault_raw_amounts.get(state.vault_a)
-            reserve_b = self._vault_raw_amounts.get(state.vault_b)
-            updated_a = self._vault_updated_at.get(state.vault_a)
-            updated_b = self._vault_updated_at.get(state.vault_b)
-            slot_a = self._vault_slots.get(state.vault_a)
-            slot_b = self._vault_slots.get(state.vault_b)
-            if (
-                reserve_a is None
-                or reserve_b is None
-                or reserve_a <= 0
-                or reserve_b <= 0
-                or updated_a is None
-                or updated_b is None
-                or slot_a is None
-                or slot_b is None
-            ):
-                continue
-            observed_at = min(updated_a, updated_b)
             age = now - observed_at
             if age < pd.Timedelta(0) or age.total_seconds() > ROUTE_STATE_MAX_AGE_SECONDS:
                 continue
             if slot_a and slot_b and abs(slot_a - slot_b) > ROUTE_MAX_SLOT_SKEW:
                 continue
             protocol = (
+                DexProtocol.METEORA if (is_damm_v2 or is_dbc) else
                 DexProtocol.RAYDIUM if state.dex_id == "raydium-cpmm" else DexProtocol.PUMPSWAP
             )
 
@@ -3786,7 +4085,8 @@ class SolanaDexMarketMonitor:
             metadata = PoolMetadata(
                 pool_address,
                 protocol,
-                PoolKind.CPMM,
+                PoolKind.DYNAMIC_AMM if is_damm_v2 else
+                PoolKind.DYNAMIC_BONDING_CURVE if is_dbc else PoolKind.CPMM,
                 token_for(state.mint_a, decimals_a),
                 token_for(state.mint_b, decimals_b),
                 fee_bps,
@@ -3806,15 +4106,54 @@ class SolanaDexMarketMonitor:
                     ),
                 },
             )
-            quote_state = ConstantProductState(
-                reserve_a,
-                reserve_b,
-                state.virtual_quote_reserves if state.dex_id == "pumpswap" else 0,
+            quote_state = (
+                MeteoraDammV2CompoundingState(
+                    reserve_a,
+                    reserve_b,
+                    state.pool_fee_numerator,
+                    protocol_fee_percent=state.protocol_fee_percent,
+                    compounding_fee_bps=state.compounding_fee_bps,
+                    volatility_accumulator=state.damm_volatility_accumulator,
+                    variable_fee_control=state.damm_variable_fee_control,
+                    bin_step=state.damm_bin_step,
+                    max_volatility_accumulator=state.damm_max_volatility_accumulator,
+                    maximum_fee_numerator=state.damm_max_fee_numerator,
+                    base_fee_mode=state.damm_base_fee_mode,
+                    activation_point=state.damm_activation_point,
+                    activation_type=state.damm_activation_type,
+                    fee_period_frequency=state.damm_fee_period_frequency,
+                    fee_number_of_periods=state.damm_fee_number_of_periods,
+                    fee_reduction_factor=state.damm_fee_reduction_factor,
+                ) if is_damm_v2 else ConstantProductState(
+                    reserve_a,
+                    reserve_b,
+                    state.virtual_quote_reserves if state.dex_id == "pumpswap" else 0,
+                ) if not is_dbc else DynamicBondingCurveState(
+                    state.dbc_sqrt_price_x64,
+                    state.dbc_config_state.curve,
+                    state.dbc_config_state.fee_numerator,
+                    state.dbc_activation_point,
+                    quote_to_base_fee=state.dbc_config_state.collect_fee_mode == 0,
+                    maximum_base_input=state.virtual_token_reserves,
+                    maximum_quote_input=state.virtual_quote_reserves,
+                    fee_mode=state.dbc_config_state.fee_mode,
+                    fee_period_frequency=state.dbc_config_state.period_frequency,
+                    fee_number_of_periods=state.dbc_config_state.number_of_periods,
+                    fee_reduction_factor=state.dbc_config_state.reduction_factor,
+                    volatility_accumulator=state.dbc_volatility_accumulator,
+                    variable_fee_control=state.dbc_config_state.variable_fee_control,
+                    bin_step=state.dbc_config_state.bin_step,
+                    activation_type=state.dbc_config_state.activation_type,
+                    migration_sqrt_price_x64=state.dbc_config_state.migration_sqrt_price_x64,
+                    sqrt_start_price_x64=state.dbc_config_state.sqrt_start_price_x64,
+                    max_volatility_accumulator=state.dbc_config_state.max_volatility_accumulator,
+                )
             )
             adapter = (
-                PumpSwapQuoteAdapter()
-                if state.dex_id == "pumpswap"
-                else ConstantProductQuoteAdapter()
+                MeteoraDammV2QuoteAdapter() if is_damm_v2 else
+                DynamicBondingCurveQuoteAdapter() if is_dbc else
+                PumpSwapQuoteAdapter() if state.dex_id == "pumpswap" else
+                ConstantProductQuoteAdapter()
             )
             markets.append(
                 PoolMarket(
@@ -3968,6 +4307,12 @@ class SolanaDexMarketMonitor:
                         if remaining > 0
                         else 0
                     )
+            elif isinstance(first_state, DynamicBondingCurveState):
+                maximum_input = (
+                    first_state.maximum_base_input
+                    if route.start_mint == first_market.metadata.token_a.mint
+                    else first_state.maximum_quote_input
+                )
             elif isinstance(first_state, ConstantProductState):
                 if route.start_mint == first_market.metadata.token_a.mint:
                     maximum_input = first_state.reserve_a
@@ -3988,6 +4333,12 @@ class SolanaDexMarketMonitor:
                         cached_depth = (0, str(exc))
                     dlmm_depth_cache[depth_key] = cached_depth
                 maximum_input, depth_error = cached_depth
+            elif isinstance(first_state, MeteoraDammV2CompoundingState):
+                maximum_input = (
+                    first_state.reserve_a
+                    if route.start_mint == first_market.metadata.token_a.mint
+                    else first_state.reserve_b
+                )
             elif isinstance(first_state, ConcentratedLiquidityState):
                 maximum_input = first_market.adapter.maximum_input(
                     first_market.metadata, first_market.state, route.start_mint
@@ -4005,10 +4356,15 @@ class SolanaDexMarketMonitor:
                 sample_inputs=USDC_INPUT_AMOUNTS,
                 now=now,
             )
+            if maximum_input <= 0 and depth_error is None:
+                try:
+                    evaluator.quote(route, min(USDC_INPUT_AMOUNTS), now=now)
+                except (KeyError, ValueError) as exc:
+                    depth_error = str(exc)
             route_depth_error = (
                 None
                 if maximum_input >= min(USDC_INPUT_AMOUNTS)
-                else "no quoteable input within the complete route's current depth"
+                else depth_error or "no quoteable input within the complete route's current depth"
             )
             route_id = ">".join(route.pool_addresses)
             route_network_fee = self._network_fee_for_route(
