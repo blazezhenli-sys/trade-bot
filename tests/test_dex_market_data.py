@@ -6,6 +6,8 @@ import pandas as pd
 
 from quant_research.dex import NetworkFeeEstimate
 from quant_research.dex_market_data import (
+    METEORA_BIN_ARRAY_HEADER_SIZE,
+    METEORA_BIN_ARRAY_SIZE,
     ONCHAIN_DISCOVERY_SLICES,
     SOLANA_DEX_PROGRAM_OWNERS,
     SPL_TOKEN_PROGRAM_ID,
@@ -20,8 +22,9 @@ from quant_research.dex_market_data import (
     OnchainPoolState,
     SolanaDexMarketMonitor,
     _anchor_discriminator,
-    _byreal_array_ticks,
     _base58_encode,
+    _byreal_array_ticks,
+    _decode_meteora_bin_array,
     _decode_onchain_pool,
     normalize_dex_id,
 )
@@ -839,6 +842,34 @@ def test_meteora_dlmm_fee_rejects_future_or_malformed_pool_state() -> None:
     assert future_state is not None
     assert future_state.pool_fee_bps is None
     assert _decode_onchain_pool("meteora-dlmm", bytes(data[:215])) is None
+
+
+def test_meteora_bin_array_decoder_checks_owner_pair_and_decodes_inventory() -> None:
+    pool = _base58_encode(bytes(range(32)))
+    data = bytearray(METEORA_BIN_ARRAY_SIZE)
+    data[:8] = _anchor_discriminator("BinArray")
+    data[8:16] = (2).to_bytes(8, "little", signed=True)
+    data[24:56] = bytes(range(32))
+    first_bin = METEORA_BIN_ARRAY_HEADER_SIZE
+    data[first_bin : first_bin + 8] = (123).to_bytes(8, "little")
+    data[first_bin + 8 : first_bin + 16] = (456).to_bytes(8, "little")
+    data[first_bin + 16 : first_bin + 32] = (1 << 64).to_bytes(16, "little")
+
+    decoded = _decode_meteora_bin_array(
+        bytes(data),
+        owner=SOLANA_DEX_PROGRAM_OWNERS["meteora-dlmm"],
+        expected_pool=pool,
+        slot=50,
+    )
+
+    assert decoded is not None
+    assert decoded.index == 2
+    assert decoded.slot == 50
+    assert decoded.bins == ((140, 123, 456, 1 << 64),)
+    assert (
+        _decode_meteora_bin_array(bytes(data), owner="wrong-owner", expected_pool=pool, slot=50)
+        is None
+    )
 
 
 def test_native_spot_price_converts_raw_units_using_mint_decimals() -> None:

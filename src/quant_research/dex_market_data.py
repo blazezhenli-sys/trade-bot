@@ -16,10 +16,10 @@ import json
 import math
 import time
 import urllib.request
-from decimal import Decimal, ROUND_DOWN, localcontext
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal, localcontext
 from email.utils import parsedate_to_datetime
 from threading import Lock, RLock
 from typing import Any, Awaitable, Callable, Iterable, Mapping
@@ -37,6 +37,8 @@ from .dex import (
     ConstantProductState,
     DexPoolRegistry,
     DexProtocol,
+    MeteoraRustQuoteAdapter,
+    MeteoraSdkQuoteState,
     NetworkFeeEstimate,
     PoolKind,
     PoolMarket,
@@ -50,6 +52,7 @@ from .dex import (
     find_cycles,
     optimize_route,
 )
+from .meteora_dlmm_bridge import quote_exact_in as meteora_sdk_quote_exact_in
 from .solana_dex import (
     PUMP_FEES_PROGRAM_ID,
     PUMP_PROGRAM_ID,
@@ -292,6 +295,10 @@ def _u128(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset : offset + 16], "little")
 
 
+def _ceil_div(numerator: int, denominator: int) -> int:
+    return (numerator + denominator - 1) // denominator
+
+
 def _byreal_array_ticks(data: bytes) -> tuple[int, tuple[tuple[int, int], ...]] | None:
     if len(data) < 10_240 or data[:8] != _anchor_discriminator("TickArrayState"):
         return None
@@ -311,7 +318,7 @@ def _tick_sqrt_price_x64(tick: int) -> int:
     with localcontext() as context:
         context.prec = 90
         value = (Decimal("1.0001") ** (Decimal(tick) / 2)) * (1 << 64)
-        return int(value.to_integral_value(rounding=ROUND_DOWN))
+    return int(value.to_integral_value(rounding=ROUND_DOWN))
 
 
 def _i32(data: bytes, offset: int) -> int:
@@ -399,6 +406,53 @@ class OnchainPoolState:
     decay_fee_flag: int | None = None
 
 
+@dataclass(frozen=True)
+class MeteoraBinArray:
+    """Verified decoded DLMM bin-array account data."""
+
+    pool_address: str
+    index: int
+    slot: int
+    observed_at: pd.Timestamp
+    bins: tuple[tuple[int, int, int, int], ...]
+    raw_data: bytes
+
+
+METEORA_BINS_PER_ARRAY = 70
+METEORA_BIN_ARRAY_HEADER_SIZE = 56  # discriminator + index + version/padding + lb_pair
+METEORA_BIN_SIZE = 144
+METEORA_BIN_ARRAY_SIZE = METEORA_BIN_ARRAY_HEADER_SIZE + (METEORA_BINS_PER_ARRAY * METEORA_BIN_SIZE)
+
+
+def _decode_meteora_bin_array(
+    data: bytes, *, owner: str, expected_pool: str, slot: int
+) -> MeteoraBinArray | None:
+    """Decode only the swap inventory fields from a verified Meteora BinArray."""
+
+    program_id = SOLANA_DEX_PROGRAM_OWNERS["meteora-dlmm"]
+    if (
+        owner != program_id
+        or len(data) != METEORA_BIN_ARRAY_SIZE
+        or data[:8] != _anchor_discriminator("BinArray")
+        or _pubkey(data, 24) != expected_pool
+        or slot <= 0
+    ):
+        return None
+    index = _i64(data, 8)
+    bins: list[tuple[int, int, int, int]] = []
+    for offset in range(METEORA_BINS_PER_ARRAY):
+        start = METEORA_BIN_ARRAY_HEADER_SIZE + offset * METEORA_BIN_SIZE
+        amount_x = _u64(data, start)
+        amount_y = _u64(data, start + 8)
+        price_x64 = _u128(data, start + 16)
+        bin_id = index * METEORA_BINS_PER_ARRAY + offset
+        if amount_x or amount_y:
+            if price_x64 <= 0:
+                return None
+            bins.append((bin_id, amount_x, amount_y, price_x64))
+    return MeteoraBinArray(expected_pool, index, slot, _utc_now(), tuple(bins), data)
+
+
 def _decode_onchain_pool(
     dex_id: str, data: bytes, now: object | None = None
 ) -> OnchainPoolState | None:
@@ -451,9 +505,13 @@ def _decode_onchain_pool(
             return None
         status = data[25]
         return OnchainPoolState(
-            dex_id, _pubkey(data, 213), _pubkey(data, 245),
-            _pubkey(data, 277), _pubkey(data, 309),
-            data[26], data[27],
+            dex_id,
+            _pubkey(data, 213),
+            _pubkey(data, 245),
+            _pubkey(data, 277),
+            _pubkey(data, 309),
+            data[26],
+            data[27],
             curve_type=None,
             real_token_reserves=_u64(data, 61),
             virtual_token_reserves=_u64(data, 45),
@@ -481,9 +539,12 @@ def _decode_onchain_pool(
             return None
         return OnchainPoolState(
             dex_id,
-            _pubkey(data, 73), _pubkey(data, 105),
-            _pubkey(data, 137), _pubkey(data, 169),
-            data[233], data[234],
+            _pubkey(data, 73),
+            _pubkey(data, 105),
+            _pubkey(data, 137),
+            _pubkey(data, 169),
+            data[233],
+            data[234],
             sqrt_price_x64=_u128(data, 253),
             fee_config=_pubkey(data, 9),
             tick_spacing=_u16(data, 235),
@@ -1090,13 +1151,27 @@ class SolanaProgramPoolDiscovery:
     def get_byreal_tick_arrays(self, pool_address: str) -> tuple[tuple[str, bytes], ...]:
         program_id = SOLANA_DEX_PROGRAMS["byreal"][0]
         try:
-            rows = self._rpc("getProgramAccounts", [program_id, {
-                "commitment": "confirmed", "encoding": "base64",
-                "filters": [
-                    {"memcmp": {"offset": 0, "bytes": _base58_encode(_anchor_discriminator("TickArrayState"))}},
-                    {"memcmp": {"offset": 8, "bytes": pool_address}},
+            rows = self._rpc(
+                "getProgramAccounts",
+                [
+                    program_id,
+                    {
+                        "commitment": "confirmed",
+                        "encoding": "base64",
+                        "filters": [
+                            {
+                                "memcmp": {
+                                    "offset": 0,
+                                    "bytes": _base58_encode(
+                                        _anchor_discriminator("TickArrayState")
+                                    ),
+                                }
+                            },
+                            {"memcmp": {"offset": 8, "bytes": pool_address}},
+                        ],
+                    },
                 ],
-            }])
+            )
         except DexMarketDataError:
             return ()
         arrays = []
@@ -1544,7 +1619,14 @@ class SolanaDexMarketMonitor:
         self._account_roles: dict[str, tuple[str, str]] = {}
         self._pool_states: dict[str, OnchainPoolState] = {}
         self._pool_slots: dict[str, int] = {}
-        self._byreal_tick_arrays: dict[str, tuple[tuple[int, tuple[tuple[int, int], ...]], ...]] = {}
+        self._meteora_bin_arrays: dict[tuple[str, int], MeteoraBinArray] = {}
+        self._meteora_pool_raw: dict[str, tuple[bytes, int, pd.Timestamp]] = {}
+        self._meteora_bitmap_raw: dict[str, tuple[bytes, int, pd.Timestamp]] = {}
+        self._mint_raw_data: dict[str, bytes] = {}
+        self._mint_slots: dict[str, int] = {}
+        self._byreal_tick_arrays: dict[
+            str, tuple[tuple[int, tuple[tuple[int, int], ...]], ...]
+        ] = {}
         self._pool_program_owners: dict[str, str] = {}
         self._onchain_candidates: dict[str, OnchainPoolState] = {}
         self._vault_amounts: dict[str, float] = {}
@@ -1768,43 +1850,79 @@ class SolanaDexMarketMonitor:
             raw = config_account.data if config_account is not None else b""
             # LaunchpadConfig SDK layout: discriminator, bump, epoch, curve type,
             # index, migrate fee, then tradeFeeRate (per 1,000,000).
-            if (config_account is not None
+            if (
+                config_account is not None
                 and config_account.owner == SOLANA_DEX_PROGRAMS["raydium-launchlab"][0]
                 and len(raw) >= 43
-                and raw[:8] == _anchor_discriminator("LaunchpadConfig")):
+                and raw[:8] == _anchor_discriminator("LaunchpadConfig")
+            ):
                 curve_type = raw[24]
                 trade_fee_rate = _u64(raw, 35)
                 if curve_type in (0, 1, 2) and 0 <= trade_fee_rate < 1_000_000:
                     config_values[config_address] = (curve_type, trade_fee_rate)
         discoveries = [
-            replace(discovery, state=replace(discovery.state,
-                curve_type=config_values.get(discovery.state.curve_config or "", (None, None))[0],
-                curve_fee_rate=config_values.get(discovery.state.curve_config or "", (None, None))[1]))
-            if discovery.state.dex_id == "raydium-launchlab" else discovery
+            replace(
+                discovery,
+                state=replace(
+                    discovery.state,
+                    curve_type=config_values.get(discovery.state.curve_config or "", (None, None))[
+                        0
+                    ],
+                    curve_fee_rate=config_values.get(
+                        discovery.state.curve_config or "", (None, None)
+                    )[1],
+                ),
+            )
+            if discovery.state.dex_id == "raydium-launchlab"
+            else discovery
             for discovery in discoveries
         ]
         byreal_fee_rates: dict[str, int] = {}
         for config_address in byreal_configs:
             account = accounts.get(config_address)
             raw = account.data if account is not None else b""
-            if (account is not None
+            if (
+                account is not None
                 and account.owner == SOLANA_DEX_PROGRAMS["byreal"][0]
                 and len(raw) >= 51
-                and raw[:8] == _anchor_discriminator("AmmConfig")):
+                and raw[:8] == _anchor_discriminator("AmmConfig")
+            ):
                 rate = _u32(raw, 47)
                 if rate < 1_000_000:
                     byreal_fee_rates[config_address] = rate
         discoveries = [
-            replace(d, state=replace(d.state,
-                pool_fee_bps=(d.state.pool_trade_fee_rate or byreal_fee_rates.get(d.state.fee_config or "", 0)) / 100,
-                pool_fee_source=("byreal-pool-override" if d.state.pool_trade_fee_rate else "byreal-amm-config-account")))
-            if d.state.dex_id == "byreal" and (d.state.pool_trade_fee_rate or d.state.fee_config in byreal_fee_rates)
-            else d for d in discoveries
+            replace(
+                d,
+                state=replace(
+                    d.state,
+                    pool_fee_bps=(
+                        d.state.pool_trade_fee_rate
+                        or byreal_fee_rates.get(d.state.fee_config or "", 0)
+                    )
+                    / 100,
+                    pool_fee_source=(
+                        "byreal-pool-override"
+                        if d.state.pool_trade_fee_rate
+                        else "byreal-amm-config-account"
+                    ),
+                ),
+            )
+            if d.state.dex_id == "byreal"
+            and (d.state.pool_trade_fee_rate or d.state.fee_config in byreal_fee_rates)
+            else d
+            for d in discoveries
         ]
 
         with self._state_lock:
             for discovery in discoveries:
                 self._pool_states[discovery.pool_address] = discovery.state
+                pool_account = accounts.get(discovery.pool_address)
+                if discovery.dex_id == "meteora-dlmm" and pool_account is not None:
+                    self._meteora_pool_raw[discovery.pool_address] = (
+                        pool_account.data,
+                        pool_account.slot,
+                        _utc_now(),
+                    )
                 program_id = SOLANA_DEX_PROGRAMS.get(discovery.dex_id, (None, ""))[0]
                 if program_id:
                     self._pool_program_owners[discovery.pool_address] = program_id
@@ -1813,6 +1931,8 @@ class SolanaDexMarketMonitor:
                 if address in target_pool_addresses:
                     continue
                 if address in mints and len(raw) >= 45:
+                    self._mint_raw_data[address] = raw
+                    self._mint_slots[address] = account.slot
                     self._mint_decimals[address] = raw[44]
                     self._mint_programs[address] = account.owner
                     if len(raw) >= 44:
@@ -2147,6 +2267,33 @@ class SolanaDexMarketMonitor:
                     if vault and vault not in desired:
                         desired[vault] = "jsonParsed"
                         roles[vault] = ("vault", market.pool_address)
+                if state.dex_id == "meteora-dlmm" and state.active_id is not None:
+                    active_array = state.active_id // METEORA_BINS_PER_ARRAY
+                    try:
+                        pool_bytes = _base58_decode(market.pool_address)
+                    except ValueError:
+                        pool_bytes = b""
+                    if len(pool_bytes) == 32:
+                        bitmap_address = find_program_address(
+                            (b"bitmap", pool_bytes),
+                            SOLANA_DEX_PROGRAM_OWNERS["meteora-dlmm"],
+                        )
+                        desired[bitmap_address] = "base64"
+                        roles[bitmap_address] = ("dlmm_bitmap", market.pool_address)
+                        # Subscribe around the active array in both directions.
+                        # Missing or stale arrays keep the route unavailable.
+                        for index in range(active_array - 2, active_array + 3):
+                            address = find_program_address(
+                                (
+                                    b"bin_array",
+                                    pool_bytes,
+                                    index.to_bytes(8, "little", signed=True),
+                                ),
+                                SOLANA_DEX_PROGRAM_OWNERS["meteora-dlmm"],
+                            )
+                            if address not in desired:
+                                desired[address] = "base64"
+                                roles[address] = ("dlmm_bin_array", market.pool_address)
             for mint in (market.base_mint, market.quote_mint):
                 if mint not in desired:
                     desired[mint] = "base64"
@@ -2326,6 +2473,37 @@ class SolanaDexMarketMonitor:
         if role is None:
             return
         kind, key = role
+        if kind == "dlmm_bin_array":
+            raw = self._raw_account_data(data)
+            owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
+            decoded = (
+                _decode_meteora_bin_array(raw, owner=owner, expected_pool=key, slot=slot)
+                if raw is not None
+                else None
+            )
+            if decoded is None:
+                self.stats.last_error = f"Meteora bin-array update rejected for {key}"
+                return
+            with self._state_lock:
+                self._meteora_bin_arrays[(key, decoded.index)] = decoded
+            self._refresh_route_opportunities()
+            return
+        if kind == "dlmm_bitmap":
+            raw = self._raw_account_data(data)
+            owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
+            if (
+                raw is None
+                or owner != SOLANA_DEX_PROGRAM_OWNERS["meteora-dlmm"]
+                or len(raw) != 8 + 32 + 2 * 12 * 8 * 8
+                or raw[:8] != _anchor_discriminator("BinArrayBitmapExtension")
+                or _pubkey(raw, 8) != key
+            ):
+                self.stats.last_error = f"Meteora bitmap update rejected for {key}"
+                return
+            with self._state_lock:
+                self._meteora_bitmap_raw[key] = (raw, slot, _utc_now())
+            self._refresh_route_opportunities()
+            return
         if kind == "pool_state":
             raw = self._raw_account_data(data)
             owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
@@ -2366,6 +2544,8 @@ class SolanaDexMarketMonitor:
             if raw is None or len(raw) < 45:
                 return
             with self._state_lock:
+                self._mint_raw_data[key] = raw
+                self._mint_slots[key] = slot
                 self._mint_decimals[key] = raw[44]
                 if len(raw) >= 44:
                     self._mint_supplies[key] = _u64(raw, 36)
@@ -2478,7 +2658,14 @@ class SolanaDexMarketMonitor:
         for pool_address, state in self._pool_states.items():
             if pool_address not in monitored_addresses:
                 continue
-            if state.dex_id not in {"raydium-cpmm", "pumpswap", "pump-fun", "raydium-launchlab", "byreal"}:
+            if state.dex_id not in {
+                "raydium-cpmm",
+                "pumpswap",
+                "pump-fun",
+                "raydium-launchlab",
+                "meteora-dlmm",
+                "byreal",
+            }:
                 continue
             matching_snapshots = [
                 market
@@ -2491,14 +2678,23 @@ class SolanaDexMarketMonitor:
                 continue
             if state.dex_id == "byreal":
                 arrays = self._byreal_tick_arrays.get(pool_address, ())
-                if (self._pool_slots.get(pool_address, 0) <= 0
-                    or state.status is None or state.status & (1 << 4)
-                    or state.decay_fee_flag is None or state.decay_fee_flag & ((1 << 0) | (1 << 4))
-                    or not state.pool_fee_bps or state.sqrt_price_x64 is None
-                    or state.tick_current is None or state.tick_spacing is None
-                    or state.liquidity is None or not arrays):
+                if (
+                    self._pool_slots.get(pool_address, 0) <= 0
+                    or state.status is None
+                    or state.status & (1 << 4)
+                    or state.decay_fee_flag is None
+                    or state.decay_fee_flag & ((1 << 0) | (1 << 4))
+                    or not state.pool_fee_bps
+                    or state.sqrt_price_x64 is None
+                    or state.tick_current is None
+                    or state.tick_spacing is None
+                    or state.liquidity is None
+                    or not arrays
+                ):
                     continue
-                initialized = sorted({tick: net for _, ticks in arrays for tick, net in ticks}.items())
+                initialized = sorted(
+                    {tick: net for _, ticks in arrays for tick, net in ticks}.items()
+                )
                 below = [tick for tick, _ in initialized if tick <= state.tick_current]
                 above = [tick for tick, _ in initialized if tick > state.tick_current]
                 if not below or not above:
@@ -2509,26 +2705,51 @@ class SolanaDexMarketMonitor:
                 decimals_a, decimals_b = state.decimals_a, state.decimals_b
                 if decimals_a is None or decimals_b is None:
                     continue
+
                 def byreal_token(mint: str, decimals: int) -> SolanaToken:
                     fee_config = self._mint_transfer_fee_configs.get(mint)
-                    known = self._mint_programs.get(mint) == SPL_TOKEN_PROGRAM_ID or self._mint_transfer_fee_known.get(mint, False)
+                    known = self._mint_programs.get(
+                        mint
+                    ) == SPL_TOKEN_PROGRAM_ID or self._mint_transfer_fee_known.get(mint, False)
                     if fee_config is not None and self._current_epoch is None:
                         known, fee_config = False, None
-                    return SolanaToken(mint, decimals, transfer_fee_config=fee_config,
+                    return SolanaToken(
+                        mint,
+                        decimals,
+                        transfer_fee_config=fee_config,
                         transfer_fee_epoch=self._current_epoch if fee_config is not None else None,
-                        transfer_fee_known=known)
-                metadata = PoolMetadata(pool_address, DexProtocol.BYREAL, PoolKind.CLMM,
-                    byreal_token(state.mint_a, decimals_a), byreal_token(state.mint_b, decimals_b),
-                    int(round(state.pool_fee_bps)), liquidity_usd=snapshot.liquidity_usd,
-                    metadata={"source": "confirmed_byreal_pool_and_config",
-                              "fee_source": state.pool_fee_source or "byreal-config",
-                              "fee_components_bps": {"trade": int(round(state.pool_fee_bps))}})
-                clmm = ConcentratedLiquidityState(state.sqrt_price_x64,
-                    (ConcentratedLiquiditySegment(lower, upper, state.liquidity),))
-                markets.append(PoolMarket(metadata,
-                    PoolStateSnapshot(self._pool_slots.get(pool_address, 0),
-                                      snapshot.onchain_last_update_at or snapshot.observed_at, clmm),
-                    ConcentratedLiquidityQuoteAdapter()))
+                        transfer_fee_known=known,
+                    )
+
+                metadata = PoolMetadata(
+                    pool_address,
+                    DexProtocol.BYREAL,
+                    PoolKind.CLMM,
+                    byreal_token(state.mint_a, decimals_a),
+                    byreal_token(state.mint_b, decimals_b),
+                    int(round(state.pool_fee_bps)),
+                    liquidity_usd=snapshot.liquidity_usd,
+                    metadata={
+                        "source": "confirmed_byreal_pool_and_config",
+                        "fee_source": state.pool_fee_source or "byreal-config",
+                        "fee_components_bps": {"trade": int(round(state.pool_fee_bps))},
+                    },
+                )
+                clmm = ConcentratedLiquidityState(
+                    state.sqrt_price_x64,
+                    (ConcentratedLiquiditySegment(lower, upper, state.liquidity),),
+                )
+                markets.append(
+                    PoolMarket(
+                        metadata,
+                        PoolStateSnapshot(
+                            self._pool_slots.get(pool_address, 0),
+                            snapshot.onchain_last_update_at or snapshot.observed_at,
+                            clmm,
+                        ),
+                        ConcentratedLiquidityQuoteAdapter(),
+                    )
+                )
                 continue
             if state.dex_id in {"pump-fun", "raydium-launchlab"}:
                 if (
@@ -2537,23 +2758,38 @@ class SolanaDexMarketMonitor:
                     or state.virtual_token_reserves <= 0
                     or state.virtual_quote_reserves <= 0
                     or (state.dex_id == "pump-fun" and self._pumpswap_fee_config is None)
-                    or (state.dex_id == "raydium-launchlab" and (state.curve_type != 0 or state.curve_fee_rate is None))
+                    or (
+                        state.dex_id == "raydium-launchlab"
+                        and (state.curve_type != 0 or state.curve_fee_rate is None)
+                    )
                 ):
                     continue
                 if state.dex_id == "pump-fun":
                     supply = self._mint_supplies.get(state.mint_a)
                     if not supply:
                         continue
-                    market_cap = supply * state.virtual_quote_reserves // state.virtual_token_reserves
+                    market_cap = (
+                        supply * state.virtual_quote_reserves // state.virtual_token_reserves
+                    )
                     try:
-                        protocol_fee, creator_fee = self._pumpswap_fee_config.fees_for_bonding_curve(market_cap)
+                        protocol_fee, creator_fee = (
+                            self._pumpswap_fee_config.fees_for_bonding_curve(market_cap)
+                        )
                     except SolanaRpcError:
                         continue
                     fee_components = {"protocol": protocol_fee, "creator": creator_fee}
-                    fee_denominator, protocol, fee_source = 10_000, DexProtocol.PUMP_FUN, "pump-fee-config"
+                    fee_denominator, protocol, fee_source = (
+                        10_000,
+                        DexProtocol.PUMP_FUN,
+                        "pump-fee-config",
+                    )
                 else:
                     fee_components = {"trade": state.curve_fee_rate}
-                    fee_denominator, protocol, fee_source = 1_000_000, DexProtocol.RAYDIUM, "launchlab-config-account"
+                    fee_denominator, protocol, fee_source = (
+                        1_000_000,
+                        DexProtocol.RAYDIUM,
+                        "launchlab-config-account",
+                    )
                 decimals_a = self._mint_decimals.get(state.mint_a)
                 decimals_b = self._mint_decimals.get(state.mint_b)
                 if decimals_a is None or decimals_b is None:
@@ -2561,28 +2797,55 @@ class SolanaDexMarketMonitor:
                 observed_at = snapshot.onchain_last_update_at or snapshot.observed_at
                 if (now - observed_at).total_seconds() > ROUTE_STATE_MAX_AGE_SECONDS:
                     continue
+
                 def curve_token(mint: str, decimals: int) -> SolanaToken:
                     transfer_config = self._mint_transfer_fee_configs.get(mint)
-                    known = self._mint_programs.get(mint) == SPL_TOKEN_PROGRAM_ID or self._mint_transfer_fee_known.get(mint, False)
+                    known = self._mint_programs.get(
+                        mint
+                    ) == SPL_TOKEN_PROGRAM_ID or self._mint_transfer_fee_known.get(mint, False)
                     if transfer_config is not None and self._current_epoch is None:
                         known, transfer_config = False, None
-                    return SolanaToken(mint, decimals, transfer_fee_config=transfer_config,
-                        transfer_fee_epoch=self._current_epoch if transfer_config is not None else None,
-                        transfer_fee_known=known)
+                    return SolanaToken(
+                        mint,
+                        decimals,
+                        transfer_fee_config=transfer_config,
+                        transfer_fee_epoch=self._current_epoch
+                        if transfer_config is not None
+                        else None,
+                        transfer_fee_known=known,
+                    )
+
                 metadata = PoolMetadata(
-                    pool_address, protocol, PoolKind.CPMM,
-                    curve_token(state.mint_a, decimals_a), curve_token(state.mint_b, decimals_b),
-                    (sum(fee_components.values()) * 10_000 // fee_denominator), active=True,
-                    metadata={"source": "confirmed_bonding_curve_account",
-                              "fee_source": fee_source,
-                              "fee_denominator": fee_denominator,
-                              "fee_components_bps": fee_components},
+                    pool_address,
+                    protocol,
+                    PoolKind.CPMM,
+                    curve_token(state.mint_a, decimals_a),
+                    curve_token(state.mint_b, decimals_b),
+                    (sum(fee_components.values()) * 10_000 // fee_denominator),
+                    active=True,
+                    metadata={
+                        "source": "confirmed_bonding_curve_account",
+                        "fee_source": fee_source,
+                        "fee_denominator": fee_denominator,
+                        "fee_components_bps": fee_components,
+                    },
                 )
-                markets.append(PoolMarket(metadata, PoolStateSnapshot(self._pool_slots.get(pool_address, 0), observed_at,
-                    BondingCurveState(state.virtual_token_reserves, state.virtual_quote_reserves,
-                                      state.real_token_reserves,
-                                      add_real_reserve=state.dex_id == "raydium-launchlab")),
-                    BondingCurveQuoteAdapter()))
+                markets.append(
+                    PoolMarket(
+                        metadata,
+                        PoolStateSnapshot(
+                            self._pool_slots.get(pool_address, 0),
+                            observed_at,
+                            BondingCurveState(
+                                state.virtual_token_reserves,
+                                state.virtual_quote_reserves,
+                                state.real_token_reserves,
+                                add_real_reserve=state.dex_id == "raydium-launchlab",
+                            ),
+                        ),
+                        BondingCurveQuoteAdapter(),
+                    )
+                )
                 continue
             fee_bps = (
                 int(round(snapshot.pool_fee_bps)) if snapshot.pool_fee_bps is not None else None
@@ -2602,6 +2865,103 @@ class SolanaDexMarketMonitor:
                 else self._mint_decimals.get(state.mint_b)
             )
             if decimals_a is None or decimals_b is None:
+                continue
+            if state.dex_id == "meteora-dlmm":
+                pair_state = self._meteora_pool_raw.get(pool_address)
+                mint_x_data = self._mint_raw_data.get(state.mint_a)
+                mint_y_data = self._mint_raw_data.get(state.mint_b)
+                owner_x = self._mint_programs.get(state.mint_a)
+                owner_y = self._mint_programs.get(state.mint_b)
+                active_array = (state.active_id or 0) // METEORA_BINS_PER_ARRAY
+                arrays = tuple(
+                    sorted(
+                        (
+                            array.slot,
+                            index,
+                            array.observed_at,
+                            array.raw_data,
+                        )
+                        for (address, index), array in self._meteora_bin_arrays.items()
+                        if address == pool_address and abs(index - active_array) <= 2
+                    )
+                )
+                if (
+                    pair_state is None
+                    or mint_x_data is None
+                    or mint_y_data is None
+                    or owner_x is None
+                    or owner_y is None
+                    or self._current_epoch is None
+                    or pair_state[1] <= 0
+                    or state.mint_a not in self._mint_slots
+                    or state.mint_b not in self._mint_slots
+                    or abs(pair_state[1] - self._mint_slots[state.mint_a]) > ROUTE_MAX_SLOT_SKEW
+                    or abs(pair_state[1] - self._mint_slots[state.mint_b]) > ROUTE_MAX_SLOT_SKEW
+                    or not arrays
+                    or any(
+                        abs(pair_state[1] - slot) > ROUTE_MAX_SLOT_SKEW
+                        or not 0
+                        <= (now - observed_at).total_seconds()
+                        <= ROUTE_STATE_MAX_AGE_SECONDS
+                        for slot, _, observed_at, _ in arrays
+                    )
+                    or (now - pair_state[2]).total_seconds() > ROUTE_STATE_MAX_AGE_SECONDS
+                ):
+                    continue
+                bitmap_state = self._meteora_bitmap_raw.get(pool_address)
+                if bitmap_state is not None and (
+                    abs(pair_state[1] - bitmap_state[1]) > ROUTE_MAX_SLOT_SKEW
+                    or not 0
+                    <= (now - bitmap_state[2]).total_seconds()
+                    <= ROUTE_STATE_MAX_AGE_SECONDS
+                ):
+                    continue
+                bin_extension = bitmap_state[0] if bitmap_state is not None else None
+                token_x = SolanaToken(
+                    state.mint_a,
+                    decimals_a,
+                    transfer_fee_config=self._mint_transfer_fee_configs.get(state.mint_a),
+                    transfer_fee_epoch=self._current_epoch,
+                    transfer_fee_known=self._mint_transfer_fee_known.get(state.mint_a, False),
+                )
+                token_y = SolanaToken(
+                    state.mint_b,
+                    decimals_b,
+                    transfer_fee_config=self._mint_transfer_fee_configs.get(state.mint_b),
+                    transfer_fee_epoch=self._current_epoch,
+                    transfer_fee_known=self._mint_transfer_fee_known.get(state.mint_b, False),
+                )
+                sdk_state = MeteoraSdkQuoteState(
+                    pair_state[0],
+                    tuple((slot, index, raw) for slot, index, _, raw in arrays),
+                    bin_extension,
+                    mint_x_data,
+                    mint_y_data,
+                    owner_x,
+                    owner_y,
+                    self._current_epoch,
+                    state.active_id or 0,
+                )
+                metadata = PoolMetadata(
+                    pool_address,
+                    DexProtocol.METEORA,
+                    PoolKind.DLMM,
+                    token_x,
+                    token_y,
+                    int(round(state.pool_fee_bps)) if state.pool_fee_bps is not None else None,
+                    liquidity_usd=snapshot.liquidity_usd,
+                    metadata={
+                        "source": "meteora-official-rust-sdk",
+                        "fee_source": "meteora-sdk-dynamic-fee",
+                    },
+                )
+                markets.append(
+                    PoolMarket(
+                        metadata,
+                        PoolStateSnapshot(pair_state[1], pair_state[2], sdk_state),
+                        MeteoraRustQuoteAdapter(meteora_sdk_quote_exact_in),
+                    )
+                )
                 continue
             reserve_a = self._vault_raw_amounts.get(state.vault_a)
             reserve_b = self._vault_raw_amounts.get(state.vault_b)
@@ -2766,6 +3126,8 @@ class SolanaDexMarketMonitor:
                     "amount_in": leg.amount_in / 10**decimals_in,
                     "amount_out": leg.amount_out / 10**decimals_out,
                     "pool_fee_raw": leg.pool_fee_amount,
+                    "pool_protocol_fee_raw": leg.protocol_fee_amount,
+                    "pool_protocol_fee": leg.protocol_fee_amount / 10**pool_fee_decimals,
                     "pool_fee": leg.pool_fee_amount / 10**pool_fee_decimals,
                     "pool_fee_mint": pool_fee_mint,
                     "pool_fee_bps": leg.pool_fee_bps,
@@ -2810,7 +3172,9 @@ class SolanaDexMarketMonitor:
             max_state_age=pd.Timedelta(seconds=ROUTE_STATE_MAX_AGE_SECONDS),
         )
         opportunities: list[dict[str, Any]] = []
+        dlmm_depth_cache: dict[tuple[str, str], tuple[int, str | None]] = {}
         for route in routes:
+            depth_error: str | None = None
             first_market = registry.get(route.pool_addresses[0])
             first_state = first_market.state.state
             if isinstance(first_state, BondingCurveState):
@@ -2823,28 +3187,49 @@ class SolanaDexMarketMonitor:
                         else first_state.virtual_token_reserves - first_state.real_token_reserves
                     )
                     maximum_input = (
-                        first_state.virtual_quote_reserves * first_state.real_token_reserves // remaining
-                        if remaining > 0 else 0
+                        first_state.virtual_quote_reserves
+                        * first_state.real_token_reserves
+                        // remaining
+                        if remaining > 0
+                        else 0
                     )
             elif isinstance(first_state, ConstantProductState):
                 if route.start_mint == first_market.metadata.token_a.mint:
                     maximum_input = first_state.reserve_a
                 else:
                     maximum_input = first_state.reserve_b + first_state.virtual_quote_reserves
+            elif isinstance(first_state, MeteoraSdkQuoteState):
+                depth_key = (first_market.metadata.address, route.start_mint)
+                cached_depth = dlmm_depth_cache.get(depth_key)
+                if cached_depth is None:
+                    try:
+                        cached_depth = (
+                            first_market.adapter.maximum_input(
+                                first_market.metadata, first_market.state, route.start_mint
+                            ),
+                            None,
+                        )
+                    except (KeyError, ValueError) as exc:
+                        cached_depth = (0, str(exc))
+                    dlmm_depth_cache[depth_key] = cached_depth
+                maximum_input, depth_error = cached_depth
             elif isinstance(first_state, ConcentratedLiquidityState):
                 segment = first_state.segments[0]
                 current = first_state.sqrt_price_x64
                 liquidity = segment.liquidity
                 if route.start_mint == first_market.metadata.token_a.mint:
-                    capacity = (liquidity * (current - segment.lower_sqrt_price_x64) * (1 << 64)
-                                + current * segment.lower_sqrt_price_x64 - 1) // (current * segment.lower_sqrt_price_x64)
+                    capacity = (
+                        liquidity * (current - segment.lower_sqrt_price_x64) * (1 << 64)
+                        + current * segment.lower_sqrt_price_x64
+                        - 1
+                    ) // (current * segment.lower_sqrt_price_x64)
                 else:
                     capacity = liquidity * (segment.upper_sqrt_price_x64 - current) // (1 << 64)
                 fee_bps = first_market.metadata.fee_bps or 0
                 maximum_input = capacity * 10_000 // max(1, 10_000 - fee_bps)
             else:
                 continue
-            if maximum_input <= 0:
+            if maximum_input <= 0 and not isinstance(first_state, MeteoraSdkQuoteState):
                 continue
             route_id = ">".join(route.pool_addresses)
             route_network_fee = self._network_fee_for_route(
@@ -2857,7 +3242,7 @@ class SolanaDexMarketMonitor:
                 else None
             )
             sample_rows: list[dict[str, Any]] = []
-            quote_failure_reason: str | None = None
+            quote_failure_reason = depth_error
             for amount_in in USDC_INPUT_AMOUNTS:
                 if amount_in > maximum_input:
                     sample_rows.append(
@@ -2865,7 +3250,8 @@ class SolanaDexMarketMonitor:
                             "amount_in": amount_in / 1_000_000,
                             "amount_in_raw": amount_in,
                             "available": False,
-                            "reason": "sample exceeds first-pool quote depth",
+                            "reason": quote_failure_reason
+                            or "sample exceeds first-pool quote depth",
                         }
                     )
                     continue
@@ -3039,6 +3425,9 @@ class SolanaDexMarketMonitor:
         now = _utc_now()
         state = _decode_onchain_pool(dex_id, data)
         if state is not None:
+            if dex_id == "meteora-dlmm":
+                with self._state_lock:
+                    self._meteora_pool_raw[pool_address] = (data, slot, now)
             self._apply_pool_state(pool_address, state, slot)
         for market_id, market in tuple(self.markets.items()):
             if market.pool_address != pool_address:

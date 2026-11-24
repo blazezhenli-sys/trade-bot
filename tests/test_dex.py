@@ -2,10 +2,10 @@ import pandas as pd
 import pytest
 
 from quant_research.dex import (
-    BondingCurveQuoteAdapter,
-    BondingCurveState,
     BinLiquidityQuoteAdapter,
     BinLiquidityState,
+    BondingCurveQuoteAdapter,
+    BondingCurveState,
     ConcentratedLiquidityQuoteAdapter,
     ConcentratedLiquiditySegment,
     ConcentratedLiquidityState,
@@ -14,6 +14,8 @@ from quant_research.dex import (
     DexPoolRegistry,
     DexProtocol,
     LiquidityBin,
+    MeteoraRustQuoteAdapter,
+    MeteoraSdkQuoteState,
     PoolFeeTier,
     PoolKind,
     PoolMarket,
@@ -27,6 +29,7 @@ from quant_research.dex import (
     SwapRoute,
     TokenTransferFeeConfig,
     TransferFeeSchedule,
+    UnsupportedPoolState,
     find_cycles,
     optimize_route,
 )
@@ -282,12 +285,23 @@ def test_concentrated_quote_walks_explicit_range_without_midpoint() -> None:
 
 
 def test_byreal_static_clmm_quotes_both_directions_and_stops_at_tick_boundary() -> None:
-    pool = PoolMetadata("byreal", DexProtocol.BYREAL, PoolKind.CLMM, USDC, TOKEN, 25,
-        metadata={"fee_source": "byreal-amm-config-account"})
+    pool = PoolMetadata(
+        "byreal",
+        DexProtocol.BYREAL,
+        PoolKind.CLMM,
+        USDC,
+        TOKEN,
+        25,
+        metadata={"fee_source": "byreal-amm-config-account"},
+    )
     q64 = 1 << 64
-    state = PoolStateSnapshot(123, NOW,
-        ConcentratedLiquidityState(q64,
-            (ConcentratedLiquiditySegment(q64 // 2, q64 * 2, 1_000_000),)))
+    state = PoolStateSnapshot(
+        123,
+        NOW,
+        ConcentratedLiquidityState(
+            q64, (ConcentratedLiquiditySegment(q64 // 2, q64 * 2, 1_000_000),)
+        ),
+    )
     adapter = ConcentratedLiquidityQuoteAdapter()
     a_to_b = adapter.quote_exact_in(pool, state, USDC.mint, 1_000)
     b_to_a = adapter.quote_exact_in(pool, state, TOKEN.mint, 1_000)
@@ -324,10 +338,91 @@ def test_dlmm_quote_consumes_multiple_on_chain_bins() -> None:
 
     assert quote.amount_out == 250
     assert quote.amount_in == 150
+
+
+def test_dlmm_quote_applies_each_bin_fee_and_reports_aggregate_fee() -> None:
+    pool = PoolMetadata("dlmm-fees", DexProtocol.METEORA, PoolKind.DLMM, USDC, TOKEN, None)
+    state = PoolStateSnapshot(
+        100,
+        NOW,
+        BinLiquidityState(
+            (LiquidityBin(100, 100, 1, 1, 100), LiquidityBin(100, 100, 1, 1, 200)),
+            (LiquidityBin(100, 100, 1, 1, 100),),
+        ),
+    )
+
+    quote = BinLiquidityQuoteAdapter().quote_exact_in(pool, state, USDC.mint, 150)
+
+    assert quote.pool_fee_amount == 3
+    assert quote.amount_out == 147
+    assert quote.pool_fee_source == "meteora-dlmm-bin-state"
+
+
+def test_official_meteora_adapter_uses_sdk_output_and_fee_components() -> None:
+    array = bytearray(56 + 70 * 144)
+    array[56 + 16 : 56 + 32] = (1 << 64).to_bytes(16, "little")
+    state = PoolStateSnapshot(
+        100,
+        NOW,
+        MeteoraSdkQuoteState(
+            b"pair",
+            ((100, 0, bytes(array)),),
+            None,
+            b"mint-x",
+            b"mint-y",
+            "token-program",
+            "token-2022",
+            7,
+            0,
+        ),
+    )
+    pool = PoolMetadata("sdk-dlmm", DexProtocol.METEORA, PoolKind.DLMM, USDC, TOKEN, None)
+    calls = []
+
+    def quote(**kwargs):
+        calls.append(kwargs)
+        return {
+            "amount_out": 9_975,
+            "fee": 12,
+            "protocol_fee": 3,
+            "fee_on_input": True,
+        }
+
+    result = MeteoraRustQuoteAdapter(quote).quote_exact_in(pool, state, USDC.mint, 10_000)
+
+    assert result.amount_out == 9_975
+    assert result.output_transfer_fee == 24
+    assert result.pool_fee_amount == 12
+    assert result.protocol_fee_amount == 3
+    assert result.pool_fee_mint == USDC.mint
+    assert calls[0]["swap_for_y"] is True
+    stale_state = PoolStateSnapshot(
+        100,
+        NOW,
+        MeteoraSdkQuoteState(
+            b"pair",
+            ((1, 0, bytes(array)),),
+            None,
+            b"mint-x",
+            b"mint-y",
+            "token-program",
+            "token-2022",
+            7,
+            0,
+        ),
+    )
+    with pytest.raises(UnsupportedPoolState, match="slot-mismatched"):
+        MeteoraRustQuoteAdapter(quote).quote_exact_in(pool, stale_state, USDC.mint, 10_000)
+
+
 def test_bonding_curve_quote_both_directions_and_inventory_limit() -> None:
     metadata = PoolMetadata(
-        "curve", DexProtocol.PUMP_FUN, PoolKind.CPMM,
-        SolanaToken("base", 0), SolanaToken("quote", 0), 125,
+        "curve",
+        DexProtocol.PUMP_FUN,
+        PoolKind.CPMM,
+        SolanaToken("base", 0),
+        SolanaToken("quote", 0),
+        125,
         metadata={"fee_source": "fixture", "fee_components_bps": {"protocol": 100, "creator": 25}},
     )
     snapshot = PoolStateSnapshot(9, NOW, BondingCurveState(1_000_000, 1_000_000, 100_000))
@@ -345,13 +440,21 @@ def test_bonding_curve_quote_both_directions_and_inventory_limit() -> None:
 
 def test_launchlab_quote_uses_config_fee_denominator_and_real_reserve() -> None:
     metadata = PoolMetadata(
-        "launchlab", DexProtocol.RAYDIUM, PoolKind.CPMM,
-        SolanaToken("base", 0), SolanaToken("quote", 0), 100,
-        metadata={"fee_source": "launchlab-config-account", "fee_denominator": 1_000_000,
-                  "fee_components_bps": {"trade": 10_000}},
+        "launchlab",
+        DexProtocol.RAYDIUM,
+        PoolKind.CPMM,
+        SolanaToken("base", 0),
+        SolanaToken("quote", 0),
+        100,
+        metadata={
+            "fee_source": "launchlab-config-account",
+            "fee_denominator": 1_000_000,
+            "fee_components_bps": {"trade": 10_000},
+        },
     )
-    state = PoolStateSnapshot(11, NOW,
-        BondingCurveState(1_000_000, 1_000_000, 500_000, add_real_reserve=True))
+    state = PoolStateSnapshot(
+        11, NOW, BondingCurveState(1_000_000, 1_000_000, 500_000, add_real_reserve=True)
+    )
     quote = BondingCurveQuoteAdapter().quote_exact_in(metadata, state, "quote", 10_000)
     assert quote.amount_out == 14_704
     assert quote.pool_fee_bps == 100

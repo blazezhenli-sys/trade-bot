@@ -1,0 +1,13 @@
+[package]
+name = "dlmm-quote-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+commons = { git = "https://github.com/MeteoraAg/dlmm-sdk.git", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1", package = "commons" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+solana-sdk = "2.1"
+spl-token = { version = "7", features = ["no-entrypoint"] }
