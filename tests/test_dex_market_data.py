@@ -762,7 +762,7 @@ def test_native_pool_decoders_extract_protocol_state_fields() -> None:
     assert decoded_launchlab.virtual_token_reserves == 1_000
     assert decoded_launchlab.real_token_reserves == 500
 
-    byreal = bytearray(2413)
+    byreal = bytearray(1097)
     byreal[:8] = _anchor_discriminator("PoolState")
     byreal[9:41] = bytes(range(1, 33))  # amm config
     byreal[73:105] = mint_a
@@ -774,9 +774,9 @@ def test_native_pool_decoders_extract_protocol_state_fields() -> None:
     byreal[237:253] = (1_000_000).to_bytes(16, "little")
     byreal[253:269] = (1 << 64).to_bytes(16, "little")
     byreal[269:273] = (0).to_bytes(4, "little", signed=True)
-    byreal[421] = 0
-    byreal[425:429] = (2500).to_bytes(4, "little")
-    byreal[2412] = 0  # no decay or dynamic fee
+    byreal[389] = 0
+    byreal[393:397] = (2500).to_bytes(4, "little")
+    byreal[1096] = 0  # no decay or dynamic fee
     decoded_byreal = _decode_onchain_pool("byreal", bytes(byreal))
     assert decoded_byreal is not None
     assert decoded_byreal.fee_config == _base58_encode(bytes(range(1, 33)))

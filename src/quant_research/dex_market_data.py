@@ -95,7 +95,7 @@ ONCHAIN_DISCOVERY_SLICES = {
     # Raydium SDK LaunchpadPool layout through the config, mint and vault keys.
     "raydium-launchlab": (0, 373, 373),
     # Byreal CLMM state through the pool override fee rate.
-    "byreal": (0, 2413, 2413),
+    "byreal": (0, 1097, 1097),
 }
 ONCHAIN_POOL_FEE_SOURCES = {
     "orca-whirlpool": "orca-whirlpool-account",
@@ -477,7 +477,7 @@ def _decode_onchain_pool(
             _u128(data, 253),
         )
     if dex_id == "byreal":
-        if len(data) < 429 or data[:8] != _anchor_discriminator("PoolState"):
+        if len(data) < 397 or data[:8] != _anchor_discriminator("PoolState"):
             return None
         return OnchainPoolState(
             dex_id,
@@ -489,9 +489,9 @@ def _decode_onchain_pool(
             tick_spacing=_u16(data, 235),
             liquidity=_u128(data, 237),
             tick_current=int.from_bytes(data[269:273], "little", signed=True),
-            status=data[421],
-            pool_trade_fee_rate=_u32(data, 425),
-            decay_fee_flag=data[2412] if len(data) > 2412 else None,
+            status=data[389],
+            pool_trade_fee_rate=_u32(data, 393),
+            decay_fee_flag=data[1096] if len(data) > 1096 else None,
         )
     if dex_id == "orca-whirlpool":
         if len(data) < 245 or data[:8] != _anchor_discriminator("Whirlpool"):
