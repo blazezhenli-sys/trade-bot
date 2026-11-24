@@ -36,6 +36,7 @@ from quant_research.dex_market_data import (
     DexScreenerClient,
     GeckoTerminalClient,
     GeckoTerminalRateLimitError,
+    OnchainPoolDiscovery,
     OnchainPoolState,
     SolanaDexMarketMonitor,
     SolanaProgramPoolDiscovery,
@@ -50,6 +51,7 @@ from quant_research.dex_market_data import (
     _decode_onchain_pool,
     _decode_pancakeswap_clmm_amm_config,
     _decode_raydium_clmm_fee_rate,
+    _decode_raydium_cpmm_fee_rate,
     normalize_dex_id,
 )
 from quant_research.solana_dex import (
@@ -858,7 +860,7 @@ def test_clmm_pool_decoders_include_verified_tick_and_fee_state() -> None:
     assert disabled is not None
     assert disabled.swaps_enabled is False
     raydium[389] = 0
-    config_data = bytearray(51)
+    config_data = bytearray(117)
     config_data[:8] = _anchor_discriminator("AmmConfig")
     config_data[47:51] = (2_500).to_bytes(4, "little")
     assert _decode_raydium_clmm_fee_rate(bytes(config_data)) == 2_500
@@ -1998,3 +2000,191 @@ def test_token_account_raw_amount_parser_preserves_integer_precision() -> None:
     )
 
     assert parsed == amount
+
+
+def test_raydium_cpmm_and_clmm_config_fixtures_provide_live_fee_fallbacks() -> None:
+    pool_address = "raydium-cpmm-pool"
+    config_address = _base58_encode(bytes([5]) * 32)
+    pool_data = bytearray(333)
+    pool_data[:8] = _anchor_discriminator("PoolState")
+    pool_data[8:40] = _base58_decode(config_address)
+    pool_data[72:104] = bytes([1]) * 32
+    pool_data[104:136] = bytes([2]) * 32
+    pool_data[168:200] = bytes([3]) * 32
+    pool_data[200:232] = bytes([4]) * 32
+    pool_data[331:333] = bytes((6, 9))
+    state = _decode_onchain_pool("raydium-cpmm", bytes(pool_data))
+
+    assert state is not None
+    assert state.fee_config_address == config_address
+    assert ONCHAIN_DISCOVERY_SLICES["raydium-cpmm"] == (8, 325, 333)
+
+    cpmm_config = bytearray(236)
+    cpmm_config[:8] = _anchor_discriminator("AmmConfig")
+    cpmm_config[12:20] = (2_500).to_bytes(8, "little")
+    assert _decode_raydium_cpmm_fee_rate(bytes(cpmm_config)) == 2_500
+    assert _decode_raydium_cpmm_fee_rate(bytes(cpmm_config[:235])) is None
+
+    clmm_config = bytearray(117)
+    clmm_config[:8] = _anchor_discriminator("AmmConfig")
+    clmm_config[47:51] = (1_250).to_bytes(4, "little")
+    assert _decode_raydium_clmm_fee_rate(bytes(clmm_config)) == 1_250
+    assert _decode_raydium_clmm_fee_rate(bytes(clmm_config[:116])) is None
+
+    market = DexMarketSnapshot(
+        f"solana:raydium-cpmm:{pool_address}",
+        "solana",
+        "raydium-cpmm",
+        pool_address,
+        state.mint_a,
+        state.mint_b,
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+    monitor = SolanaDexMarketMonitor()
+    monitor.markets[market.market_id] = market
+    monitor._pool_states[pool_address] = state
+    monitor._onchain_candidates[pool_address] = state
+    monitor._refresh_account_descriptors()
+    assert monitor._account_roles[pool_address] == ("pool_state", pool_address)
+    assert monitor._account_roles[config_address] == ("clmm_fee_config", config_address)
+
+    notification = {
+        "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"],
+        "data": [base64.b64encode(cpmm_config).decode(), "base64"],
+    }
+    asyncio.run(monitor._account_update(config_address, 100, notification))
+    assert monitor.markets[market.market_id].pool_fee_bps == 25.0
+    assert monitor.markets[market.market_id].pool_fee_source == "raydium-cpmm-amm-config"
+
+    wrong_owner = dict(notification, owner=SOLANA_DEX_PROGRAM_OWNERS["raydium-clmm"])
+    asyncio.run(monitor._account_update(config_address, 101, wrong_owner))
+    assert monitor.markets[market.market_id].pool_fee_bps == 25.0
+
+    clmm_pool = "raydium-clmm-pool"
+    clmm_market = DexMarketSnapshot(
+        f"solana:raydium-clmm:{clmm_pool}",
+        "solana",
+        "raydium-clmm",
+        clmm_pool,
+        "clmm-base",
+        "clmm-quote",
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+    clmm_config_address = "raydium-clmm-config"
+    monitor.markets[clmm_market.market_id] = clmm_market
+    monitor._pool_states[clmm_pool] = OnchainPoolState(
+        "raydium-clmm",
+        "clmm-base",
+        "clmm-quote",
+        fee_config_address=clmm_config_address,
+        dynamic_fee_active=False,
+    )
+    monitor._account_roles[clmm_config_address] = (
+        "clmm_fee_config",
+        clmm_config_address,
+    )
+    asyncio.run(
+        monitor._account_update(
+            clmm_config_address,
+            102,
+            {
+                "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-clmm"],
+                "data": [base64.b64encode(clmm_config).decode(), "base64"],
+            },
+        )
+    )
+    assert monitor.markets[clmm_market.market_id].pool_fee_bps == 12.5
+
+
+def test_raydium_cpmm_discovery_resolves_fee_from_owned_config_account() -> None:
+    pool_address = "raydium-cpmm-discovery-pool"
+    config_address = _base58_encode(bytes([8]) * 32)
+    pool_data = bytearray(333)
+    pool_data[:8] = _anchor_discriminator("PoolState")
+    pool_data[8:40] = _base58_decode(config_address)
+    pool_data[72:104] = bytes([1]) * 32
+    pool_data[104:136] = bytes([2]) * 32
+    pool_data[168:200] = bytes([3]) * 32
+    pool_data[200:232] = bytes([4]) * 32
+    state = _decode_onchain_pool("raydium-cpmm", bytes(pool_data))
+    assert state is not None
+    config_data = bytearray(236)
+    config_data[:8] = _anchor_discriminator("AmmConfig")
+    config_data[12:20] = (3_500).to_bytes(8, "little")
+
+    class FakeDiscovery:
+        rpc_url = "https://example.invalid"
+        rpc_requests = 0
+        rpc_failures = 0
+        last_multiple_accounts_slot = 100
+        last_account_slots = {config_address: 100}
+
+        def discover(self):
+            return (OnchainPoolDiscovery("raydium-cpmm", pool_address, state),)
+
+        def get_multiple_accounts(self, addresses):
+            if config_address not in addresses:
+                return {}
+            return {
+                config_address: SolanaAccount(
+                    config_address,
+                    SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"],
+                    bytes(config_data),
+                    1,
+                )
+            }
+
+    market = DexMarketSnapshot(
+        f"solana:raydium-cpmm:{pool_address}",
+        "solana",
+        "raydium-cpmm",
+        pool_address,
+        state.mint_a,
+        state.mint_b,
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+    monitor = SolanaDexMarketMonitor(onchain_discovery=FakeDiscovery())
+    monitor._protocol_fee_rpc.current_epoch = lambda: 1
+    monitor.markets[market.market_id] = market
+
+    monitor._discover_onchain()
+
+    assert monitor._pool_states[pool_address].fee_rate_numerator == 3_500
+    assert monitor._pool_states[pool_address].pool_fee_bps == 35.0
+    assert monitor.markets[market.market_id].pool_fee_bps == 35.0
