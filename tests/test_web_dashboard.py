@@ -376,6 +376,53 @@ def test_meteora_dbc_dashboard_row_and_per_dex_fee_coverage() -> None:
     }
 
 
+def test_raydium_cpmm_dashboard_row_and_per_dex_fee_coverage() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:raydium-cpmm:pool",
+        "solana",
+        "raydium-cpmm",
+        "pool",
+        "token",
+        "usdc",
+        "TOKEN",
+        "USDC",
+        1.0,
+        1.0,
+        1.0,
+        5_000.0,
+        1_000.0,
+        1,
+        1,
+        25.0,
+        None,
+        now,
+        "solana-account-notification",
+        pool_fee_source="raydium-cpmm-amm-config",
+    )
+    monitor = SimpleNamespace(
+        snapshot=lambda: ([market], {}),
+        route_opportunities_snapshot=lambda: [],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    assert payload["markets"][0]["pool_fee_bps"] == 25.0
+    assert payload["markets"][0]["pool_fee_source"] == "raydium-cpmm-amm-config"
+    assert payload["health"]["pool_fee_coverage_by_dex"]["raydium-cpmm"] == {
+        "pools": 1,
+        "known": 1,
+        "protocol_decoded": 1,
+        "reported": 0,
+        "unknown": 0,
+    }
+
+
 def test_indicative_route_applies_both_known_pool_fees() -> None:
     now = pd.Timestamp.now(tz="UTC")
     markets = [
