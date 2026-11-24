@@ -2541,7 +2541,12 @@ class SolanaDexMarketMonitor:
             # Token-2022 fees stay unavailable until the active schedule can
             # be selected from a current epoch.
             self._current_epoch = None
-        discoveries = list(self.onchain_discovery.discover())
+        # API discovery already supplies the pool IDs shown by the dashboard.
+        # Avoid enumerating every account owned by every DEX program here:
+        # public getProgramAccounts responses can be huge and block the initial
+        # refresh before any per-pool fees are resolved. Fetch the known pool
+        # IDs below with bounded getMultipleAccounts batches instead.
+        discoveries: list[OnchainPoolDiscovery] = []
         byreal_tick_arrays = {}
         for discovery in discoveries:
             if discovery.dex_id != "byreal":
@@ -2562,8 +2567,6 @@ class SolanaDexMarketMonitor:
         target_pool_addresses = {
             market.pool_address
             for market in self._eligible_markets()
-            if market.pool_address not in self._pool_program_owners
-            or self._pool_program_owners[market.pool_address] == PUMP_PROGRAM_ID
         }
         concentrated_ids = {
             "raydium-cpmm",
