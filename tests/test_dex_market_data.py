@@ -45,6 +45,7 @@ from quant_research.dex_market_data import (
     _concentrated_state_from_arrays,
     _decode_concentrated_tick_array,
     _decode_dbc_config,
+    _decode_launchlab_config,
     _decode_meteora_bin_array,
     _decode_onchain_pool,
     _decode_pancakeswap_clmm_amm_config,
@@ -957,6 +958,158 @@ def test_pancakeswap_pool_account_rejects_wrong_discriminator_and_length() -> No
     invalid_discriminator[0] ^= 1
     assert _decode_onchain_pool("pancakeswap-clmm", bytes(invalid_discriminator)) is None
     assert _decode_onchain_pool("pancakeswap-clmm", fixture[:-1]) is None
+
+
+def _launchlab_config_fixture(curve_type: int, fee_rate: int) -> bytes:
+    config = bytearray(43)
+    config[:8] = _anchor_discriminator("LaunchpadConfig")
+    config[24] = curve_type
+    config[35:43] = fee_rate.to_bytes(8, "little")
+    return bytes(config)
+
+
+def _launchlab_pool_fixture(mint_a: bytes, mint_b: bytes, config: bytes) -> bytes:
+    pool = bytearray(373)
+    pool[:8] = _anchor_discriminator("LaunchpadPool")
+    pool[25] = 0
+    pool[26:28] = bytes((6, 9))
+    pool[45:53] = (1_000_000).to_bytes(8, "little")
+    pool[53:61] = (2_000_000).to_bytes(8, "little")
+    pool[61:69] = (500_000).to_bytes(8, "little")
+    pool[149:181] = config
+    pool[213:245] = mint_a
+    pool[245:277] = mint_b
+    return bytes(pool)
+
+
+def test_launchlab_supported_curve_configs_refresh_pool_fee_and_quote_rows() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    rate = 12_345
+    decoded_configs = [
+        _decode_launchlab_config(_launchlab_config_fixture(curve, rate)) for curve in (0, 1, 2)
+    ]
+    assert decoded_configs == [
+        (0, rate),
+        (1, rate),
+        (2, rate),
+    ]
+    assert _decode_launchlab_config(_launchlab_config_fixture(3, rate)) is None
+    assert _decode_launchlab_config(_launchlab_config_fixture(1, 1_000_000)) is None
+
+    for curve_type in (0, 1, 2):
+        monitor = SolanaDexMarketMonitor()
+        pool_address = f"launchlab-{curve_type}"
+        config_bytes = bytes([30 + curve_type]) * 32
+        config_address = _base58_encode(config_bytes)
+        mint_a = _base58_encode(bytes([40 + curve_type]) * 32)
+        mint_b = _base58_encode(bytes([50 + curve_type]) * 32)
+        pool_fixture = _launchlab_pool_fixture(
+            _base58_decode(mint_a), _base58_decode(mint_b), config_bytes
+        )
+        decoded_pool = _decode_onchain_pool("raydium-launchlab", pool_fixture)
+        assert decoded_pool is not None
+        assert decoded_pool.curve_config == config_address
+        market_id = f"solana:raydium-launchlab:{pool_address}"
+        monitor.markets[market_id] = DexMarketSnapshot(
+            market_id,
+            "solana",
+            "raydium-launchlab",
+            pool_address,
+            mint_a,
+            mint_b,
+            "BASE",
+            "QUOTE",
+            1.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "fixture",
+        )
+        monitor.markets[f"solana:other:{pool_address}"] = DexMarketSnapshot(
+            f"solana:other:{pool_address}",
+            "solana",
+            "other",
+            f"other-{pool_address}",
+            mint_a,
+            f"other-quote-{curve_type}",
+            "BASE",
+            "QUOTE",
+            1.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "fixture",
+        )
+        state = decoded_pool
+        monitor._launchlab_config_fees[config_address] = (curve_type, rate)
+        monitor._pool_states[pool_address] = state
+        monitor._apply_pool_state(pool_address, state)
+
+        row = monitor.markets[market_id]
+        assert row.pool_fee_bps == rate / 100
+        assert row.pool_fee_source == "launchlab-config-account"
+        pool_markets = monitor._executable_pool_markets(now)
+        launchlab_market = next(
+            pool for pool in pool_markets if pool.metadata.address == pool_address
+        )
+        assert launchlab_market.metadata.fee_bps == round(rate / 100)
+        assert launchlab_market.metadata.metadata["fee_source"] == "launchlab-config-account"
+
+        monitor._refresh_account_descriptors()
+        assert monitor._account_descriptors[config_address] == "base64"
+        assert monitor._account_roles[config_address] == ("launchlab_config", config_address)
+        asyncio.run(
+            monitor._account_update(
+                config_address,
+                200,
+                {
+                    "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-launchlab"],
+                    "data": [
+                        base64.b64encode(
+                            _launchlab_config_fixture(curve_type, rate + 100)
+                        ).decode(),
+                        "base64",
+                    ],
+                },
+            )
+        )
+        assert monitor._pool_states[pool_address].curve_fee_rate == rate + 100
+        assert monitor.markets[market_id].pool_fee_bps == (rate + 100) / 100
+
+        # A subsequent pool update with no config fields keeps the last known config fee.
+        monitor._apply_pool_state(pool_address, state, 201)
+        assert monitor._pool_states[pool_address].curve_fee_rate == rate + 100
+
+        asyncio.run(
+            monitor._account_update(
+                config_address,
+                202,
+                {
+                    "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-launchlab"],
+                    "data": [
+                        base64.b64encode(_launchlab_config_fixture(3, rate)).decode(),
+                        "base64",
+                    ],
+                },
+            )
+        )
+        assert monitor._pool_states[pool_address].curve_fee_rate is None
+        assert monitor.markets[market_id].pool_fee_bps is None
+        assert pool_address not in {
+            pool.metadata.address for pool in monitor._executable_pool_markets(now)
+        }
 
 
 def test_ray_clmm_and_pancakeswap_tick_array_layouts_decode_initialized_ticks() -> None:
