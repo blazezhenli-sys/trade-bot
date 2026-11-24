@@ -107,6 +107,8 @@ ONCHAIN_DISCOVERY_SLICES = {
     # Byreal CLMM state through the pool override fee rate.
     "byreal": (0, 1097, 1097),
 }
+LAUNCHLAB_SUPPORTED_CURVE_TYPES = frozenset({0, 1, 2})
+LAUNCHLAB_FEE_SOURCE = "launchlab-config-account"
 ONCHAIN_POOL_FEE_SOURCES = {
     "orca-whirlpool": "orca-whirlpool-account",
     "raydium-clmm": "raydium-clmm-amm-config",
@@ -115,6 +117,7 @@ ONCHAIN_POOL_FEE_SOURCES = {
     "meteora-damm-v2": "meteora-damm-v2-pool-account",
     "meteora-dbc": "meteora-dbc-active-config",
     "byreal": "byreal-amm-config-account",
+    "raydium-launchlab": LAUNCHLAB_FEE_SOURCE,
 }
 
 # Mainnet program IDs.  The account discriminator filters keep programSubscribe
@@ -276,6 +279,17 @@ def _preserve_fee_metadata(
 
 def _anchor_discriminator(account_name: str) -> bytes:
     return hashlib.sha256(f"account:{account_name}".encode()).digest()[:8]
+
+
+def _decode_launchlab_config(data: bytes) -> tuple[int, int] | None:
+    """Decode a supported LaunchLab curve type and its config trade fee rate."""
+    if len(data) < 43 or data[:8] != _anchor_discriminator("LaunchpadConfig"):
+        return None
+    curve_type = data[24]
+    trade_fee_rate = _u64(data, 35)
+    if curve_type not in LAUNCHLAB_SUPPORTED_CURVE_TYPES or trade_fee_rate >= 1_000_000:
+        return None
+    return curve_type, trade_fee_rate
 
 
 def _base58_encode(value: bytes) -> str:
@@ -448,12 +462,19 @@ class OnchainPoolState:
     fee_rate_numerator: int | None = None
     fee_rate_denominator: int = 1_000_000
     fee_config_address: str | None = None
+    fee_config_valid: bool | None = None
     dynamic_fee_active: bool | None = None
     fee_mode: int | None = None
     swaps_enabled: bool | None = None
     status: int | None = None
     pool_trade_fee_rate: int | None = None
     decay_fee_flag: int | None = None
+
+
+@dataclass(frozen=True)
+class PancakeSwapClmmAmmConfig:
+    trade_fee_rate: int
+    tick_spacing: int
 
 
 @dataclass(frozen=True)
@@ -588,6 +609,8 @@ def _decode_onchain_pool(
             curve_config=_pubkey(data, 149),
         )
     if dex_id in {"raydium-clmm", "pancakeswap-clmm"}:
+        if dex_id == "pancakeswap-clmm" and len(data) != 1544:
+            return None
         if len(data) < 273 or data[:8] != _anchor_discriminator("PoolState"):
             return None
         if dex_id == "raydium-clmm":
@@ -1010,6 +1033,25 @@ def _decode_raydium_clmm_fee_rate(data: bytes) -> int | None:
         return None
     rate = int.from_bytes(data[47:51], "little")
     return rate if 0 <= rate < 1_000_000 else None
+
+
+def _decode_pancakeswap_clmm_amm_config(data: bytes) -> PancakeSwapClmmAmmConfig | None:
+    """Decode the PancakeSwap CLMM AmmConfig account using its IDL field order."""
+
+    # Anchor account layout: discriminator, bump, index, owner, protocol fee,
+    # trade fee, tick spacing, fund fee, padding, fund owner, and padding.
+    if len(data) != 117 or data[:8] != bytes.fromhex("daf42168cbcb2b6f"):
+        return None
+    protocol_fee_rate = _u32(data, 43)
+    trade_fee_rate = _u32(data, 47)
+    tick_spacing = _u16(data, 51)
+    fund_fee_rate = _u32(data, 53)
+    if (
+        tick_spacing == 0
+        or max(protocol_fee_rate, trade_fee_rate, fund_fee_rate) >= 1_000_000
+    ):
+        return None
+    return PancakeSwapClmmAmmConfig(trade_fee_rate, tick_spacing)
 
 
 _TICK_PRICE_FACTORS = (
@@ -2253,6 +2295,8 @@ class SolanaDexMarketMonitor:
         self._account_descriptors: dict[str, str] = {}
         self._account_roles: dict[str, tuple[str, str]] = {}
         self._pool_states: dict[str, OnchainPoolState] = {}
+        self._launchlab_config_fees: dict[str, tuple[int, int] | None] = {}
+        self._launchlab_config_slots: dict[str, int] = {}
         self._pool_state_slots: dict[str, int] = {}
         self._dbc_configs: dict[str, DbcConfigState] = {}
         self._pool_slots: dict[str, int] = {}
@@ -2377,13 +2421,20 @@ class SolanaDexMarketMonitor:
             volume_24h_usd=None,
             buys_24h=0,
             sells_24h=0,
-            pool_fee_bps=state.pool_fee_bps,
+            pool_fee_bps=(
+                state.curve_fee_rate / 100.0
+                if state.dex_id == "raydium-launchlab" and state.curve_fee_rate is not None
+                else state.pool_fee_bps
+            ),
             pair_created_at=None,
             observed_at=_utc_now(),
             source="solana-program-discovery",
             pool_fee_source=(
                 ONCHAIN_POOL_FEE_SOURCES.get(state.dex_id)
-                if state.pool_fee_bps is not None
+                if (
+                    state.pool_fee_bps is not None
+                    or (state.dex_id == "raydium-launchlab" and state.curve_fee_rate is not None)
+                )
                 else None
             ),
         )
@@ -2505,16 +2556,15 @@ class SolanaDexMarketMonitor:
         ]
 
         tick_array_expected: dict[str, tuple[str, int, str, int]] = {}
-        fee_config_expected: dict[str, tuple[str, str]] = {}
+        fee_config_expected: dict[str, list[tuple[str, str]]] = {}
         for discovery in discoveries:
             state = discovery.state
             if discovery.dex_id not in concentrated_ids or state.tick_spacing is None:
                 continue
             if discovery.dex_id in {"raydium-clmm", "pancakeswap-clmm"}:
                 if state.fee_config_address:
-                    fee_config_expected[state.fee_config_address] = (
-                        discovery.pool_address,
-                        discovery.dex_id,
+                    fee_config_expected.setdefault(state.fee_config_address, []).append(
+                        (discovery.pool_address, discovery.dex_id)
                     )
             if state.tick_current_index is None:
                 continue
@@ -2561,13 +2611,28 @@ class SolanaDexMarketMonitor:
             arrays_by_address[address] = decoded
 
         fee_rates_by_pool: dict[str, int] = {}
-        for address, (pool_address, dex_id) in fee_config_expected.items():
+        states_by_pool = {discovery.pool_address: discovery.state for discovery in discoveries}
+        for address, pool_refs in fee_config_expected.items():
             account = tick_accounts.get(address)
-            if account is None or account.owner != SOLANA_DEX_PROGRAM_OWNERS.get(dex_id):
+            if account is None:
                 continue
-            rate = _decode_raydium_clmm_fee_rate(account.data)
-            if rate is not None:
-                fee_rates_by_pool[pool_address] = rate
+            for pool_address, dex_id in pool_refs:
+                if account.owner != SOLANA_DEX_PROGRAM_OWNERS.get(dex_id):
+                    continue
+                if dex_id == "pancakeswap-clmm":
+                    state = states_by_pool.get(pool_address)
+                    config = _decode_pancakeswap_clmm_amm_config(account.data)
+                    rate = (
+                        config.trade_fee_rate
+                        if config is not None
+                        and state is not None
+                        and config.tick_spacing == state.tick_spacing
+                        else None
+                    )
+                else:
+                    rate = _decode_raydium_clmm_fee_rate(account.data)
+                if rate is not None:
+                    fee_rates_by_pool[pool_address] = rate
 
         refreshed_with_fees: list[OnchainPoolDiscovery] = []
         for discovery in discoveries:
@@ -2577,6 +2642,9 @@ class SolanaDexMarketMonitor:
                 state = replace(
                     state,
                     fee_rate_numerator=rate,
+                    fee_config_valid=(rate is not None)
+                    if discovery.dex_id == "pancakeswap-clmm"
+                    else None,
                     pool_fee_bps=(
                         rate / 100.0
                         if rate is not None and state.dynamic_fee_active is False
@@ -2603,39 +2671,75 @@ class SolanaDexMarketMonitor:
         missing_accounts = (vaults | mints | curve_configs | byreal_configs) - set(accounts)
         accounts.update(self.onchain_discovery.get_multiple_accounts(missing_accounts))
 
-        config_values: dict[str, tuple[int, int]] = {}
+        config_values: dict[str, tuple[int, int] | None] = {}
         for config_address in curve_configs:
             config_account = accounts.get(config_address)
             raw = config_account.data if config_account is not None else b""
-            # LaunchpadConfig SDK layout: discriminator, bump, epoch, curve type,
-            # index, migrate fee, then tradeFeeRate (per 1,000,000).
-            if (
-                config_account is not None
-                and config_account.owner == SOLANA_DEX_PROGRAMS["raydium-launchlab"][0]
-                and len(raw) >= 43
-                and raw[:8] == _anchor_discriminator("LaunchpadConfig")
-            ):
-                curve_type = raw[24]
-                trade_fee_rate = _u64(raw, 35)
-                if curve_type in (0, 1, 2) and 0 <= trade_fee_rate < 1_000_000:
-                    config_values[config_address] = (curve_type, trade_fee_rate)
+            if config_account is not None and config_account.owner == SOLANA_DEX_PROGRAM_OWNERS[
+                "raydium-launchlab"
+            ]:
+                config_values[config_address] = _decode_launchlab_config(raw)
+        self._launchlab_config_fees.update(config_values)
         discoveries = [
             replace(
                 discovery,
                 state=replace(
                     discovery.state,
-                    curve_type=config_values.get(discovery.state.curve_config or "", (None, None))[
-                        0
-                    ],
-                    curve_fee_rate=config_values.get(
-                        discovery.state.curve_config or "", (None, None)
-                    )[1],
+                    curve_type=(
+                        config_values[discovery.state.curve_config][0]
+                        if discovery.state.curve_config in config_values
+                        and config_values[discovery.state.curve_config] is not None
+                        else None
+                    ),
+                    curve_fee_rate=(
+                        config_values[discovery.state.curve_config][1]
+                        if discovery.state.curve_config in config_values
+                        and config_values[discovery.state.curve_config] is not None
+                        else None
+                    ),
+                    pool_fee_bps=(
+                        config_values[discovery.state.curve_config][1] / 100.0
+                        if discovery.state.curve_config in config_values
+                        and config_values[discovery.state.curve_config] is not None
+                        else None
+                    ),
                 ),
             )
             if discovery.state.dex_id == "raydium-launchlab"
             else discovery
             for discovery in discoveries
         ]
+        refreshed_launchlab: list[OnchainPoolDiscovery] = []
+        for discovery in discoveries:
+            state = discovery.state
+            if state.dex_id != "raydium-launchlab" or not state.curve_config:
+                refreshed_launchlab.append(discovery)
+                continue
+            cached_config = self._launchlab_config_fees.get(state.curve_config)
+            previous_state = self._pool_states.get(discovery.pool_address)
+            if cached_config is not None:
+                state = replace(
+                    state,
+                    curve_type=cached_config[0],
+                    curve_fee_rate=cached_config[1],
+                    pool_fee_bps=cached_config[1] / 100.0,
+                )
+            elif state.curve_config in self._launchlab_config_fees:
+                state = replace(state, curve_type=None, curve_fee_rate=None, pool_fee_bps=None)
+            elif (
+                previous_state is not None
+                and previous_state.dex_id == "raydium-launchlab"
+                and previous_state.curve_config == state.curve_config
+                and previous_state.curve_fee_rate is not None
+            ):
+                state = replace(
+                    state,
+                    curve_type=previous_state.curve_type,
+                    curve_fee_rate=previous_state.curve_fee_rate,
+                    pool_fee_bps=previous_state.pool_fee_bps,
+                )
+            refreshed_launchlab.append(replace(discovery, state=state))
+        discoveries = refreshed_launchlab
         byreal_fee_rates: dict[str, int] = {}
         for config_address in byreal_configs:
             account = accounts.get(config_address)
@@ -2835,16 +2939,16 @@ class SolanaDexMarketMonitor:
         if changed:
             self._refresh_route_opportunities()
 
-    def _clear_pool_fee(self, pool_address: str) -> None:
-        """Clear a DBC fee when its latest config is invalid or unsupported."""
+    def _clear_protocol_fee(self, pool_address: str, source: str) -> None:
+        """Invalidate a protocol-derived fee after its on-chain account fails validation."""
 
         changed = False
-        for market_id, market in tuple(self.markets.items()):
-            if market.pool_address != pool_address:
-                continue
-            if market.pool_fee_bps is not None or market.pool_fee_source is not None:
-                self.markets[market_id] = replace(
-                    market, pool_fee_bps=None, pool_fee_source=None
+        with self._state_lock:
+            for market_id, market in tuple(self.markets.items()):
+                if market.pool_address != pool_address or market.pool_fee_source != source:
+                    continue
+                self.markets[market_id] = DexMarketSnapshot(
+                    **{**market.__dict__, "pool_fee_bps": None, "pool_fee_source": None}
                 )
                 changed = True
         if changed:
@@ -3070,6 +3174,9 @@ class SolanaDexMarketMonitor:
         for market in selected:
             state = self._pool_states.get(market.pool_address)
             if state is not None:
+                if state.dex_id == "raydium-launchlab" and state.curve_config:
+                    desired[state.curve_config] = "base64"
+                    roles[state.curve_config] = ("launchlab_config", state.curve_config)
                 for vault in (state.vault_a, state.vault_b):
                     if vault and vault not in desired:
                         desired[vault] = "jsonParsed"
@@ -3122,7 +3229,10 @@ class SolanaDexMarketMonitor:
             ):
                 if state.fee_config_address:
                     desired[state.fee_config_address] = "base64"
-                    roles[state.fee_config_address] = ("clmm_fee_config", market.pool_address)
+                    roles[state.fee_config_address] = (
+                        "clmm_fee_config",
+                        state.fee_config_address,
+                    )
                 try:
                     tick_addresses = _concentrated_tick_array_addresses(
                         state.dex_id,
@@ -3360,20 +3470,48 @@ class SolanaDexMarketMonitor:
             if slot and previous_slot is not None and slot < previous_slot:
                 return
             previous_state = self._pool_states.get(pool_address)
+            if state.dex_id == "raydium-launchlab":
+                config_address = state.curve_config or ""
+                if config_address in self._launchlab_config_fees:
+                    config = self._launchlab_config_fees[config_address]
+                    state = replace(
+                        state,
+                        curve_type=config[0] if config is not None else None,
+                        curve_fee_rate=config[1] if config is not None else None,
+                        pool_fee_bps=config[1] / 100.0 if config is not None else None,
+                    )
+                elif (
+                    previous_state is not None
+                    and previous_state.dex_id == "raydium-launchlab"
+                    and previous_state.curve_config == state.curve_config
+                    and previous_state.curve_fee_rate is not None
+                ):
+                    state = replace(
+                        state,
+                        curve_type=previous_state.curve_type,
+                        curve_fee_rate=previous_state.curve_fee_rate,
+                        pool_fee_bps=previous_state.pool_fee_bps,
+                    )
             if (
                 state.dex_id in {"raydium-clmm", "pancakeswap-clmm"}
                 and state.fee_rate_numerator is None
+                and state.fee_config_valid is not False
                 and previous_state is not None
                 and state.fee_config_address == previous_state.fee_config_address
             ):
                 state = replace(
                     state,
                     fee_rate_numerator=previous_state.fee_rate_numerator,
+                    fee_config_valid=previous_state.fee_config_valid,
                     pool_fee_bps=(
                         previous_state.pool_fee_bps
                         if state.dynamic_fee_active is False
                         else None
                     ),
+                )
+            if state.dex_id == "pancakeswap-clmm" and state.fee_config_valid is False:
+                self._clear_protocol_fee(
+                    pool_address, ONCHAIN_POOL_FEE_SOURCES["pancakeswap-clmm"]
                 )
             if state.dynamic_fee_active is True:
                 state = replace(state, pool_fee_bps=None)
@@ -3451,36 +3589,53 @@ class SolanaDexMarketMonitor:
             self._refresh_route_opportunities()
             return
         if kind == "clmm_fee_config":
+            if address != key:
+                return
             raw = self._raw_account_data(data)
             account_owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
-            state = self._pool_states.get(key)
-            if state is None or state.dex_id not in {"raydium-clmm", "pancakeswap-clmm"}:
+            matching_states = {
+                pool_address: state
+                for pool_address, state in self._pool_states.items()
+                if state.dex_id in {"raydium-clmm", "pancakeswap-clmm"}
+                and state.fee_config_address == key
+            }
+            if not matching_states:
                 return
-            config_address = state.fee_config_address
-            previous_slot = self._clmm_fee_config_slots.get(config_address or "")
+            previous_slot = self._clmm_fee_config_slots.get(key)
             if previous_slot is not None and slot < previous_slot:
                 return
-            if config_address:
-                self._clmm_fee_config_slots[config_address] = slot
-            rate = (
-                _decode_raydium_clmm_fee_rate(raw)
-                if raw is not None
-                and account_owner == SOLANA_DEX_PROGRAM_OWNERS.get(state.dex_id)
-                else None
-            )
-            state = replace(
-                state,
-                fee_rate_numerator=rate,
-                pool_fee_bps=(
-                    rate / 100.0
-                    if rate is not None and state.dynamic_fee_active is False
-                    else None
-                ),
-            )
-            self._pool_states[key] = state
-            if rate is not None and state.dynamic_fee_active is False:
-                fee_source = ONCHAIN_POOL_FEE_SOURCES[state.dex_id]
-                self._apply_protocol_fee_updates({key: (rate / 100.0, fee_source)})
+            self._clmm_fee_config_slots[key] = slot
+            fee_updates: dict[str, tuple[float, str]] = {}
+            for pool_address, state in matching_states.items():
+                rate = None
+                if raw is not None and account_owner == SOLANA_DEX_PROGRAM_OWNERS.get(state.dex_id):
+                    if state.dex_id == "pancakeswap-clmm":
+                        config = _decode_pancakeswap_clmm_amm_config(raw)
+                        if config is not None and config.tick_spacing == state.tick_spacing:
+                            rate = config.trade_fee_rate
+                    else:
+                        rate = _decode_raydium_clmm_fee_rate(raw)
+                updated_state = replace(
+                    state,
+                    fee_rate_numerator=rate,
+                    fee_config_valid=(rate is not None)
+                    if state.dex_id == "pancakeswap-clmm"
+                    else None,
+                    pool_fee_bps=(
+                        rate / 100.0
+                        if rate is not None and state.dynamic_fee_active is False
+                        else None
+                    ),
+                )
+                self._pool_states[pool_address] = updated_state
+                if rate is not None and state.dynamic_fee_active is False:
+                    fee_source = ONCHAIN_POOL_FEE_SOURCES[state.dex_id]
+                    fee_updates[pool_address] = (rate / 100.0, fee_source)
+                elif state.dex_id == "pancakeswap-clmm":
+                    self._clear_protocol_fee(
+                        pool_address, ONCHAIN_POOL_FEE_SOURCES["pancakeswap-clmm"]
+                    )
+            self._apply_protocol_fee_updates(fee_updates)
             self._refresh_route_opportunities()
             return
         if kind == "dlmm_bin_array":
@@ -3533,6 +3688,36 @@ class SolanaDexMarketMonitor:
                             decoded.append(parsed)
                     self._byreal_tick_arrays[key] = tuple(decoded)
             return
+        if kind == "launchlab_config":
+            raw = self._raw_account_data(data)
+            owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
+            if raw is None or owner != SOLANA_DEX_PROGRAM_OWNERS["raydium-launchlab"]:
+                return
+            previous_slot = self._launchlab_config_slots.get(key)
+            if previous_slot is not None and slot < previous_slot:
+                return
+            self._launchlab_config_slots[key] = slot
+            config = _decode_launchlab_config(raw)
+            self._launchlab_config_fees[key] = config
+            affected = [
+                (pool_address, state)
+                for pool_address, state in self._pool_states.items()
+                if state.dex_id == "raydium-launchlab" and state.curve_config == key
+            ]
+            for pool_address, state in affected:
+                self._apply_pool_state(pool_address, state)
+                if config is None:
+                    for market_id, market in tuple(self.markets.items()):
+                        if market.pool_address == pool_address:
+                            self.markets[market_id] = DexMarketSnapshot(
+                                **{
+                                    **market.__dict__,
+                                    "pool_fee_bps": None,
+                                    "pool_fee_source": None,
+                                }
+                            )
+            self._refresh_route_opportunities()
+            return
         if kind == "meteora_damm_v2_pool":
             raw = self._raw_account_data(data)
             owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
@@ -3569,7 +3754,7 @@ class SolanaDexMarketMonitor:
                         pool_fee_numerator=None,
                         dbc_config_state=None,
                     )
-                self._clear_pool_fee(key)
+                self._clear_protocol_fee(key, ONCHAIN_POOL_FEE_SOURCES["meteora-dbc"])
                 return
             self._dbc_configs[address] = config
             pool_state = self._pool_states.get(key)
@@ -3909,7 +4094,10 @@ class SolanaDexMarketMonitor:
                     or (state.dex_id == "pump-fun" and self._pumpswap_fee_config is None)
                     or (
                         state.dex_id == "raydium-launchlab"
-                        and (state.curve_type != 0 or state.curve_fee_rate is None)
+                        and (
+                            state.curve_type not in LAUNCHLAB_SUPPORTED_CURVE_TYPES
+                            or state.curve_fee_rate is None
+                        )
                     )
                 ):
                     continue
@@ -3937,7 +4125,7 @@ class SolanaDexMarketMonitor:
                     fee_denominator, protocol, fee_source = (
                         1_000_000,
                         DexProtocol.RAYDIUM,
-                        "launchlab-config-account",
+                        LAUNCHLAB_FEE_SOURCE,
                     )
                 decimals_a = self._mint_decimals.get(state.mint_a)
                 decimals_b = self._mint_decimals.get(state.mint_b)

@@ -198,28 +198,6 @@ def test_dex_payload_includes_fee_aware_indicative_routes() -> None:
             "solana-account-notification",
             pool_fee_source="pumpswap-global-config",
         ),
-        DexMarketSnapshot(
-            "solana:meteora-dbc:dbc-pool",
-            "solana",
-            "meteora-dbc",
-            "dbc-pool",
-            "dbc-token",
-            "usdc",
-            "DBC",
-            "USDC",
-            1.0,
-            1.0,
-            1.0,
-            None,
-            0.0,
-            0,
-            0,
-            300.0,
-            None,
-            now,
-            "solana-program-discovery",
-            pool_fee_source="meteora-dbc-active-config",
-        ),
     ]
     monitor = SimpleNamespace(
         snapshot=lambda: (markets, {}),
@@ -235,35 +213,167 @@ def test_dex_payload_includes_fee_aware_indicative_routes() -> None:
 
     assert len(payload["indicative_opportunities"]) == 1
     assert payload["health"]["indicative_price_gap_routes"] == 1
-    assert payload["health"]["pool_fee_known"] == 3
+    assert payload["health"]["pool_fee_known"] == 2
     assert payload["health"]["pool_fee_reported"] == 1
-    assert payload["health"]["pool_fee_protocol_decoded"] == 2
+    assert payload["health"]["pool_fee_protocol_decoded"] == 1
     assert payload["health"]["pool_fee_coverage_by_dex"] == {
-        "raydium-cpmm": {
+        "raydium": {
             "pools": 1,
             "known": 1,
-            "reported": 1,
             "protocol_decoded": 0,
+            "reported": 1,
             "unknown": 0,
         },
         "pumpswap": {
             "pools": 1,
             "known": 1,
-            "reported": 0,
             "protocol_decoded": 1,
-            "unknown": 0,
-        },
-        "meteora-dbc": {
-            "pools": 1,
-            "known": 1,
             "reported": 0,
-            "protocol_decoded": 1,
             "unknown": 0,
         },
     }
-    dbc_row = next(row for row in payload["markets"] if row["pool_address"] == "dbc-pool")
-    assert dbc_row["pool_fee_bps"] == 300.0
-    assert dbc_row["pool_fee_source"] == "meteora-dbc-active-config"
+
+
+def test_launchlab_fee_is_present_in_dashboard_row_and_dex_coverage() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:raydium-launchlab:pool",
+        "solana",
+        "raydium-launchlab",
+        "pool",
+        "token",
+        "quote",
+        "TOKEN",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        5_000.0,
+        1_000.0,
+        1,
+        1,
+        123.45,
+        None,
+        now,
+        "solana-account-notification",
+        pool_fee_source="launchlab-config-account",
+    )
+    monitor = SimpleNamespace(
+        snapshot=lambda: ([market], {}),
+        route_opportunities_snapshot=lambda: [],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    row = next(item for item in payload["markets"] if item["dex_id"] == "raydium-launchlab")
+    assert row["pool_fee_bps"] == 123.45
+    assert row["pool_fee_source"] == "launchlab-config-account"
+    assert payload["health"]["pool_fee_coverage_by_dex"]["raydium-launchlab"] == {
+        "pools": 1,
+        "known": 1,
+        "protocol_decoded": 1,
+        "reported": 0,
+        "unknown": 0,
+    }
+
+
+def test_pancakeswap_dashboard_row_and_per_dex_fee_coverage() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:pancakeswap-clmm:pool-address",
+        "solana",
+        "pancakeswap-clmm",
+        "pool-address",
+        "token",
+        "usdc",
+        "TOKEN",
+        "USDC",
+        1.0,
+        1.0,
+        1.0,
+        5_000.0,
+        1_000.0,
+        1,
+        1,
+        1.0,
+        None,
+        now,
+        "solana-account-notification",
+        pool_fee_source="pancakeswap-clmm-amm-config",
+    )
+    monitor = SimpleNamespace(
+        snapshot=lambda: ([market], {}),
+        route_opportunities_snapshot=lambda: [],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    assert payload["markets"][0]["pool_fee_bps"] == 1.0
+    assert payload["markets"][0]["pool_fee_source"] == "pancakeswap-clmm-amm-config"
+    assert payload["health"]["pool_fee_coverage_by_dex"]["pancakeswap-clmm"] == {
+        "pools": 1,
+        "known": 1,
+        "protocol_decoded": 1,
+        "reported": 0,
+        "unknown": 0,
+    }
+
+
+def test_meteora_dbc_dashboard_row_and_per_dex_fee_coverage() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:meteora-dbc:dbc-pool",
+        "solana",
+        "meteora-dbc",
+        "dbc-pool",
+        "dbc-token",
+        "usdc",
+        "DBC",
+        "USDC",
+        1.0,
+        1.0,
+        1.0,
+        None,
+        0.0,
+        0,
+        0,
+        300.0,
+        None,
+        now,
+        "solana-program-discovery",
+        pool_fee_source="meteora-dbc-active-config",
+    )
+    monitor = SimpleNamespace(
+        snapshot=lambda: ([market], {}),
+        route_opportunities_snapshot=lambda: [],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    assert payload["markets"][0]["pool_fee_bps"] == 300.0
+    assert payload["markets"][0]["pool_fee_source"] == "meteora-dbc-active-config"
+    assert payload["health"]["pool_fee_coverage_by_dex"]["meteora-dbc"] == {
+        "pools": 1,
+        "known": 1,
+        "protocol_decoded": 1,
+        "reported": 0,
+        "unknown": 0,
+    }
 
 
 def test_indicative_route_applies_both_known_pool_fees() -> None:
