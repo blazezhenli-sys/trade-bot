@@ -22,7 +22,9 @@ class DexProtocol(str, Enum):
     METEORA = "meteora"
     ORCA = "orca"
     PUMPSWAP = "pumpswap"
-
+    PUMP_FUN = "pump-fun"
+    BYREAL = "byreal"
+    PANCAKESWAP = "pancakeswap"
 
 class PoolKind(str, Enum):
     CPMM = "cpmm"
@@ -133,6 +135,8 @@ class PoolMetadata:
     active: bool = True
     metadata: Mapping[str, object] | None = None
     fee_tiers: tuple[PoolFeeTier, ...] = ()
+    fee_rate_numerator: int | None = None
+    fee_rate_denominator: int = BASIS_POINTS
 
     def __post_init__(self) -> None:
         if not self.address:
@@ -141,6 +145,11 @@ class PoolMetadata:
             raise ValueError("pool tokens must be different")
         if self.fee_bps is not None and not 0 <= self.fee_bps < BASIS_POINTS:
             raise ValueError("pool fee must be between 0 and 9999 bps")
+        if self.fee_rate_denominator <= 0 or (
+            self.fee_rate_numerator is not None
+            and not 0 <= self.fee_rate_numerator < self.fee_rate_denominator
+        ):
+            raise ValueError("pool fee fraction is invalid")
         thresholds = [tier.minimum_input for tier in self.fee_tiers]
         if thresholds != sorted(set(thresholds)):
             raise ValueError("pool fee tiers must have unique ascending input thresholds")
@@ -289,6 +298,105 @@ class DynamicBondingCurveState:
 
 
 @dataclass(frozen=True)
+class BondingCurveState:
+    """Pump-style curve reserves and remaining real token inventory."""
+
+    virtual_token_reserves: int
+    virtual_quote_reserves: int
+    real_token_reserves: int
+    complete: bool = False
+    add_real_reserve: bool = False
+
+    def __post_init__(self) -> None:
+        if min(self.virtual_token_reserves, self.virtual_quote_reserves) <= 0:
+            raise ValueError("bonding-curve virtual reserves must be positive")
+        if self.real_token_reserves < 0:
+            raise ValueError("bonding-curve real token reserve cannot be negative")
+
+
+class BondingCurveQuoteAdapter:
+    """Exact-input constant-product quote for verified Pump bonding curves."""
+
+    def quote_exact_in(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str, amount_in: int
+    ) -> SwapQuote:
+        if amount_in <= 0 or token_in not in pool.mints:
+            raise ValueError("invalid bonding-curve swap input")
+        curve = state.state
+        if not isinstance(curve, BondingCurveState) or curve.complete:
+            raise UnsupportedPoolState(f"curve {pool.address} is unavailable or graduated")
+        components = (pool.metadata or {}).get("fee_components_bps")
+        if not isinstance(components, Mapping) or not components:
+            raise UnsupportedPoolState(f"bonding-curve fee schedule is unknown for {pool.address}")
+        rates = tuple(int(rate) for rate in components.values())
+        denominator = int((pool.metadata or {}).get("fee_denominator", BASIS_POINTS))
+        if denominator <= 0 or any(rate < 0 for rate in rates) or sum(rates) >= denominator:
+            raise UnsupportedPoolState(f"bonding-curve fee schedule is invalid for {pool.address}")
+        token_in_base = token_in == pool.token_a.mint
+        token_in_obj = pool.token(token_in)
+        token_out = pool.other_token(token_in)
+        transfer_in, transfer_in_bps, transfer_in_source = token_in_obj.transfer_fee_for(amount_in)
+        net = amount_in - transfer_in
+        vt = curve.virtual_token_reserves + (
+            curve.real_token_reserves if curve.add_real_reserve else 0
+        )
+        vq = curve.virtual_quote_reserves
+        if token_in_base:
+            # Selling curve tokens: fee is withheld from the quote proceeds.
+            gross_quote = vq * net // (vt + net)
+            fee = sum(_ceil_div(gross_quote * rate, denominator) for rate in rates if rate)
+            out_before_transfer = gross_quote - fee
+            effective = net
+            impact_spot_in, impact_spot_out = vt, vq
+        else:
+            # Buying: quote input includes the fee, so solve for net curve input.
+            fee = sum(_ceil_div(net * rate, denominator) for rate in rates if rate)
+            effective = net - fee
+            if effective <= 0:
+                raise ValueError("input is consumed by transfer and curve fees")
+            out_before_transfer = vt * effective // (vq + effective)
+            if out_before_transfer > curve.real_token_reserves:
+                raise UnsupportedPoolState("requested buy exceeds remaining curve inventory")
+            impact_spot_in, impact_spot_out = vq, vt
+        if out_before_transfer <= 0:
+            raise ValueError("curve output rounds to zero")
+        transfer_out, transfer_out_bps, transfer_out_source = token_out.transfer_fee_for(
+            out_before_transfer
+        )
+        amount_out = out_before_transfer - transfer_out
+        spot = impact_spot_out / impact_spot_in
+        execution = out_before_transfer / effective
+        impact = max(0.0, (1.0 - execution / spot) * BASIS_POINTS)
+        return SwapQuote(
+            pool.address,
+            pool.protocol,
+            pool.kind,
+            token_in,
+            token_out.mint,
+            amount_in,
+            amount_out,
+            out_before_transfer,
+            fee,
+            transfer_in,
+            transfer_out,
+            impact,
+            state.slot,
+            (sum(rates) * BASIS_POINTS // denominator),
+            str((pool.metadata or {}).get("fee_source") or "verified-config"),
+            transfer_in_bps,
+            transfer_out_bps,
+            transfer_in_source,
+            transfer_out_source,
+            state.observed_at,
+            token_out.mint,
+            tuple(
+                (str(name), int(rate) * BASIS_POINTS // denominator)
+                for name, rate in components.items()
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class ConcentratedLiquiditySegment:
     """One initialized-liquidity range, with Q64 square-root prices."""
 
@@ -300,7 +408,7 @@ class ConcentratedLiquiditySegment:
         if (
             self.lower_sqrt_price_x64 <= 0
             or self.upper_sqrt_price_x64 <= self.lower_sqrt_price_x64
-            or self.liquidity <= 0
+            or self.liquidity < 0
         ):
             raise ValueError("invalid concentrated-liquidity segment")
 
@@ -331,6 +439,10 @@ class LiquidityBin:
     output_capacity: int
     price_numerator: int
     price_denominator: int
+    # Meteora's variable fee can change after every crossed bin. When present,
+    # this is the verified fee for this bin; None retains the legacy flat-pool
+    # fee behavior used by synthetic fixtures.
+    fee_bps: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -340,6 +452,8 @@ class LiquidityBin:
             or self.price_denominator <= 0
         ):
             raise ValueError("invalid liquidity bin")
+        if self.fee_bps is not None and not 0 <= self.fee_bps < BASIS_POINTS:
+            raise ValueError("bin fee must be between 0 and 9999 bps")
 
 
 @dataclass(frozen=True)
@@ -380,6 +494,7 @@ class SwapQuote:
     state_observed_at: pd.Timestamp | None = None
     pool_fee_mint: str | None = None
     pool_fee_components_bps: tuple[tuple[str, int], ...] = ()
+    protocol_fee_amount: int = 0
 
     def __post_init__(self) -> None:
         if self.amount_in <= 0 or self.amount_out < 0:
@@ -409,6 +524,156 @@ class PoolQuoteAdapter(Protocol):
         amount_in: int,
     ) -> SwapQuote:
         """Return the final output amount for one pool swap."""
+
+
+@dataclass(frozen=True)
+class MeteoraSdkQuoteState:
+    """Raw, slot-bound account bundle passed to Meteora's official SDK bridge."""
+
+    pool_data: bytes
+    bin_arrays: tuple[tuple[int, int, bytes], ...]
+    bitmap_extension: bytes | None
+    mint_x_data: bytes
+    mint_y_data: bytes
+    mint_x_owner: str
+    mint_y_owner: str
+    epoch: int
+    active_id: int
+
+
+class MeteoraRustQuoteAdapter:
+    """Exact-input adapter backed by Meteora's official Rust commons crate."""
+
+    def __init__(self, quote_fn: Callable[..., Mapping[str, object]]) -> None:
+        self.quote_fn = quote_fn
+
+    def maximum_input(self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str) -> int:
+        if not isinstance(state.state, MeteoraSdkQuoteState):
+            raise UnsupportedPoolState("Meteora SDK account bundle is unavailable")
+        sdk_state = state.state
+        if not sdk_state.bin_arrays:
+            raise UnsupportedPoolState("Meteora bin arrays are unavailable")
+        if any(abs(slot - state.slot) > 32 for slot, _, _ in sdk_state.bin_arrays):
+            raise UnsupportedPoolState("Meteora bin arrays are slot-mismatched")
+        result = self.quote_fn(
+            pool=pool.address,
+            amount_in=0,
+            swap_for_y=token_in == pool.token_a.mint,
+            timestamp=int(state.observed_at.timestamp()),
+            slot=state.slot,
+            epoch=sdk_state.epoch,
+            lb_pair=sdk_state.pool_data,
+            bin_arrays=tuple(item[2] for item in sdk_state.bin_arrays),
+            bitmap_extension=sdk_state.bitmap_extension,
+            mint_x=sdk_state.mint_x_data,
+            mint_y=sdk_state.mint_y_data,
+            mint_x_owner=sdk_state.mint_x_owner,
+            mint_y_owner=sdk_state.mint_y_owner,
+            find_max_input=True,
+        )
+        maximum_input = int(result["maximum_input"])
+        if maximum_input <= 0:
+            raise UnsupportedPoolState("Meteora has no executable bin depth")
+        return maximum_input
+
+    def quote_exact_in(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str, amount_in: int
+    ) -> SwapQuote:
+        if not isinstance(state.state, MeteoraSdkQuoteState):
+            raise UnsupportedPoolState("Meteora SDK account bundle is unavailable")
+        sdk_state = state.state
+        if not sdk_state.bin_arrays:
+            raise UnsupportedPoolState("Meteora bin arrays are unavailable")
+        if any(abs(slot - state.slot) > 32 for slot, _, _ in sdk_state.bin_arrays):
+            raise UnsupportedPoolState("Meteora bin arrays are slot-mismatched")
+        swap_for_y = token_in == pool.token_a.mint
+        result = self.quote_fn(
+            pool=pool.address,
+            amount_in=amount_in,
+            swap_for_y=swap_for_y,
+            timestamp=int(state.observed_at.timestamp()),
+            slot=state.slot,
+            epoch=sdk_state.epoch,
+            lb_pair=sdk_state.pool_data,
+            bin_arrays=tuple(item[2] for item in sdk_state.bin_arrays),
+            bitmap_extension=sdk_state.bitmap_extension,
+            mint_x=sdk_state.mint_x_data,
+            mint_y=sdk_state.mint_y_data,
+            mint_x_owner=sdk_state.mint_x_owner,
+            mint_y_owner=sdk_state.mint_y_owner,
+        )
+        amount_out = int(result["amount_out"])
+        fee = int(result["fee"])
+        fee_on_input = bool(result.get("fee_on_input", True))
+        output_token = pool.other_token(token_in)
+        input_token = pool.token(token_in)
+        input_transfer_fee, input_transfer_bps, input_transfer_source = (
+            input_token.transfer_fee_for(amount_in)
+        )
+        # Invert the active Token-2022 output schedule to recover the SDK's
+        # pre-transfer output so route legs can expose the transfer component.
+        output_fee_cap = output_token.transfer_fee_maximum or 0
+        output_fee_bps = output_token.transfer_fee_bps or 0
+        if output_token.transfer_fee_config is not None:
+            schedule = output_token.transfer_fee_config.active(output_token.transfer_fee_epoch or 0)
+            output_fee_cap = schedule.maximum_fee
+            output_fee_bps = schedule.basis_points
+        if output_fee_bps >= BASIS_POINTS:
+            raise UnsupportedPoolState("Token-2022 output fee leaves no transferable amount")
+        fee_bound = _ceil_div(amount_out * output_fee_bps, BASIS_POINTS - output_fee_bps)
+        low, high = amount_out, amount_out + max(output_fee_cap, fee_bound) + 2
+        while high - low > 1:
+            mid = (low + high) // 2
+            if mid - output_token.transfer_fee_for(mid)[0] >= amount_out:
+                high = mid
+            else:
+                low = mid
+        amount_before_transfer = high if amount_out else 0
+        output_transfer_fee = amount_before_transfer - amount_out
+        _, output_transfer_bps, output_transfer_source = output_token.transfer_fee_for(
+            amount_before_transfer
+        )
+        active_price = None
+        for _, index, raw in sdk_state.bin_arrays:
+            if index != sdk_state.active_id // 70:
+                continue
+            bin_offset = sdk_state.active_id - index * 70
+            start = 56 + bin_offset * 144
+            q64 = int.from_bytes(raw[start + 16 : start + 32], "little")
+            if q64 > 0:
+                active_price = q64 / (1 << 64)
+            break
+        if active_price is not None and not swap_for_y:
+            active_price = 1.0 / active_price
+        execution_input = amount_in - input_transfer_fee - (fee if fee_on_input else 0)
+        execution_price = amount_before_transfer / max(1, execution_input)
+        impact = (
+            max(0.0, (1.0 - execution_price / active_price) * BASIS_POINTS) if active_price else 0.0
+        )
+        return SwapQuote(
+            pool.address,
+            pool.protocol,
+            pool.kind,
+            token_in,
+            output_token.mint,
+            amount_in,
+            amount_out,
+            amount_before_transfer,
+            fee,
+            input_transfer_fee,
+            output_transfer_fee,
+            impact,
+            state.slot,
+            None,
+            "meteora-sdk",
+            input_transfer_bps,
+            output_transfer_bps,
+            input_transfer_source,
+            output_transfer_source,
+            state.observed_at,
+            pool_fee_mint=token_in if fee_on_input else output_token.mint,
+            protocol_fee_amount=int(result.get("protocol_fee", 0)),
+        )
 
 
 def _utc(timestamp: object) -> pd.Timestamp:
@@ -924,6 +1189,7 @@ class ConcentratedLiquidityQuoteAdapter:
     """Exact-input quote walker for explicit CLMM/Whirlpool ranges."""
 
     _Q64 = 1 << 64
+    _U64_MAX = (1 << 64) - 1
 
     def quote_exact_in(
         self,
@@ -932,8 +1198,8 @@ class ConcentratedLiquidityQuoteAdapter:
         token_in: str,
         amount_in: int,
     ) -> SwapQuote:
-        if amount_in <= 0:
-            raise ValueError("swap input must be positive")
+        if amount_in <= 0 or amount_in > self._U64_MAX:
+            raise ValueError("swap input must fit in a positive Solana token amount")
         if not isinstance(state.state, ConcentratedLiquidityState):
             raise UnsupportedPoolState(
                 f"pool {pool.address} does not contain concentrated-liquidity ranges"
@@ -949,21 +1215,35 @@ class ConcentratedLiquidityQuoteAdapter:
         )
         after_transfer = amount_in - input_transfer_fee
         pool_fee_bps, pool_fee_source = pool.fee_for_input(after_transfer)
-        pool_fee_amount = _fee_amount(after_transfer, pool_fee_bps)
-        remaining = after_transfer - pool_fee_amount
-        if remaining <= 0:
+        fee_denominator = pool.fee_rate_denominator
+        fee_numerator = (
+            pool.fee_rate_numerator
+            if pool.fee_rate_numerator is not None
+            else round(pool_fee_bps * fee_denominator / BASIS_POINTS)
+        )
+        if fee_numerator >= fee_denominator:
+            raise UnsupportedPoolState(f"pool fee is invalid for {pool.address}")
+        gross_remaining = after_transfer
+        pool_fee_amount = 0
+        if gross_remaining <= 0:
             raise ValueError("swap input is consumed by transfer/pool fees")
 
         zero_for_one = token_in == pool.token_a.mint
         current = state.state.sqrt_price_x64
         output_before_fee = 0
-        first_price: float | None = None
+        first_price = (
+            current * current / (self._Q64 * self._Q64)
+            if zero_for_one
+            else (self._Q64 * self._Q64) / (current * current)
+        )
         for segment in self._segments_for_walk(state.state.segments, current, zero_for_one):
             if zero_for_one:
                 if not segment.lower_sqrt_price_x64 < current <= segment.upper_sqrt_price_x64:
                     continue
             elif not segment.lower_sqrt_price_x64 <= current < segment.upper_sqrt_price_x64:
                 continue
+            if segment.liquidity == 0:
+                raise ValueError("concentrated-liquidity depth ends at an empty range")
             target = segment.lower_sqrt_price_x64 if zero_for_one else segment.upper_sqrt_price_x64
             if zero_for_one:
                 capacity = _ceil_div(
@@ -972,51 +1252,73 @@ class ConcentratedLiquidityQuoteAdapter:
                 )
                 output_capacity = segment.liquidity * (current - target) // self._Q64
             else:
-                capacity = segment.liquidity * (target - current) // self._Q64
-                output_capacity = _ceil_div(
-                    segment.liquidity * (target - current) * self._Q64,
-                    target * current,
+                capacity = _ceil_div(
+                    segment.liquidity * (target - current), self._Q64
                 )
-            if capacity <= 0 or output_capacity <= 0:
+                output_capacity = (
+                    segment.liquidity * (target - current) * self._Q64
+                    // (target * current)
+                )
+            if capacity <= 0 or output_capacity <= 0 or segment.liquidity <= 0:
                 continue
-            if first_price is None:
-                first_price = output_capacity / capacity
-            consumed = min(remaining, capacity)
+            net_available = (
+                gross_remaining * (fee_denominator - fee_numerator) // fee_denominator
+            )
+            reaches_target = net_available >= capacity
+            if reaches_target:
+                net_consumed = capacity
+                fee = _ceil_div(
+                    net_consumed * fee_numerator,
+                    fee_denominator - fee_numerator,
+                )
+                gross_consumed = net_consumed + fee
+                if gross_consumed > gross_remaining:
+                    reaches_target = False
+            if not reaches_target:
+                net_consumed = net_available
+                gross_consumed = gross_remaining
+                fee = gross_consumed - net_consumed
+            if net_consumed <= 0:
+                raise ValueError("swap input rounds to zero after pool fee")
             if zero_for_one:
                 output = (
                     segment.liquidity
-                    * (current - target if consumed == capacity else 0)
+                    * (current - target)
                     // self._Q64
-                    if consumed == capacity
-                    else self._amount1_from_amount0(segment.liquidity, current, consumed)
+                    if reaches_target
+                    else self._amount1_from_amount0(segment.liquidity, current, net_consumed)
                 )
             else:
                 output = (
                     output_capacity
-                    if consumed == capacity
-                    else self._amount0_from_amount1(segment.liquidity, current, consumed)
+                    if reaches_target
+                    else self._amount0_from_amount1(segment.liquidity, current, net_consumed)
                 )
             output = min(output, output_capacity)
             if output <= 0:
                 raise ValueError("concentrated-liquidity output rounds to zero")
             output_before_fee += output
-            remaining -= consumed
+            pool_fee_amount += fee
+            gross_remaining -= gross_consumed
             current = (
                 target
-                if consumed == capacity
-                else self._next_price(segment.liquidity, current, consumed, zero_for_one)
+                if reaches_target
+                else self._next_price(segment.liquidity, current, net_consumed, zero_for_one)
             )
-            if remaining == 0:
+            if not reaches_target or gross_remaining == 0:
                 break
-        if remaining:
+        if gross_remaining:
             raise ValueError("concentrated-liquidity state has insufficient range")
-        if first_price is None or output_before_fee <= 0:
+        if output_before_fee <= 0:
             raise ValueError("concentrated-liquidity state has no active range")
+        if output_before_fee > self._U64_MAX:
+            raise ValueError("swap output exceeds the Solana token amount range")
         output_token = pool.other_token(token_in)
         output_transfer_fee, output_transfer_bps, output_transfer_source = (
             output_token.transfer_fee_for(output_before_fee)
         )
-        execution_price = output_before_fee / (after_transfer - pool_fee_amount)
+        effective_input = after_transfer - pool_fee_amount
+        execution_price = output_before_fee / effective_input
         price_impact_bps = max(0.0, (1.0 - execution_price / first_price) * BASIS_POINTS)
         return SwapQuote(
             pool.address,
@@ -1040,6 +1342,82 @@ class ConcentratedLiquidityQuoteAdapter:
             output_transfer_source,
             state.observed_at,
         )
+
+    def maximum_input(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str
+    ) -> int:
+        """Return the gross input depth represented by the loaded tick ranges."""
+
+        if not isinstance(state.state, ConcentratedLiquidityState) or token_in not in pool.mints:
+            return 0
+        fee_bps, _ = pool.fee_for_input(1)
+        denominator = pool.fee_rate_denominator
+        numerator = (
+            pool.fee_rate_numerator
+            if pool.fee_rate_numerator is not None
+            else round(fee_bps * denominator / BASIS_POINTS)
+        )
+        if numerator >= denominator:
+            return 0
+        zero_for_one = token_in == pool.token_a.mint
+        current = state.state.sqrt_price_x64
+        depth = 0
+        for segment in self._segments_for_walk(state.state.segments, current, zero_for_one):
+            if zero_for_one:
+                if not segment.lower_sqrt_price_x64 < current <= segment.upper_sqrt_price_x64:
+                    continue
+                target = segment.lower_sqrt_price_x64
+                net_capacity = _ceil_div(
+                    segment.liquidity
+                    * (current - target)
+                    * self._Q64,
+                    current * target,
+                )
+            else:
+                if not segment.lower_sqrt_price_x64 <= current < segment.upper_sqrt_price_x64:
+                    continue
+                target = segment.upper_sqrt_price_x64
+                net_capacity = _ceil_div(
+                    segment.liquidity * (target - current), self._Q64
+                )
+            if segment.liquidity <= 0 or net_capacity <= 0:
+                break
+            depth += net_capacity + _ceil_div(
+                net_capacity * numerator, denominator - numerator
+            )
+            current = target
+        if depth <= 0:
+            return 0
+        input_token = pool.token(token_in)
+        try:
+            input_token.transfer_fee_for(0)
+        except UnsupportedPoolState:
+            return 0
+        if input_token.transfer_fee_config is not None:
+            schedule = input_token.transfer_fee_config.active(
+                input_token.transfer_fee_epoch or 0
+            )
+            transfer_bps = schedule.basis_points
+            transfer_cap = schedule.maximum_fee
+        else:
+            transfer_bps = input_token.transfer_fee_bps or 0
+            transfer_cap = input_token.transfer_fee_maximum
+        if transfer_bps == 0:
+            return min(depth, self._U64_MAX)
+        if transfer_bps >= BASIS_POINTS:
+            if transfer_cap is None:
+                return 0
+            return min(depth + transfer_cap, self._U64_MAX)
+        high = _ceil_div(depth * BASIS_POINTS, BASIS_POINTS - transfer_bps) + 1
+        low = depth
+        while low < high:
+            midpoint = (low + high + 1) // 2
+            transfer_fee, _, _ = input_token.transfer_fee_for(midpoint)
+            if midpoint - transfer_fee <= depth:
+                low = midpoint
+            else:
+                high = midpoint - 1
+        return min(low, self._U64_MAX)
 
     @staticmethod
     def _segments_for_walk(
@@ -1091,18 +1469,63 @@ class BinLiquidityQuoteAdapter:
             input_token.transfer_fee_for(amount_in)
         )
         after_transfer = amount_in - input_transfer_fee
-        pool_fee_bps, pool_fee_source = pool.fee_for_input(after_transfer)
-        pool_fee_amount = _fee_amount(after_transfer, pool_fee_bps)
-        remaining = after_transfer - pool_fee_amount
         bins = state.state.a_to_b if token_in == pool.token_a.mint else state.state.b_to_a
+        # Meteora updates its volatility accumulator while crossing bins, so
+        # callers that supply per-bin verified fees must have fees applied at
+        # each step. A flat fee is only used when no bin carries fee state.
+        per_bin_fees = any(item.fee_bps is not None for item in bins)
+        if per_bin_fees and any(item.fee_bps is None for item in bins):
+            raise UnsupportedPoolState("DLMM bin fee state is incomplete")
+        if per_bin_fees:
+            pool_fee_bps, pool_fee_source = 0, "meteora-dlmm-bin-state"
+            remaining = after_transfer
+        else:
+            pool_fee_bps, pool_fee_source = pool.fee_for_input(after_transfer)
+            pool_fee_amount = _fee_amount(after_transfer, pool_fee_bps)
+            remaining = after_transfer - pool_fee_amount
+        if per_bin_fees:
+            pool_fee_amount = 0
         output_before_fee = 0
         first_price: float | None = None
         for bin_state in bins:
             if remaining <= 0:
                 break
+            fee_bps = bin_state.fee_bps if per_bin_fees else 0
+            if per_bin_fees:
+                # Bin inventory is net of swap fees. Bound input by both sides
+                # of the bin; the output bound uses floor rounding for output.
+                max_net_for_output = max(
+                    0,
+                    _ceil_div(
+                        (bin_state.output_capacity + 1) * bin_state.price_denominator,
+                        bin_state.price_numerator,
+                    )
+                    - 1,
+                )
+                net_capacity = min(bin_state.input_capacity, max_net_for_output)
+                gross_capacity = _ceil_div(
+                    net_capacity * BASIS_POINTS,
+                    BASIS_POINTS - fee_bps,
+                )
+                gross_used = min(remaining, gross_capacity)
+                fee = _ceil_div(gross_used * fee_bps, BASIS_POINTS) if fee_bps else 0
+                net_used = gross_used - fee
+                if net_used > net_capacity:
+                    # At a bin boundary the SDK computes the exact gross input
+                    # for the remaining inventory, rather than overcharging.
+                    net_used = net_capacity
+                    gross_used = _ceil_div(net_used * BASIS_POINTS, BASIS_POINTS - fee_bps)
+                    fee = gross_used - net_used
+                pool_fee_amount += fee
+                remaining -= gross_used
+                consumed = net_used
+            else:
+                consumed = min(remaining, bin_state.input_capacity)
+                remaining -= consumed
             if first_price is None:
                 first_price = bin_state.price_numerator / bin_state.price_denominator
-            consumed = min(remaining, bin_state.input_capacity)
+            if not per_bin_fees:
+                consumed = min(consumed, bin_state.input_capacity)
             output = min(
                 bin_state.output_capacity,
                 consumed * bin_state.price_numerator // bin_state.price_denominator,
@@ -1110,7 +1533,6 @@ class BinLiquidityQuoteAdapter:
             if output <= 0:
                 continue
             output_before_fee += output
-            remaining -= consumed
         if remaining or output_before_fee <= 0 or first_price is None:
             raise ValueError("DLMM bin state has insufficient executable liquidity")
         output_token = pool.other_token(token_in)
@@ -1282,6 +1704,64 @@ class RouteOptimizationResult:
     unavailable_reason: str | None = None
 
 
+def maximum_quoteable_input(
+    evaluator: RouteEvaluator,
+    route: SwapRoute,
+    *,
+    minimum_input: int,
+    maximum_input: int,
+    sample_inputs: Iterable[int] = (),
+    now: object | None = None,
+) -> int:
+    """Find the largest input the complete route can quote from current state.
+
+    The supplied upper bound is usually the first pool's loaded depth. A later
+    route leg can be shallower, so validate the whole route and binary-search
+    its actual depth. A few logarithmic probes handle small-input rounding that
+    can make the minimum fail even though a larger input is quoteable.
+    """
+
+    if minimum_input <= 0:
+        raise ValueError("minimum route input must be positive")
+    if maximum_input < minimum_input:
+        return 0
+
+    def quoteable(amount: int) -> bool:
+        try:
+            evaluator.quote(route, amount, now=now)
+        except (KeyError, ValueError):
+            return False
+        return True
+
+    if quoteable(maximum_input):
+        return maximum_input
+
+    lower = 0
+    probes = {amount for amount in sample_inputs if minimum_input <= amount < maximum_input}
+    probes.add(minimum_input)
+    steps = 16
+    if maximum_input > minimum_input:
+        ratio = (maximum_input / minimum_input) ** (1.0 / steps)
+        probes.update(
+            round(minimum_input * ratio**index)
+            for index in range(1, steps)
+        )
+    for amount in sorted(probes):
+        if quoteable(amount):
+            lower = max(lower, amount)
+    if lower == 0:
+        return 0
+
+    low, high = lower, maximum_input
+    while low < high:
+        midpoint = (low + high + 1) // 2
+        if quoteable(midpoint):
+            low = midpoint
+        else:
+            high = midpoint - 1
+    return low
+
+
 def optimize_route(
     evaluator: RouteEvaluator,
     route: SwapRoute,
@@ -1412,11 +1892,15 @@ class RouteEvaluator:
         registry: DexPoolRegistry,
         *,
         max_state_age: pd.Timedelta = pd.Timedelta(seconds=5),
+        max_slot_skew: int | None = None,
     ) -> None:
         if max_state_age <= pd.Timedelta(0):
             raise ValueError("max_state_age must be positive")
+        if max_slot_skew is not None and max_slot_skew < 0:
+            raise ValueError("maximum route slot skew cannot be negative")
         self.registry = registry
         self.max_state_age = max_state_age
+        self.max_slot_skew = max_slot_skew
 
     def quote(
         self,
@@ -1437,7 +1921,7 @@ class RouteEvaluator:
             if not market.metadata.active:
                 raise ValueError(f"pool {pool_address} is inactive")
             age = timestamp - market.state.observed_at
-            if age > self.max_state_age:
+            if age < pd.Timedelta(0) or age > self.max_state_age:
                 raise StalePoolState(f"pool {pool_address} state is {age.total_seconds():.3f}s old")
             if isinstance(
                 market.adapter,
@@ -1459,6 +1943,13 @@ class RouteEvaluator:
             current_amount = leg.amount_out
         if current_mint != route.end_mint:
             raise ValueError(f"route ends at {current_mint}, expected {route.end_mint}")
+        slots = [leg.slot for leg in legs if leg.slot > 0]
+        if (
+            self.max_slot_skew is not None
+            and slots
+            and max(slots) - min(slots) > self.max_slot_skew
+        ):
+            raise StalePoolState("route pool states are too far apart in slot height")
         route_costs = costs or RouteCostModel()
         return RouteQuote(
             route,
