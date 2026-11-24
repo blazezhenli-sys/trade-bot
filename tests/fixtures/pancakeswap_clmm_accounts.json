@@ -1,0 +1,12 @@
+{
+  "source": "Solana mainnet-beta getMultipleAccounts at confirmed commitment",
+  "pool_address": "1Piz3kL4v9fcS8GRkArpskfDG9BeSVc5eHMRjnvSfoX",
+  "config_address": "HZzqEWHEvSiqYt6PxxLs7zXETmqGuryqfmvggjAkqisp",
+  "program_owner": "HpNfyc2Saw7RKkQd8nEL4khUcuPhQ7WwY1B2qjx8jxFq",
+  "pool_length": 1544,
+  "config_length": 117,
+  "config_trade_fee_rate": 100,
+  "config_tick_spacing": 10,
+  "pool_tick_spacing": 10,
+  "captured_utc": "2026-11-24T13:24:57.399850+00:00"
+}
