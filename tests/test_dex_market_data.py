@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import hashlib
+from dataclasses import replace
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -1287,7 +1289,7 @@ def test_meteora_damm_v2_compounding_quote_handles_both_directions_and_fee_round
     assert scheduled.pool_fee_amount < a_to_b.pool_fee_amount
 
 
-def test_meteora_dbc_decodes_pool_and_flat_fee_config_only() -> None:
+def test_meteora_dbc_decodes_pool_and_active_fee_config() -> None:
     base_mint = bytes(range(1, 33))
     config_key = bytes(range(33, 65))
     virtual_pool = bytearray(424)
@@ -1320,9 +1322,9 @@ def test_meteora_dbc_decodes_pool_and_flat_fee_config_only() -> None:
     assert decoded_config is not None
     assert decoded_config.quote_mint == _base58_encode(quote_mint)
     assert len(decoded_config.curve) == 2
-    config[112:120] = (10).to_bytes(8, "little")
-    config[120:128] = (100).to_bytes(8, "little")
-    config[128:130] = (3).to_bytes(2, "little")
+    config[112:114] = (3).to_bytes(2, "little")
+    config[114:122] = (10).to_bytes(8, "little")
+    config[122:130] = (100).to_bytes(8, "little")
     config[130] = 0
     scheduled_config = _decode_dbc_config(bytes(config))
     assert scheduled_config is not None
@@ -1340,6 +1342,83 @@ def test_meteora_dbc_decodes_pool_and_flat_fee_config_only() -> None:
     config[234] = 1
     config[152:154] = b"\x00\x00"
     assert _decode_dbc_config(bytes(config)) is None
+
+
+def test_meteora_dbc_decodes_known_mainnet_pool_and_config_fixtures() -> None:
+    # Captured from ANT / ANT pool 7WxV5Ujc7rz4ftX5pqavXPqhTQ5VqMJW8AnYh3pSFkP9
+    # and its PoolConfig on Solana mainnet on 2026-11-24.
+    fixture_dir = Path(__file__).parent / "fixtures"
+    pool_raw = (fixture_dir / "meteora_dbc_virtual_pool.bin").read_bytes()
+    config_raw = (fixture_dir / "meteora_dbc_pool_config.bin").read_bytes()
+    pool = _decode_onchain_pool("meteora-dbc", pool_raw)
+    config = _decode_dbc_config(config_raw)
+
+    assert pool is not None
+    assert pool.config_address == "3TVrMyu2gKge4UUWV7QBSQZi8etYWoEK2S8AutmQgWkr"
+    assert config is not None
+    assert config.quote_mint == "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe"
+    assert config.fee_numerator == 30_000_000
+    assert config.fee_mode == 0
+
+
+def test_meteora_dbc_market_fee_tracks_live_pool_slot_and_config_schedule() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    pool_address = "7WxV5Ujc7rz4ftX5pqavXPqhTQ5VqMJW8AnYh3pSFkP9"
+    pool = _decode_onchain_pool(
+        "meteora-dbc", (fixture_dir / "meteora_dbc_virtual_pool.bin").read_bytes()
+    )
+    assert pool is not None
+    config_raw = bytearray((fixture_dir / "meteora_dbc_pool_config.bin").read_bytes())
+    config_raw[112:114] = (3).to_bytes(2, "little")
+    config_raw[114:122] = (10).to_bytes(8, "little")
+    config_raw[122:130] = (5_000_000).to_bytes(8, "little")
+    config_raw[130] = 0
+    config_raw[136] = 1
+    config_raw[144:148] = (500_000).to_bytes(4, "little")
+    config_raw[148:152] = (1_000_000).to_bytes(4, "little")
+    config_raw[152:154] = (10).to_bytes(2, "little")
+    config_raw[234] = 0
+    config = _decode_dbc_config(bytes(config_raw))
+    assert config is not None
+
+    monitor = SolanaDexMarketMonitor()
+    monitor._dbc_configs[pool.config_address] = config
+    monitor._apply_pool_state(
+        pool_address,
+        replace(pool, dbc_activation_point=0, dbc_volatility_accumulator=100),
+        slot=1,
+    )
+    first = monitor.markets[f"solana:meteora-dbc:{pool_address}"]
+    assert first.pool_fee_bps == pytest.approx(300.0001)
+    assert first.pool_fee_source == "meteora-dbc-active-config"
+    assert monitor._pool_states[pool_address].pool_fee_numerator == 30_000_010
+
+    monitor._apply_pool_state(
+        pool_address,
+        replace(pool, dbc_activation_point=0, dbc_volatility_accumulator=200),
+        slot=21,
+    )
+    updated = monitor.markets[f"solana:meteora-dbc:{pool_address}"]
+    assert updated.pool_fee_bps == pytest.approx(200.0004)
+    assert updated.pool_fee_source == "meteora-dbc-active-config"
+    assert monitor._pool_states[pool_address].pool_fee_numerator == 20_000_040
+
+    invalid_config = bytearray(config_raw)
+    invalid_config[130] = 9
+    monitor._account_roles[pool.config_address] = ("dbc_config", pool_address)
+    asyncio.run(
+        monitor._account_update(
+            pool.config_address,
+            22,
+            {
+                "owner": SOLANA_DEX_PROGRAM_OWNERS["meteora-dbc"],
+                "data": [base64.b64encode(invalid_config).decode(), "base64"],
+            },
+        )
+    )
+    invalidated = monitor.markets[f"solana:meteora-dbc:{pool_address}"]
+    assert invalidated.pool_fee_bps is None
+    assert invalidated.pool_fee_source is None
 
 
 def test_meteora_dbc_quote_walks_curve_in_both_directions() -> None:

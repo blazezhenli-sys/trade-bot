@@ -198,6 +198,28 @@ def test_dex_payload_includes_fee_aware_indicative_routes() -> None:
             "solana-account-notification",
             pool_fee_source="pumpswap-global-config",
         ),
+        DexMarketSnapshot(
+            "solana:meteora-dbc:dbc-pool",
+            "solana",
+            "meteora-dbc",
+            "dbc-pool",
+            "dbc-token",
+            "usdc",
+            "DBC",
+            "USDC",
+            1.0,
+            1.0,
+            1.0,
+            None,
+            0.0,
+            0,
+            0,
+            300.0,
+            None,
+            now,
+            "solana-program-discovery",
+            pool_fee_source="meteora-dbc-active-config",
+        ),
     ]
     monitor = SimpleNamespace(
         snapshot=lambda: (markets, {}),
@@ -213,9 +235,35 @@ def test_dex_payload_includes_fee_aware_indicative_routes() -> None:
 
     assert len(payload["indicative_opportunities"]) == 1
     assert payload["health"]["indicative_price_gap_routes"] == 1
-    assert payload["health"]["pool_fee_known"] == 2
+    assert payload["health"]["pool_fee_known"] == 3
     assert payload["health"]["pool_fee_reported"] == 1
-    assert payload["health"]["pool_fee_protocol_decoded"] == 1
+    assert payload["health"]["pool_fee_protocol_decoded"] == 2
+    assert payload["health"]["pool_fee_coverage_by_dex"] == {
+        "raydium-cpmm": {
+            "pools": 1,
+            "known": 1,
+            "reported": 1,
+            "protocol_decoded": 0,
+            "unknown": 0,
+        },
+        "pumpswap": {
+            "pools": 1,
+            "known": 1,
+            "reported": 0,
+            "protocol_decoded": 1,
+            "unknown": 0,
+        },
+        "meteora-dbc": {
+            "pools": 1,
+            "known": 1,
+            "reported": 0,
+            "protocol_decoded": 1,
+            "unknown": 0,
+        },
+    }
+    dbc_row = next(row for row in payload["markets"] if row["pool_address"] == "dbc-pool")
+    assert dbc_row["pool_fee_bps"] == 300.0
+    assert dbc_row["pool_fee_source"] == "meteora-dbc-active-config"
 
 
 def test_indicative_route_applies_both_known_pool_fees() -> None:

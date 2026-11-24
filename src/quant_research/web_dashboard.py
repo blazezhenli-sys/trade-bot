@@ -31,6 +31,7 @@ from .dex_market_data import (
     DexScreenerClient,
     GeckoTerminalClient,
     SolanaDexMarketMonitor,
+    normalize_dex_id,
 )
 from .redis_store import RedisQuoteStore
 
@@ -495,6 +496,21 @@ class _DashboardState:
             market.pool_fee_source is not None and market.pool_fee_source != "geckoterminal"
             for market in markets
         )
+        pool_fee_coverage_by_dex: dict[str, dict[str, int]] = {}
+        for market in markets:
+            coverage = pool_fee_coverage_by_dex.setdefault(
+                normalize_dex_id(market.dex_id),
+                {"pools": 0, "known": 0, "reported": 0, "protocol_decoded": 0, "unknown": 0},
+            )
+            coverage["pools"] += 1
+            if market.pool_fee_bps is None:
+                coverage["unknown"] += 1
+            else:
+                coverage["known"] += 1
+                if market.pool_fee_source == "geckoterminal":
+                    coverage["reported"] += 1
+                elif market.pool_fee_source:
+                    coverage["protocol_decoded"] += 1
         token_fee_states = getattr(self.dex_monitor, "_mint_transfer_fee_known", {})
         token_programs = getattr(self.dex_monitor, "_mint_programs", {})
         token_2022_mints = {
@@ -558,6 +574,7 @@ class _DashboardState:
                 "pool_fee_reported": fee_reported_count,
                 "pool_fee_protocol_decoded": fee_protocol_count,
                 "pool_fee_unknown": len(markets) - fee_known_count,
+                "pool_fee_coverage_by_dex": pool_fee_coverage_by_dex,
                 "pool_program_owner_resolved": owner_resolved_count,
                 "pool_program_owner_unknown": len(monitored_addresses) - owner_resolved_count,
                 "registered_pool_program_families": sorted(SOLANA_DEX_PROGRAM_OWNERS),

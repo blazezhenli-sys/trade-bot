@@ -101,7 +101,7 @@ The live market selector includes Binance, Kraken, OKX, Coinbase, Bybit, Bitfine
 ### Solana DEX market visibility
 
 
-Pool fees are displayed only when GeckoTerminal reports them or a supported protocol source resolves them. Raydium CPMM fees are looked up by the displayed pool address through Raydium API v3; PumpSwap fees are decoded from its GlobalConfig account. Unsupported DEX fee layouts and failed lookups remain unknown, and the dashboard shows fee coverage and lookup errors. Set `SOLANA_RPC_HTTP` to a Solana mainnet HTTP RPC endpoint if the default public RPC cannot return protocol accounts; restart the dashboard after changing it.
+Pool fees are displayed only when GeckoTerminal reports them or a supported protocol source resolves them. Raydium CPMM fees are looked up by the displayed pool address through Raydium API v3; PumpSwap fees are decoded from its GlobalConfig account; Meteora DBC fees use the pool's PoolConfig schedule and live volatility state. Unsupported DEX fee layouts and failed lookups remain unknown, and the dashboard shows overall and per-DEX fee coverage alongside lookup errors. Set `SOLANA_RPC_HTTP` to a Solana mainnet HTTP RPC endpoint if the default public RPC cannot return protocol accounts; restart the dashboard after changing it.
 
 Meteora DLMM exact-input route quotes use the pinned official Rust `commons` SDK bridge. Build it before starting the dashboard with `cargo build --release --manifest-path native/dlmm-quote/Cargo.toml`. If the bridge is not built or required pair, bitmap, bin-array, mint, or epoch state is missing, the gross discrepancy remains visible and all-in sizing is unavailable.
 

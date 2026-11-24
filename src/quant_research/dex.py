@@ -35,6 +35,64 @@ class PoolKind(str, Enum):
     WHIRLPOOL = "whirlpool"
 
 
+def meteora_dbc_fee_numerator(
+    *,
+    cliff_fee_numerator: int,
+    fee_mode: int,
+    activation_point: int,
+    current_point: int,
+    period_frequency: int,
+    number_of_periods: int,
+    reduction_factor: int,
+    volatility_accumulator: int = 0,
+    variable_fee_control: int = 0,
+    bin_step: int = 0,
+    max_volatility_accumulator: int = 0,
+) -> int:
+    """Resolve DBC's active fee numerator from pool and config account state."""
+
+    if not 0 <= cliff_fee_numerator <= 990_000_000:
+        raise ValueError("DBC cliff fee is invalid")
+    if fee_mode == 2:
+        fee_numerator = cliff_fee_numerator
+    elif fee_mode in (0, 1):
+        if number_of_periods == period_frequency == reduction_factor == 0:
+            fee_numerator = cliff_fee_numerator
+        elif period_frequency <= 0 or number_of_periods <= 0 or reduction_factor <= 0:
+            raise ValueError("DBC fee scheduler is invalid")
+        else:
+            elapsed = max(0, current_point - activation_point)
+            period = min(number_of_periods, elapsed // period_frequency)
+            if fee_mode == 0:
+                fee_numerator = max(0, cliff_fee_numerator - period * reduction_factor)
+            else:
+                q64 = 1 << 64
+                factor = q64 - reduction_factor * q64 // 10_000
+                result = q64
+                exponent = period
+                while exponent:
+                    if exponent & 1:
+                        result = result * factor >> 64
+                    factor = factor * factor >> 64
+                    exponent >>= 1
+                fee_numerator = cliff_fee_numerator * result >> 64
+    else:
+        raise ValueError("DBC fee mode is unsupported")
+
+    if variable_fee_control:
+        volatility = min(
+            volatility_accumulator,
+            max_volatility_accumulator or volatility_accumulator,
+        )
+        volatility_step = volatility * bin_step
+        variable_fee = _ceil_div(
+            volatility_step * volatility_step * variable_fee_control,
+            100_000_000_000,
+        )
+        fee_numerator = min(990_000_000, fee_numerator + variable_fee)
+    return fee_numerator
+
+
 @dataclass(frozen=True)
 class TransferFeeSchedule:
     """One Token-2022 transfer-fee schedule, in raw token units."""
@@ -903,46 +961,24 @@ class DynamicBondingCurveQuoteAdapter:
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
 
         curve_state = state.state
-        fee_numerator = curve_state.fee_numerator
-        if curve_state.fee_mode in (0, 1) and curve_state.fee_period_frequency:
-            current_point = (
-                state.slot
-                if curve_state.activation_type == 0
-                else int((_utc(now) if now is not None else state.observed_at).timestamp())
-            )
-            elapsed = max(0, current_point - curve_state.activation_point)
-            period = min(
-                curve_state.fee_number_of_periods,
-                elapsed // curve_state.fee_period_frequency,
-            )
-            if curve_state.fee_mode == 0:
-                fee_numerator = max(
-                    0,
-                    fee_numerator - period * curve_state.fee_reduction_factor,
-                )
-            else:
-                q64 = 1 << 64
-                factor = q64 - curve_state.fee_reduction_factor * q64 // 10_000
-                result = q64
-                exponent = int(period)
-                while exponent:
-                    if exponent & 1:
-                        result = result * factor >> 64
-                    factor = factor * factor >> 64
-                    exponent >>= 1
-                fee_numerator = fee_numerator * result >> 64
-        if curve_state.variable_fee_control:
-            volatility = min(
-                curve_state.volatility_accumulator,
-                curve_state.max_volatility_accumulator
-                or curve_state.volatility_accumulator,
-            )
-            volatility_step = volatility * curve_state.bin_step
-            variable_fee = _ceil_div(
-                volatility_step * volatility_step * curve_state.variable_fee_control,
-                100_000_000_000,
-            )
-            fee_numerator = min(990_000_000, fee_numerator + variable_fee)
+        current_point = (
+            state.slot
+            if curve_state.activation_type == 0
+            else int((_utc(now) if now is not None else state.observed_at).timestamp())
+        )
+        fee_numerator = meteora_dbc_fee_numerator(
+            cliff_fee_numerator=curve_state.fee_numerator,
+            fee_mode=curve_state.fee_mode,
+            activation_point=curve_state.activation_point,
+            current_point=current_point,
+            period_frequency=curve_state.fee_period_frequency,
+            number_of_periods=curve_state.fee_number_of_periods,
+            reduction_factor=curve_state.fee_reduction_factor,
+            volatility_accumulator=curve_state.volatility_accumulator,
+            variable_fee_control=curve_state.variable_fee_control,
+            bin_step=curve_state.bin_step,
+            max_volatility_accumulator=curve_state.max_volatility_accumulator,
+        )
         base_to_quote = token_in == pool.token_a.mint
         token_out = pool.other_token(token_in)
         input_token = pool.token(token_in)
