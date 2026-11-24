@@ -248,6 +248,10 @@ class LiquidityBin:
     output_capacity: int
     price_numerator: int
     price_denominator: int
+    # Meteora's variable fee can change after every crossed bin. When present,
+    # this is the verified fee for this bin; None retains the legacy flat-pool
+    # fee behavior used by synthetic fixtures.
+    fee_bps: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -257,6 +261,8 @@ class LiquidityBin:
             or self.price_denominator <= 0
         ):
             raise ValueError("invalid liquidity bin")
+        if self.fee_bps is not None and not 0 <= self.fee_bps < BASIS_POINTS:
+            raise ValueError("bin fee must be between 0 and 9999 bps")
 
 
 @dataclass(frozen=True)
@@ -297,6 +303,7 @@ class SwapQuote:
     state_observed_at: pd.Timestamp | None = None
     pool_fee_mint: str | None = None
     pool_fee_components_bps: tuple[tuple[str, int], ...] = ()
+    protocol_fee_amount: int = 0
 
     def __post_init__(self) -> None:
         if self.amount_in <= 0 or self.amount_out < 0:
@@ -326,6 +333,142 @@ class PoolQuoteAdapter(Protocol):
         amount_in: int,
     ) -> SwapQuote:
         """Return the final output amount for one pool swap."""
+
+
+@dataclass(frozen=True)
+class MeteoraSdkQuoteState:
+    """Raw, slot-bound account bundle passed to Meteora's official SDK bridge."""
+
+    pool_data: bytes
+    bin_arrays: tuple[tuple[int, int, bytes], ...]
+    bitmap_extension: bytes | None
+    mint_x_data: bytes
+    mint_y_data: bytes
+    mint_x_owner: str
+    mint_y_owner: str
+    epoch: int
+    active_id: int
+
+
+class MeteoraRustQuoteAdapter:
+    """Exact-input adapter backed by Meteora's official Rust commons crate."""
+
+    def __init__(self, quote_fn: Callable[..., Mapping[str, object]]) -> None:
+        self.quote_fn = quote_fn
+
+    def maximum_input(self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str) -> int:
+        if not isinstance(state.state, MeteoraSdkQuoteState):
+            raise UnsupportedPoolState("Meteora SDK account bundle is unavailable")
+        sdk_state = state.state
+        if not sdk_state.bin_arrays:
+            raise UnsupportedPoolState("Meteora bin arrays are unavailable")
+        if any(abs(slot - state.slot) > 32 for slot, _, _ in sdk_state.bin_arrays):
+            raise UnsupportedPoolState("Meteora bin arrays are slot-mismatched")
+        result = self.quote_fn(
+            pool=pool.address,
+            amount_in=0,
+            swap_for_y=token_in == pool.token_a.mint,
+            timestamp=int(state.observed_at.timestamp()),
+            slot=state.slot,
+            epoch=sdk_state.epoch,
+            lb_pair=sdk_state.pool_data,
+            bin_arrays=tuple(item[2] for item in sdk_state.bin_arrays),
+            bitmap_extension=sdk_state.bitmap_extension,
+            mint_x=sdk_state.mint_x_data,
+            mint_y=sdk_state.mint_y_data,
+            mint_x_owner=sdk_state.mint_x_owner,
+            mint_y_owner=sdk_state.mint_y_owner,
+            find_max_input=True,
+        )
+        maximum_input = int(result["maximum_input"])
+        if maximum_input <= 0:
+            raise UnsupportedPoolState("Meteora has no executable bin depth")
+        return maximum_input
+
+    def quote_exact_in(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str, amount_in: int
+    ) -> SwapQuote:
+        if not isinstance(state.state, MeteoraSdkQuoteState):
+            raise UnsupportedPoolState("Meteora SDK account bundle is unavailable")
+        sdk_state = state.state
+        if not sdk_state.bin_arrays:
+            raise UnsupportedPoolState("Meteora bin arrays are unavailable")
+        if any(abs(slot - state.slot) > 32 for slot, _, _ in sdk_state.bin_arrays):
+            raise UnsupportedPoolState("Meteora bin arrays are slot-mismatched")
+        swap_for_y = token_in == pool.token_a.mint
+        result = self.quote_fn(
+            pool=pool.address,
+            amount_in=amount_in,
+            swap_for_y=swap_for_y,
+            timestamp=int(state.observed_at.timestamp()),
+            slot=state.slot,
+            epoch=sdk_state.epoch,
+            lb_pair=sdk_state.pool_data,
+            bin_arrays=tuple(item[2] for item in sdk_state.bin_arrays),
+            bitmap_extension=sdk_state.bitmap_extension,
+            mint_x=sdk_state.mint_x_data,
+            mint_y=sdk_state.mint_y_data,
+            mint_x_owner=sdk_state.mint_x_owner,
+            mint_y_owner=sdk_state.mint_y_owner,
+        )
+        amount_out = int(result["amount_out"])
+        fee = int(result["fee"])
+        fee_on_input = bool(result.get("fee_on_input", True))
+        output_token = pool.other_token(token_in)
+        input_token = pool.token(token_in)
+        input_transfer_fee, input_transfer_bps, input_transfer_source = (
+            input_token.transfer_fee_for(amount_in)
+        )
+        # Invert the active Token-2022 output schedule to recover the SDK's
+        # pre-transfer output so route legs can expose the transfer component.
+        output_fee_cap = output_token.transfer_fee_maximum or 0
+        output_fee_bps = output_token.transfer_fee_bps or 0
+        if output_token.transfer_fee_config is not None:
+            schedule = output_token.transfer_fee_config.active(output_token.transfer_fee_epoch or 0)
+            output_fee_cap = schedule.maximum_fee
+            output_fee_bps = schedule.basis_points
+        if output_fee_bps >= BASIS_POINTS:
+            raise UnsupportedPoolState("Token-2022 output fee leaves no transferable amount")
+        fee_bound = _ceil_div(amount_out * output_fee_bps, BASIS_POINTS - output_fee_bps)
+        low, high = amount_out, amount_out + max(output_fee_cap, fee_bound) + 2
+        while high - low > 1:
+            mid = (low + high) // 2
+            if mid - output_token.transfer_fee_for(mid)[0] >= amount_out:
+                high = mid
+            else:
+                low = mid
+        amount_before_transfer = high if amount_out else 0
+        output_transfer_fee = amount_before_transfer - amount_out
+        _, output_transfer_bps, output_transfer_source = output_token.transfer_fee_for(
+            amount_before_transfer
+        )
+        active_price = None
+        for _, index, raw in sdk_state.bin_arrays:
+            if index != sdk_state.active_id // 70:
+                continue
+            bin_offset = sdk_state.active_id - index * 70
+            start = 56 + bin_offset * 144
+            q64 = int.from_bytes(raw[start + 16 : start + 32], "little")
+            if q64 > 0:
+                active_price = q64 / (1 << 64)
+            break
+        if active_price is not None and not swap_for_y:
+            active_price = 1.0 / active_price
+        execution_input = amount_in - input_transfer_fee - (fee if fee_on_input else 0)
+        execution_price = amount_before_transfer / max(1, execution_input)
+        impact = (
+            max(0.0, (1.0 - execution_price / active_price) * BASIS_POINTS)
+            if active_price
+            else 0.0
+        )
+        return SwapQuote(
+            pool.address, pool.protocol, pool.kind, token_in, output_token.mint,
+            amount_in, amount_out, amount_before_transfer, fee, input_transfer_fee,
+            output_transfer_fee, impact, state.slot, None, "meteora-sdk", input_transfer_bps,
+            output_transfer_bps, input_transfer_source, output_transfer_source, state.observed_at,
+            pool_fee_mint=token_in if fee_on_input else output_token.mint,
+            protocol_fee_amount=int(result.get("protocol_fee", 0)),
+        )
 
 
 def _utc(timestamp: object) -> pd.Timestamp:
@@ -709,18 +852,63 @@ class BinLiquidityQuoteAdapter:
             input_token.transfer_fee_for(amount_in)
         )
         after_transfer = amount_in - input_transfer_fee
-        pool_fee_bps, pool_fee_source = pool.fee_for_input(after_transfer)
-        pool_fee_amount = _fee_amount(after_transfer, pool_fee_bps)
-        remaining = after_transfer - pool_fee_amount
         bins = state.state.a_to_b if token_in == pool.token_a.mint else state.state.b_to_a
+        # Meteora updates its volatility accumulator while crossing bins, so
+        # callers that supply per-bin verified fees must have fees applied at
+        # each step. A flat fee is only used when no bin carries fee state.
+        per_bin_fees = any(item.fee_bps is not None for item in bins)
+        if per_bin_fees and any(item.fee_bps is None for item in bins):
+            raise UnsupportedPoolState("DLMM bin fee state is incomplete")
+        if per_bin_fees:
+            pool_fee_bps, pool_fee_source = 0, "meteora-dlmm-bin-state"
+            remaining = after_transfer
+        else:
+            pool_fee_bps, pool_fee_source = pool.fee_for_input(after_transfer)
+            pool_fee_amount = _fee_amount(after_transfer, pool_fee_bps)
+            remaining = after_transfer - pool_fee_amount
+        if per_bin_fees:
+            pool_fee_amount = 0
         output_before_fee = 0
         first_price: float | None = None
         for bin_state in bins:
             if remaining <= 0:
                 break
+            fee_bps = bin_state.fee_bps if per_bin_fees else 0
+            if per_bin_fees:
+                # Bin inventory is net of swap fees. Bound input by both sides
+                # of the bin; the output bound uses floor rounding for output.
+                max_net_for_output = max(
+                    0,
+                    _ceil_div(
+                        (bin_state.output_capacity + 1) * bin_state.price_denominator,
+                        bin_state.price_numerator,
+                    )
+                    - 1,
+                )
+                net_capacity = min(bin_state.input_capacity, max_net_for_output)
+                gross_capacity = _ceil_div(
+                    net_capacity * BASIS_POINTS,
+                    BASIS_POINTS - fee_bps,
+                )
+                gross_used = min(remaining, gross_capacity)
+                fee = _ceil_div(gross_used * fee_bps, BASIS_POINTS) if fee_bps else 0
+                net_used = gross_used - fee
+                if net_used > net_capacity:
+                    # At a bin boundary the SDK computes the exact gross input
+                    # for the remaining inventory, rather than overcharging.
+                    net_used = net_capacity
+                    gross_used = _ceil_div(net_used * BASIS_POINTS, BASIS_POINTS - fee_bps)
+                    fee = gross_used - net_used
+                pool_fee_amount += fee
+                remaining -= gross_used
+                consumed = net_used
+            else:
+                consumed = min(remaining, bin_state.input_capacity)
+                remaining -= consumed
             if first_price is None:
                 first_price = bin_state.price_numerator / bin_state.price_denominator
-            consumed = min(remaining, bin_state.input_capacity)
+            if not per_bin_fees:
+                consumed = min(consumed, bin_state.input_capacity)
             output = min(
                 bin_state.output_capacity,
                 consumed * bin_state.price_numerator // bin_state.price_denominator,
@@ -728,7 +916,6 @@ class BinLiquidityQuoteAdapter:
             if output <= 0:
                 continue
             output_before_fee += output
-            remaining -= consumed
         if remaining or output_before_fee <= 0 or first_price is None:
             raise ValueError("DLMM bin state has insufficient executable liquidity")
         output_token = pool.other_token(token_in)

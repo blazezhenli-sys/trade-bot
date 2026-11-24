@@ -12,6 +12,8 @@ from quant_research.dex import (
     DexPoolRegistry,
     DexProtocol,
     LiquidityBin,
+    MeteoraRustQuoteAdapter,
+    MeteoraSdkQuoteState,
     PoolFeeTier,
     PoolKind,
     PoolMarket,
@@ -25,6 +27,7 @@ from quant_research.dex import (
     SwapRoute,
     TokenTransferFeeConfig,
     TransferFeeSchedule,
+    UnsupportedPoolState,
     find_cycles,
     optimize_route,
 )
@@ -304,3 +307,68 @@ def test_dlmm_quote_consumes_multiple_on_chain_bins() -> None:
 
     assert quote.amount_out == 250
     assert quote.amount_in == 150
+
+
+def test_dlmm_quote_applies_each_bin_fee_and_reports_aggregate_fee() -> None:
+    pool = PoolMetadata(
+        "dlmm-fees", DexProtocol.METEORA, PoolKind.DLMM, USDC, TOKEN, None
+    )
+    state = PoolStateSnapshot(
+        100,
+        NOW,
+        BinLiquidityState(
+            (LiquidityBin(100, 100, 1, 1, 100), LiquidityBin(100, 100, 1, 1, 200)),
+            (LiquidityBin(100, 100, 1, 1, 100),),
+        ),
+    )
+
+    quote = BinLiquidityQuoteAdapter().quote_exact_in(pool, state, USDC.mint, 150)
+
+    assert quote.pool_fee_amount == 3
+    assert quote.amount_out == 147
+    assert quote.pool_fee_source == "meteora-dlmm-bin-state"
+
+
+def test_official_meteora_adapter_uses_sdk_output_and_fee_components() -> None:
+    array = bytearray(56 + 70 * 144)
+    array[56 + 16 : 56 + 32] = (1 << 64).to_bytes(16, "little")
+    state = PoolStateSnapshot(
+        100,
+        NOW,
+        MeteoraSdkQuoteState(
+            b"pair", ((100, 0, bytes(array)),), None, b"mint-x", b"mint-y",
+            "token-program", "token-2022", 7, 0,
+        ),
+    )
+    pool = PoolMetadata(
+        "sdk-dlmm", DexProtocol.METEORA, PoolKind.DLMM, USDC, TOKEN, None
+    )
+    calls = []
+
+    def quote(**kwargs):
+        calls.append(kwargs)
+        return {
+            "amount_out": 9_975,
+            "fee": 12,
+            "protocol_fee": 3,
+            "fee_on_input": True,
+        }
+
+    result = MeteoraRustQuoteAdapter(quote).quote_exact_in(pool, state, USDC.mint, 10_000)
+
+    assert result.amount_out == 9_975
+    assert result.output_transfer_fee == 24
+    assert result.pool_fee_amount == 12
+    assert result.protocol_fee_amount == 3
+    assert result.pool_fee_mint == USDC.mint
+    assert calls[0]["swap_for_y"] is True
+    stale_state = PoolStateSnapshot(
+        100,
+        NOW,
+        MeteoraSdkQuoteState(
+            b"pair", ((1, 0, bytes(array)),), None, b"mint-x", b"mint-y",
+            "token-program", "token-2022", 7, 0,
+        ),
+    )
+    with pytest.raises(UnsupportedPoolState, match="slot-mismatched"):
+        MeteoraRustQuoteAdapter(quote).quote_exact_in(pool, stale_state, USDC.mint, 10_000)
