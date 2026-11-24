@@ -569,9 +569,24 @@ class _DashboardState:
             }
         )
         dex_counts: dict[str, int] = defaultdict(int)
+        dex_fee_coverage: dict[str, dict[str, int]] = {}
         for market in markets:
             dex_counts[market.dex_id] += 1
+            coverage = dex_fee_coverage.setdefault(
+                market.dex_id,
+                {"pools": 0, "known": 0, "protocol_decoded": 0, "reported": 0, "unknown": 0},
+            )
+            coverage["pools"] += 1
+            if market.pool_fee_bps is not None:
+                coverage["known"] += 1
+                if market.pool_fee_source == "geckoterminal":
+                    coverage["reported"] += 1
+                elif market.pool_fee_source is not None:
+                    coverage["protocol_decoded"] += 1
+            else:
+                coverage["unknown"] += 1
         health["dexes"] = dict(dex_counts)
+        health["pool_fee_coverage_by_dex"] = dex_fee_coverage
         health["price_source"] = (
             "Solana account notifications + GeckoTerminal/DEX Screener quote metadata"
         )

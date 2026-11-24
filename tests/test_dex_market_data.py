@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import hashlib
+import json
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -36,6 +38,7 @@ from quant_research.dex_market_data import (
     DexScreenerClient,
     GeckoTerminalClient,
     GeckoTerminalRateLimitError,
+    OnchainPoolDiscovery,
     OnchainPoolState,
     SolanaDexMarketMonitor,
     SolanaProgramPoolDiscovery,
@@ -45,9 +48,12 @@ from quant_research.dex_market_data import (
     _concentrated_state_from_arrays,
     _decode_concentrated_tick_array,
     _decode_dbc_config,
+    _decode_launchlab_config,
     _decode_meteora_bin_array,
     _decode_onchain_pool,
+    _decode_pancakeswap_clmm_amm_config,
     _decode_raydium_clmm_fee_rate,
+    _decode_raydium_cpmm_fee_rate,
     normalize_dex_id,
 )
 from quant_research.solana_dex import (
@@ -856,22 +862,258 @@ def test_clmm_pool_decoders_include_verified_tick_and_fee_state() -> None:
     assert disabled is not None
     assert disabled.swaps_enabled is False
     raydium[389] = 0
-    raydium[390] = 7
-    raydium[1_100] = 1
-
-    decoded_pancake = _decode_onchain_pool("pancakeswap-clmm", bytes(raydium))
-    assert decoded_pancake is not None
-    assert decoded_pancake.tick_spacing == 8
-    assert decoded_pancake.dynamic_fee_active is False
-    assert decoded_pancake.fee_mode == 0
-    assert decoded_pancake.swaps_enabled is True
-    raydium[390] = 0
-    raydium[1_100] = 0
-
-    config_data = bytearray(51)
+    config_data = bytearray(117)
     config_data[:8] = _anchor_discriminator("AmmConfig")
     config_data[47:51] = (2_500).to_bytes(4, "little")
     assert _decode_raydium_clmm_fee_rate(bytes(config_data)) == 2_500
+
+
+def test_pancakeswap_fee_resolver_uses_mainnet_pool_and_config_fixtures() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    manifest = json.loads((fixture_dir / "pancakeswap_clmm_accounts.json").read_text())
+    pool_data = (fixture_dir / "pancakeswap_clmm_pool_state.bin").read_bytes()
+    config_data = (fixture_dir / "pancakeswap_clmm_amm_config.bin").read_bytes()
+
+    assert manifest["program_owner"] == SOLANA_DEX_PROGRAM_OWNERS["pancakeswap-clmm"]
+    assert len(pool_data) == manifest["pool_length"] == 1544
+    assert len(config_data) == manifest["config_length"] == 117
+    pool = _decode_onchain_pool("pancakeswap-clmm", pool_data)
+    config = _decode_pancakeswap_clmm_amm_config(config_data)
+
+    assert pool is not None
+    assert pool.fee_config_address == manifest["config_address"]
+    assert pool.tick_spacing == manifest["pool_tick_spacing"] == 10
+    assert config is not None
+    assert config.trade_fee_rate == manifest["config_trade_fee_rate"] == 100
+    assert config.tick_spacing == pool.tick_spacing
+
+    invalid_rate = bytearray(config_data)
+    invalid_rate[47:51] = (1_000_000).to_bytes(4, "little")
+    assert _decode_pancakeswap_clmm_amm_config(bytes(invalid_rate)) is None
+    invalid_config_layout = bytearray(config_data)
+    invalid_config_layout[0] ^= 1
+    assert _decode_pancakeswap_clmm_amm_config(bytes(invalid_config_layout)) is None
+    assert _decode_pancakeswap_clmm_amm_config(config_data[:-1]) is None
+    invalid_pool_layout = _decode_onchain_pool("pancakeswap-clmm", pool_data[:-1])
+    assert invalid_pool_layout is None
+
+
+def test_pancakeswap_config_account_refresh_requires_owner_layout_and_matching_pool() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    manifest = json.loads((fixture_dir / "pancakeswap_clmm_accounts.json").read_text())
+    config_data = (fixture_dir / "pancakeswap_clmm_amm_config.bin").read_bytes()
+    pool = _decode_onchain_pool(
+        "pancakeswap-clmm",
+        (fixture_dir / "pancakeswap_clmm_pool_state.bin").read_bytes(),
+    )
+    assert pool is not None
+    monitor = SolanaDexMarketMonitor()
+    monitor._pool_states[manifest["pool_address"]] = pool
+    monitor._apply_pool_state(
+        manifest["pool_address"],
+        replace(pool, fee_rate_numerator=100, pool_fee_bps=1.0),
+    )
+    shared_pool = "shared-pancakeswap-pool"
+    monitor._apply_pool_state(
+        shared_pool,
+        replace(pool, fee_rate_numerator=100, pool_fee_bps=1.0),
+    )
+    monitor._account_roles[manifest["config_address"]] = (
+        "clmm_fee_config",
+        manifest["config_address"],
+    )
+
+    def notify(raw: bytes, owner: str, slot: int) -> None:
+        asyncio.run(
+            monitor._account_update(
+                manifest["config_address"],
+                slot,
+                {"owner": owner, "data": [base64.b64encode(raw).decode(), "base64"]},
+            )
+        )
+
+    updated = bytearray(config_data)
+    updated[47:51] = (250).to_bytes(4, "little")
+    notify(bytes(updated), manifest["program_owner"], 10)
+    market = monitor.markets[f"solana:pancakeswap-clmm:{manifest['pool_address']}"]
+    assert market.pool_fee_bps == 2.5
+    assert market.pool_fee_source == "pancakeswap-clmm-amm-config"
+    shared_market = monitor.markets[f"solana:pancakeswap-clmm:{shared_pool}"]
+    assert shared_market.pool_fee_bps == 2.5
+
+    notify(bytes(updated), "wrong-owner", 11)
+    market = monitor.markets[f"solana:pancakeswap-clmm:{manifest['pool_address']}"]
+    assert monitor._pool_states[manifest["pool_address"]].pool_fee_bps is None
+    assert market.pool_fee_bps is None
+    assert market.pool_fee_source is None
+    assert monitor._pool_states[shared_pool].pool_fee_bps is None
+    assert monitor.markets[f"solana:pancakeswap-clmm:{shared_pool}"].pool_fee_bps is None
+
+    mismatched_spacing = bytearray(config_data)
+    mismatched_spacing[51:53] = (8).to_bytes(2, "little")
+    notify(bytes(mismatched_spacing), manifest["program_owner"], 12)
+    assert monitor._pool_states[manifest["pool_address"]].fee_rate_numerator is None
+
+
+def test_pancakeswap_pool_account_rejects_wrong_discriminator_and_length() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    fixture = (fixture_dir / "pancakeswap_clmm_pool_state.bin").read_bytes()
+    invalid_discriminator = bytearray(fixture)
+    invalid_discriminator[0] ^= 1
+    assert _decode_onchain_pool("pancakeswap-clmm", bytes(invalid_discriminator)) is None
+    assert _decode_onchain_pool("pancakeswap-clmm", fixture[:-1]) is None
+
+
+def _launchlab_config_fixture(curve_type: int, fee_rate: int) -> bytes:
+    config = bytearray(43)
+    config[:8] = _anchor_discriminator("LaunchpadConfig")
+    config[24] = curve_type
+    config[35:43] = fee_rate.to_bytes(8, "little")
+    return bytes(config)
+
+
+def _launchlab_pool_fixture(mint_a: bytes, mint_b: bytes, config: bytes) -> bytes:
+    pool = bytearray(373)
+    pool[:8] = _anchor_discriminator("LaunchpadPool")
+    pool[25] = 0
+    pool[26:28] = bytes((6, 9))
+    pool[45:53] = (1_000_000).to_bytes(8, "little")
+    pool[53:61] = (2_000_000).to_bytes(8, "little")
+    pool[61:69] = (500_000).to_bytes(8, "little")
+    pool[149:181] = config
+    pool[213:245] = mint_a
+    pool[245:277] = mint_b
+    return bytes(pool)
+
+
+def test_launchlab_supported_curve_configs_refresh_pool_fee_and_quote_rows() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    rate = 12_345
+    decoded_configs = [
+        _decode_launchlab_config(_launchlab_config_fixture(curve, rate)) for curve in (0, 1, 2)
+    ]
+    assert decoded_configs == [
+        (0, rate),
+        (1, rate),
+        (2, rate),
+    ]
+    assert _decode_launchlab_config(_launchlab_config_fixture(3, rate)) is None
+    assert _decode_launchlab_config(_launchlab_config_fixture(1, 1_000_000)) is None
+
+    for curve_type in (0, 1, 2):
+        monitor = SolanaDexMarketMonitor()
+        pool_address = f"launchlab-{curve_type}"
+        config_bytes = bytes([30 + curve_type]) * 32
+        config_address = _base58_encode(config_bytes)
+        mint_a = _base58_encode(bytes([40 + curve_type]) * 32)
+        mint_b = _base58_encode(bytes([50 + curve_type]) * 32)
+        pool_fixture = _launchlab_pool_fixture(
+            _base58_decode(mint_a), _base58_decode(mint_b), config_bytes
+        )
+        decoded_pool = _decode_onchain_pool("raydium-launchlab", pool_fixture)
+        assert decoded_pool is not None
+        assert decoded_pool.curve_config == config_address
+        market_id = f"solana:raydium-launchlab:{pool_address}"
+        monitor.markets[market_id] = DexMarketSnapshot(
+            market_id,
+            "solana",
+            "raydium-launchlab",
+            pool_address,
+            mint_a,
+            mint_b,
+            "BASE",
+            "QUOTE",
+            1.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "fixture",
+        )
+        monitor.markets[f"solana:other:{pool_address}"] = DexMarketSnapshot(
+            f"solana:other:{pool_address}",
+            "solana",
+            "other",
+            f"other-{pool_address}",
+            mint_a,
+            f"other-quote-{curve_type}",
+            "BASE",
+            "QUOTE",
+            1.0,
+            1.0,
+            1.0,
+            5_000.0,
+            1_000.0,
+            1,
+            1,
+            None,
+            None,
+            now,
+            "fixture",
+        )
+        state = decoded_pool
+        monitor._launchlab_config_fees[config_address] = (curve_type, rate)
+        monitor._pool_states[pool_address] = state
+        monitor._apply_pool_state(pool_address, state)
+
+        row = monitor.markets[market_id]
+        assert row.pool_fee_bps == rate / 100
+        assert row.pool_fee_source == "launchlab-config-account"
+        pool_markets = monitor._executable_pool_markets(now)
+        launchlab_market = next(
+            pool for pool in pool_markets if pool.metadata.address == pool_address
+        )
+        assert launchlab_market.metadata.fee_bps == round(rate / 100)
+        assert launchlab_market.metadata.metadata["fee_source"] == "launchlab-config-account"
+
+        monitor._refresh_account_descriptors()
+        assert monitor._account_descriptors[config_address] == "base64"
+        assert monitor._account_roles[config_address] == ("launchlab_config", config_address)
+        asyncio.run(
+            monitor._account_update(
+                config_address,
+                200,
+                {
+                    "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-launchlab"],
+                    "data": [
+                        base64.b64encode(
+                            _launchlab_config_fixture(curve_type, rate + 100)
+                        ).decode(),
+                        "base64",
+                    ],
+                },
+            )
+        )
+        assert monitor._pool_states[pool_address].curve_fee_rate == rate + 100
+        assert monitor.markets[market_id].pool_fee_bps == (rate + 100) / 100
+
+        # A subsequent pool update with no config fields keeps the last known config fee.
+        monitor._apply_pool_state(pool_address, state, 201)
+        assert monitor._pool_states[pool_address].curve_fee_rate == rate + 100
+
+        asyncio.run(
+            monitor._account_update(
+                config_address,
+                202,
+                {
+                    "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-launchlab"],
+                    "data": [
+                        base64.b64encode(_launchlab_config_fixture(3, rate)).decode(),
+                        "base64",
+                    ],
+                },
+            )
+        )
+        assert monitor._pool_states[pool_address].curve_fee_rate is None
+        assert monitor.markets[market_id].pool_fee_bps is None
+        assert pool_address not in {
+            pool.metadata.address for pool in monitor._executable_pool_markets(now)
+        }
 
 
 def test_ray_clmm_and_pancakeswap_tick_array_layouts_decode_initialized_ticks() -> None:
@@ -1472,7 +1714,7 @@ def test_meteora_damm_v2_compounding_quote_handles_both_directions_and_fee_round
     assert scheduled.pool_fee_amount < a_to_b.pool_fee_amount
 
 
-def test_meteora_dbc_decodes_pool_and_flat_fee_config_only() -> None:
+def test_meteora_dbc_decodes_pool_and_active_fee_config() -> None:
     base_mint = bytes(range(1, 33))
     config_key = bytes(range(33, 65))
     virtual_pool = bytearray(424)
@@ -1505,9 +1747,9 @@ def test_meteora_dbc_decodes_pool_and_flat_fee_config_only() -> None:
     assert decoded_config is not None
     assert decoded_config.quote_mint == _base58_encode(quote_mint)
     assert len(decoded_config.curve) == 2
-    config[112:120] = (10).to_bytes(8, "little")
-    config[120:128] = (100).to_bytes(8, "little")
-    config[128:130] = (3).to_bytes(2, "little")
+    config[112:114] = (3).to_bytes(2, "little")
+    config[114:122] = (10).to_bytes(8, "little")
+    config[122:130] = (100).to_bytes(8, "little")
     config[130] = 0
     scheduled_config = _decode_dbc_config(bytes(config))
     assert scheduled_config is not None
@@ -1525,6 +1767,83 @@ def test_meteora_dbc_decodes_pool_and_flat_fee_config_only() -> None:
     config[234] = 1
     config[152:154] = b"\x00\x00"
     assert _decode_dbc_config(bytes(config)) is None
+
+
+def test_meteora_dbc_decodes_known_mainnet_pool_and_config_fixtures() -> None:
+    # Captured from ANT / ANT pool 7WxV5Ujc7rz4ftX5pqavXPqhTQ5VqMJW8AnYh3pSFkP9
+    # and its PoolConfig on Solana mainnet on 2026-11-24.
+    fixture_dir = Path(__file__).parent / "fixtures"
+    pool_raw = (fixture_dir / "meteora_dbc_virtual_pool.bin").read_bytes()
+    config_raw = (fixture_dir / "meteora_dbc_pool_config.bin").read_bytes()
+    pool = _decode_onchain_pool("meteora-dbc", pool_raw)
+    config = _decode_dbc_config(config_raw)
+
+    assert pool is not None
+    assert pool.config_address == "3TVrMyu2gKge4UUWV7QBSQZi8etYWoEK2S8AutmQgWkr"
+    assert config is not None
+    assert config.quote_mint == "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe"
+    assert config.fee_numerator == 30_000_000
+    assert config.fee_mode == 0
+
+
+def test_meteora_dbc_market_fee_tracks_live_pool_slot_and_config_schedule() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    pool_address = "7WxV5Ujc7rz4ftX5pqavXPqhTQ5VqMJW8AnYh3pSFkP9"
+    pool = _decode_onchain_pool(
+        "meteora-dbc", (fixture_dir / "meteora_dbc_virtual_pool.bin").read_bytes()
+    )
+    assert pool is not None
+    config_raw = bytearray((fixture_dir / "meteora_dbc_pool_config.bin").read_bytes())
+    config_raw[112:114] = (3).to_bytes(2, "little")
+    config_raw[114:122] = (10).to_bytes(8, "little")
+    config_raw[122:130] = (5_000_000).to_bytes(8, "little")
+    config_raw[130] = 0
+    config_raw[136] = 1
+    config_raw[144:148] = (500_000).to_bytes(4, "little")
+    config_raw[148:152] = (1_000_000).to_bytes(4, "little")
+    config_raw[152:154] = (10).to_bytes(2, "little")
+    config_raw[234] = 0
+    config = _decode_dbc_config(bytes(config_raw))
+    assert config is not None
+
+    monitor = SolanaDexMarketMonitor()
+    monitor._dbc_configs[pool.config_address] = config
+    monitor._apply_pool_state(
+        pool_address,
+        replace(pool, dbc_activation_point=0, dbc_volatility_accumulator=100),
+        slot=1,
+    )
+    first = monitor.markets[f"solana:meteora-dbc:{pool_address}"]
+    assert first.pool_fee_bps == pytest.approx(300.0001)
+    assert first.pool_fee_source == "meteora-dbc-active-config"
+    assert monitor._pool_states[pool_address].pool_fee_numerator == 30_000_010
+
+    monitor._apply_pool_state(
+        pool_address,
+        replace(pool, dbc_activation_point=0, dbc_volatility_accumulator=200),
+        slot=21,
+    )
+    updated = monitor.markets[f"solana:meteora-dbc:{pool_address}"]
+    assert updated.pool_fee_bps == pytest.approx(200.0004)
+    assert updated.pool_fee_source == "meteora-dbc-active-config"
+    assert monitor._pool_states[pool_address].pool_fee_numerator == 20_000_040
+
+    invalid_config = bytearray(config_raw)
+    invalid_config[130] = 9
+    monitor._account_roles[pool.config_address] = ("dbc_config", pool_address)
+    asyncio.run(
+        monitor._account_update(
+            pool.config_address,
+            22,
+            {
+                "owner": SOLANA_DEX_PROGRAM_OWNERS["meteora-dbc"],
+                "data": [base64.b64encode(invalid_config).decode(), "base64"],
+            },
+        )
+    )
+    invalidated = monitor.markets[f"solana:meteora-dbc:{pool_address}"]
+    assert invalidated.pool_fee_bps is None
+    assert invalidated.pool_fee_source is None
 
 
 def test_meteora_dbc_quote_walks_curve_in_both_directions() -> None:
@@ -1865,3 +2184,191 @@ def test_token_account_raw_amount_parser_preserves_integer_precision() -> None:
     )
 
     assert parsed == amount
+
+
+def test_raydium_cpmm_and_clmm_config_fixtures_provide_live_fee_fallbacks() -> None:
+    pool_address = "raydium-cpmm-pool"
+    config_address = _base58_encode(bytes([5]) * 32)
+    pool_data = bytearray(333)
+    pool_data[:8] = _anchor_discriminator("PoolState")
+    pool_data[8:40] = _base58_decode(config_address)
+    pool_data[72:104] = bytes([1]) * 32
+    pool_data[104:136] = bytes([2]) * 32
+    pool_data[168:200] = bytes([3]) * 32
+    pool_data[200:232] = bytes([4]) * 32
+    pool_data[331:333] = bytes((6, 9))
+    state = _decode_onchain_pool("raydium-cpmm", bytes(pool_data))
+
+    assert state is not None
+    assert state.fee_config_address == config_address
+    assert ONCHAIN_DISCOVERY_SLICES["raydium-cpmm"] == (8, 325, 333)
+
+    cpmm_config = bytearray(236)
+    cpmm_config[:8] = _anchor_discriminator("AmmConfig")
+    cpmm_config[12:20] = (2_500).to_bytes(8, "little")
+    assert _decode_raydium_cpmm_fee_rate(bytes(cpmm_config)) == 2_500
+    assert _decode_raydium_cpmm_fee_rate(bytes(cpmm_config[:235])) is None
+
+    clmm_config = bytearray(117)
+    clmm_config[:8] = _anchor_discriminator("AmmConfig")
+    clmm_config[47:51] = (1_250).to_bytes(4, "little")
+    assert _decode_raydium_clmm_fee_rate(bytes(clmm_config)) == 1_250
+    assert _decode_raydium_clmm_fee_rate(bytes(clmm_config[:116])) is None
+
+    market = DexMarketSnapshot(
+        f"solana:raydium-cpmm:{pool_address}",
+        "solana",
+        "raydium-cpmm",
+        pool_address,
+        state.mint_a,
+        state.mint_b,
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+    monitor = SolanaDexMarketMonitor()
+    monitor.markets[market.market_id] = market
+    monitor._pool_states[pool_address] = state
+    monitor._onchain_candidates[pool_address] = state
+    monitor._refresh_account_descriptors()
+    assert monitor._account_roles[pool_address] == ("pool_state", pool_address)
+    assert monitor._account_roles[config_address] == ("clmm_fee_config", config_address)
+
+    notification = {
+        "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"],
+        "data": [base64.b64encode(cpmm_config).decode(), "base64"],
+    }
+    asyncio.run(monitor._account_update(config_address, 100, notification))
+    assert monitor.markets[market.market_id].pool_fee_bps == 25.0
+    assert monitor.markets[market.market_id].pool_fee_source == "raydium-cpmm-amm-config"
+
+    wrong_owner = dict(notification, owner=SOLANA_DEX_PROGRAM_OWNERS["raydium-clmm"])
+    asyncio.run(monitor._account_update(config_address, 101, wrong_owner))
+    assert monitor.markets[market.market_id].pool_fee_bps == 25.0
+
+    clmm_pool = "raydium-clmm-pool"
+    clmm_market = DexMarketSnapshot(
+        f"solana:raydium-clmm:{clmm_pool}",
+        "solana",
+        "raydium-clmm",
+        clmm_pool,
+        "clmm-base",
+        "clmm-quote",
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+    clmm_config_address = "raydium-clmm-config"
+    monitor.markets[clmm_market.market_id] = clmm_market
+    monitor._pool_states[clmm_pool] = OnchainPoolState(
+        "raydium-clmm",
+        "clmm-base",
+        "clmm-quote",
+        fee_config_address=clmm_config_address,
+        dynamic_fee_active=False,
+    )
+    monitor._account_roles[clmm_config_address] = (
+        "clmm_fee_config",
+        clmm_config_address,
+    )
+    asyncio.run(
+        monitor._account_update(
+            clmm_config_address,
+            102,
+            {
+                "owner": SOLANA_DEX_PROGRAM_OWNERS["raydium-clmm"],
+                "data": [base64.b64encode(clmm_config).decode(), "base64"],
+            },
+        )
+    )
+    assert monitor.markets[clmm_market.market_id].pool_fee_bps == 12.5
+
+
+def test_raydium_cpmm_discovery_resolves_fee_from_owned_config_account() -> None:
+    pool_address = "raydium-cpmm-discovery-pool"
+    config_address = _base58_encode(bytes([8]) * 32)
+    pool_data = bytearray(333)
+    pool_data[:8] = _anchor_discriminator("PoolState")
+    pool_data[8:40] = _base58_decode(config_address)
+    pool_data[72:104] = bytes([1]) * 32
+    pool_data[104:136] = bytes([2]) * 32
+    pool_data[168:200] = bytes([3]) * 32
+    pool_data[200:232] = bytes([4]) * 32
+    state = _decode_onchain_pool("raydium-cpmm", bytes(pool_data))
+    assert state is not None
+    config_data = bytearray(236)
+    config_data[:8] = _anchor_discriminator("AmmConfig")
+    config_data[12:20] = (3_500).to_bytes(8, "little")
+
+    class FakeDiscovery:
+        rpc_url = "https://example.invalid"
+        rpc_requests = 0
+        rpc_failures = 0
+        last_multiple_accounts_slot = 100
+        last_account_slots = {config_address: 100}
+
+        def discover(self):
+            return (OnchainPoolDiscovery("raydium-cpmm", pool_address, state),)
+
+        def get_multiple_accounts(self, addresses):
+            if config_address not in addresses:
+                return {}
+            return {
+                config_address: SolanaAccount(
+                    config_address,
+                    SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"],
+                    bytes(config_data),
+                    1,
+                )
+            }
+
+    market = DexMarketSnapshot(
+        f"solana:raydium-cpmm:{pool_address}",
+        "solana",
+        "raydium-cpmm",
+        pool_address,
+        state.mint_a,
+        state.mint_b,
+        "BASE",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        1000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        pd.Timestamp.now(tz="UTC"),
+        "geckoterminal",
+    )
+    monitor = SolanaDexMarketMonitor(onchain_discovery=FakeDiscovery())
+    monitor._protocol_fee_rpc.current_epoch = lambda: 1
+    monitor.markets[market.market_id] = market
+
+    monitor._discover_onchain()
+
+    assert monitor._pool_states[pool_address].fee_rate_numerator == 3_500
+    assert monitor._pool_states[pool_address].pool_fee_bps == 35.0
+    assert monitor.markets[market.market_id].pool_fee_bps == 35.0
