@@ -22,6 +22,7 @@ class DexProtocol(str, Enum):
     METEORA = "meteora"
     ORCA = "orca"
     PUMPSWAP = "pumpswap"
+    PUMP_FUN = "pump-fun"
 
 
 class PoolKind(str, Enum):
@@ -203,6 +204,105 @@ class ConstantProductState:
     def __post_init__(self) -> None:
         if self.reserve_a <= 0 or self.reserve_b <= 0:
             raise ValueError("constant-product reserves must be positive")
+
+
+@dataclass(frozen=True)
+class BondingCurveState:
+    """Pump-style curve reserves and remaining real token inventory."""
+
+    virtual_token_reserves: int
+    virtual_quote_reserves: int
+    real_token_reserves: int
+    complete: bool = False
+    add_real_reserve: bool = False
+
+    def __post_init__(self) -> None:
+        if min(self.virtual_token_reserves, self.virtual_quote_reserves) <= 0:
+            raise ValueError("bonding-curve virtual reserves must be positive")
+        if self.real_token_reserves < 0:
+            raise ValueError("bonding-curve real token reserve cannot be negative")
+
+
+class BondingCurveQuoteAdapter:
+    """Exact-input constant-product quote for verified Pump bonding curves."""
+
+    def quote_exact_in(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str, amount_in: int
+    ) -> SwapQuote:
+        if amount_in <= 0 or token_in not in pool.mints:
+            raise ValueError("invalid bonding-curve swap input")
+        curve = state.state
+        if not isinstance(curve, BondingCurveState) or curve.complete:
+            raise UnsupportedPoolState(f"curve {pool.address} is unavailable or graduated")
+        components = (pool.metadata or {}).get("fee_components_bps")
+        if not isinstance(components, Mapping) or not components:
+            raise UnsupportedPoolState(f"bonding-curve fee schedule is unknown for {pool.address}")
+        rates = tuple(int(rate) for rate in components.values())
+        denominator = int((pool.metadata or {}).get("fee_denominator", BASIS_POINTS))
+        if denominator <= 0 or any(rate < 0 for rate in rates) or sum(rates) >= denominator:
+            raise UnsupportedPoolState(f"bonding-curve fee schedule is invalid for {pool.address}")
+        token_in_base = token_in == pool.token_a.mint
+        token_in_obj = pool.token(token_in)
+        token_out = pool.other_token(token_in)
+        transfer_in, transfer_in_bps, transfer_in_source = token_in_obj.transfer_fee_for(amount_in)
+        net = amount_in - transfer_in
+        vt = curve.virtual_token_reserves + (
+            curve.real_token_reserves if curve.add_real_reserve else 0
+        )
+        vq = curve.virtual_quote_reserves
+        if token_in_base:
+            # Selling curve tokens: fee is withheld from the quote proceeds.
+            gross_quote = vq * net // (vt + net)
+            fee = sum(_ceil_div(gross_quote * rate, denominator) for rate in rates if rate)
+            out_before_transfer = gross_quote - fee
+            effective = net
+            impact_spot_in, impact_spot_out = vt, vq
+        else:
+            # Buying: quote input includes the fee, so solve for net curve input.
+            fee = sum(_ceil_div(net * rate, denominator) for rate in rates if rate)
+            effective = net - fee
+            if effective <= 0:
+                raise ValueError("input is consumed by transfer and curve fees")
+            out_before_transfer = vt * effective // (vq + effective)
+            if out_before_transfer > curve.real_token_reserves:
+                raise UnsupportedPoolState("requested buy exceeds remaining curve inventory")
+            impact_spot_in, impact_spot_out = vq, vt
+        if out_before_transfer <= 0:
+            raise ValueError("curve output rounds to zero")
+        transfer_out, transfer_out_bps, transfer_out_source = token_out.transfer_fee_for(
+            out_before_transfer
+        )
+        amount_out = out_before_transfer - transfer_out
+        spot = impact_spot_out / impact_spot_in
+        execution = out_before_transfer / effective
+        impact = max(0.0, (1.0 - execution / spot) * BASIS_POINTS)
+        return SwapQuote(
+            pool.address,
+            pool.protocol,
+            pool.kind,
+            token_in,
+            token_out.mint,
+            amount_in,
+            amount_out,
+            out_before_transfer,
+            fee,
+            transfer_in,
+            transfer_out,
+            impact,
+            state.slot,
+            (sum(rates) * BASIS_POINTS // denominator),
+            str((pool.metadata or {}).get("fee_source") or "verified-config"),
+            transfer_in_bps,
+            transfer_out_bps,
+            transfer_in_source,
+            transfer_out_source,
+            state.observed_at,
+            token_out.mint,
+            tuple(
+                (str(name), int(rate) * BASIS_POINTS // denominator)
+                for name, rate in components.items()
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -457,15 +557,29 @@ class MeteoraRustQuoteAdapter:
         execution_input = amount_in - input_transfer_fee - (fee if fee_on_input else 0)
         execution_price = amount_before_transfer / max(1, execution_input)
         impact = (
-            max(0.0, (1.0 - execution_price / active_price) * BASIS_POINTS)
-            if active_price
-            else 0.0
+            max(0.0, (1.0 - execution_price / active_price) * BASIS_POINTS) if active_price else 0.0
         )
         return SwapQuote(
-            pool.address, pool.protocol, pool.kind, token_in, output_token.mint,
-            amount_in, amount_out, amount_before_transfer, fee, input_transfer_fee,
-            output_transfer_fee, impact, state.slot, None, "meteora-sdk", input_transfer_bps,
-            output_transfer_bps, input_transfer_source, output_transfer_source, state.observed_at,
+            pool.address,
+            pool.protocol,
+            pool.kind,
+            token_in,
+            output_token.mint,
+            amount_in,
+            amount_out,
+            amount_before_transfer,
+            fee,
+            input_transfer_fee,
+            output_transfer_fee,
+            impact,
+            state.slot,
+            None,
+            "meteora-sdk",
+            input_transfer_bps,
+            output_transfer_bps,
+            input_transfer_source,
+            output_transfer_source,
+            state.observed_at,
             pool_fee_mint=token_in if fee_on_input else output_token.mint,
             protocol_fee_amount=int(result.get("protocol_fee", 0)),
         )

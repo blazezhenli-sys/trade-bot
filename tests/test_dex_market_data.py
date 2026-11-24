@@ -745,6 +745,25 @@ def test_native_pool_decoders_extract_protocol_state_fields() -> None:
     assert decoded.virtual_quote_reserves == 10
     assert decoded.curve_quote_mint == WRAPPED_SOL_MINT
 
+    launchlab = bytearray(373)
+    launchlab[:8] = _anchor_discriminator("LaunchpadPool")
+    launchlab[25] = 0  # active curve
+    launchlab[26:28] = bytes((6, 9))
+    launchlab[45:53] = (1_000).to_bytes(8, "little")
+    launchlab[53:61] = (2_000).to_bytes(8, "little")
+    launchlab[61:69] = (500).to_bytes(8, "little")
+    launchlab[149:181] = bytes(range(129, 161))
+    launchlab[213:245] = mint_a
+    launchlab[245:277] = mint_b
+    launchlab[277:309] = vault_a
+    launchlab[309:341] = vault_b
+    decoded_launchlab = _decode_onchain_pool("raydium-launchlab", bytes(launchlab))
+    assert decoded_launchlab is not None
+    assert decoded_launchlab.mint_a == _base58_encode(mint_a)
+    assert decoded_launchlab.curve_config == _base58_encode(bytes(range(129, 161)))
+    assert decoded_launchlab.virtual_token_reserves == 1_000
+    assert decoded_launchlab.real_token_reserves == 500
+
 
 def test_meteora_dlmm_fee_uses_live_volatility_state_and_time_decay() -> None:
     data = bytearray(216)
@@ -805,17 +824,20 @@ def test_meteora_bin_array_decoder_checks_owner_pair_and_decodes_inventory() -> 
     data[first_bin + 16 : first_bin + 32] = (1 << 64).to_bytes(16, "little")
 
     decoded = _decode_meteora_bin_array(
-        bytes(data), owner=SOLANA_DEX_PROGRAM_OWNERS["meteora-dlmm"],
-        expected_pool=pool, slot=50,
+        bytes(data),
+        owner=SOLANA_DEX_PROGRAM_OWNERS["meteora-dlmm"],
+        expected_pool=pool,
+        slot=50,
     )
 
     assert decoded is not None
     assert decoded.index == 2
     assert decoded.slot == 50
     assert decoded.bins == ((140, 123, 456, 1 << 64),)
-    assert _decode_meteora_bin_array(
-        bytes(data), owner="wrong-owner", expected_pool=pool, slot=50
-    ) is None
+    assert (
+        _decode_meteora_bin_array(bytes(data), owner="wrong-owner", expected_pool=pool, slot=50)
+        is None
+    )
 
 
 def test_native_spot_price_converts_raw_units_using_mint_decimals() -> None:
