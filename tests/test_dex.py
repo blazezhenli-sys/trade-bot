@@ -2,6 +2,8 @@ import pandas as pd
 import pytest
 
 from quant_research.dex import (
+    BondingCurveQuoteAdapter,
+    BondingCurveState,
     BinLiquidityQuoteAdapter,
     BinLiquidityState,
     ConcentratedLiquidityQuoteAdapter,
@@ -304,3 +306,35 @@ def test_dlmm_quote_consumes_multiple_on_chain_bins() -> None:
 
     assert quote.amount_out == 250
     assert quote.amount_in == 150
+def test_bonding_curve_quote_both_directions_and_inventory_limit() -> None:
+    metadata = PoolMetadata(
+        "curve", DexProtocol.PUMP_FUN, PoolKind.CPMM,
+        SolanaToken("base", 0), SolanaToken("quote", 0), 125,
+        metadata={"fee_source": "fixture", "fee_components_bps": {"protocol": 100, "creator": 25}},
+    )
+    snapshot = PoolStateSnapshot(9, NOW, BondingCurveState(1_000_000, 1_000_000, 100_000))
+    adapter = BondingCurveQuoteAdapter()
+    buy = adapter.quote_exact_in(metadata, snapshot, "quote", 10_000)
+    sell = adapter.quote_exact_in(metadata, snapshot, "base", 10_000)
+    assert 0 < buy.amount_out < 10_000
+    assert 0 < sell.amount_out < 10_000
+    assert buy.pool_fee_mint == "base"
+    assert sell.pool_fee_mint == "quote"
+    exhausted = PoolStateSnapshot(9, NOW, BondingCurveState(1_000_000, 1_000_000, 1))
+    with pytest.raises(ValueError, match="remaining curve inventory"):
+        adapter.quote_exact_in(metadata, exhausted, "quote", 1_000_000)
+
+
+def test_launchlab_quote_uses_config_fee_denominator_and_real_reserve() -> None:
+    metadata = PoolMetadata(
+        "launchlab", DexProtocol.RAYDIUM, PoolKind.CPMM,
+        SolanaToken("base", 0), SolanaToken("quote", 0), 100,
+        metadata={"fee_source": "launchlab-config-account", "fee_denominator": 1_000_000,
+                  "fee_components_bps": {"trade": 10_000}},
+    )
+    state = PoolStateSnapshot(11, NOW,
+        BondingCurveState(1_000_000, 1_000_000, 500_000, add_real_reserve=True))
+    quote = BondingCurveQuoteAdapter().quote_exact_in(metadata, state, "quote", 10_000)
+    assert quote.amount_out == 14_704
+    assert quote.pool_fee_bps == 100
+    assert quote.pool_fee_source == "launchlab-config-account"
