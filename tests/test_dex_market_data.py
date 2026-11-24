@@ -20,6 +20,7 @@ from quant_research.dex_market_data import (
     OnchainPoolState,
     SolanaDexMarketMonitor,
     _anchor_discriminator,
+    _byreal_array_ticks,
     _base58_encode,
     _decode_onchain_pool,
     normalize_dex_id,
@@ -760,6 +761,37 @@ def test_native_pool_decoders_extract_protocol_state_fields() -> None:
     assert decoded_launchlab.curve_config == _base58_encode(bytes(range(129, 161)))
     assert decoded_launchlab.virtual_token_reserves == 1_000
     assert decoded_launchlab.real_token_reserves == 500
+
+    byreal = bytearray(2413)
+    byreal[:8] = _anchor_discriminator("PoolState")
+    byreal[9:41] = bytes(range(1, 33))  # amm config
+    byreal[73:105] = mint_a
+    byreal[105:137] = mint_b
+    byreal[137:169] = vault_a
+    byreal[169:201] = vault_b
+    byreal[233:235] = bytes((6, 9))
+    byreal[235:237] = (10).to_bytes(2, "little")
+    byreal[237:253] = (1_000_000).to_bytes(16, "little")
+    byreal[253:269] = (1 << 64).to_bytes(16, "little")
+    byreal[269:273] = (0).to_bytes(4, "little", signed=True)
+    byreal[421] = 0
+    byreal[425:429] = (2500).to_bytes(4, "little")
+    byreal[2412] = 0  # no decay or dynamic fee
+    decoded_byreal = _decode_onchain_pool("byreal", bytes(byreal))
+    assert decoded_byreal is not None
+    assert decoded_byreal.fee_config == _base58_encode(bytes(range(1, 33)))
+    assert decoded_byreal.sqrt_price_x64 == 1 << 64
+    assert decoded_byreal.pool_trade_fee_rate == 2500
+    assert decoded_byreal.decay_fee_flag == 0
+
+    tick_array = bytearray(10_240)
+    tick_array[:8] = _anchor_discriminator("TickArrayState")
+    tick_array[40:44] = (-600).to_bytes(4, "little", signed=True)
+    tick_array[44:48] = (-600).to_bytes(4, "little", signed=True)
+    tick_array[48:64] = (-123).to_bytes(16, "little", signed=True)
+    tick_array[64:80] = (456).to_bytes(16, "little")
+    parsed_array = _byreal_array_ticks(bytes(tick_array))
+    assert parsed_array == (-600, ((-600, -123),))
 
 
 def test_meteora_dlmm_fee_uses_live_volatility_state_and_time_decay() -> None:

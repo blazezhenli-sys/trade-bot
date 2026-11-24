@@ -23,6 +23,7 @@ class DexProtocol(str, Enum):
     ORCA = "orca"
     PUMPSWAP = "pumpswap"
     PUMP_FUN = "pump-fun"
+    BYREAL = "byreal"
 
 
 class PoolKind(str, Enum):
