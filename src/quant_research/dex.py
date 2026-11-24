@@ -277,10 +277,9 @@ class ConstantProductState:
 class MeteoraDammV2CompoundingState:
     """Verified DAMM v2 compounding-pool reserves and fee for one quote point.
 
-    DAMM v2 compounding pools use the constant-product liquidity handler. Fee
-    resolution is deliberately done by the account decoder for the quote's
-    current slot/time; unknown scheduler or dynamic-fee state must not be
-    represented by this state.
+    DAMM v2 compounding pools use the constant-product liquidity handler. The
+    state carries the live fee inputs needed to resolve the schedule and
+    dynamic component for each quote; incomplete inputs must remain unquotable.
     """
 
     reserve_a: int
@@ -301,6 +300,11 @@ class MeteoraDammV2CompoundingState:
     fee_period_frequency: int = 0
     fee_number_of_periods: int = 0
     fee_reduction_factor: int = 0
+    sqrt_price_step_bps: int = 0
+    scheduler_expiration_duration: int = 0
+    init_sqrt_price_x64: int = 0
+    current_sqrt_price_x64: int = 0
+    current_slot: int | None = None
 
     def __post_init__(self) -> None:
         if self.reserve_a <= 0 or self.reserve_b <= 0:
@@ -848,42 +852,12 @@ class MeteoraDammV2QuoteAdapter:
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
 
         s = state.state
-        fee_numerator = s.fee_numerator
-        if s.base_fee_mode in (0, 1) and s.fee_period_frequency:
-            current_point = (
-                int((_utc(now) if now is not None else state.observed_at).timestamp())
-                if s.activation_type == 1
-                else state.slot
-            )
-            elapsed = max(0, current_point - s.activation_point)
-            period = min(s.fee_number_of_periods, elapsed // s.fee_period_frequency)
-            if s.base_fee_mode == 0:
-                fee_numerator = max(0, fee_numerator - period * s.fee_reduction_factor)
-            else:
-                q64 = 1 << 64
-                factor = q64 - s.fee_reduction_factor * q64 // 10_000
-                result = q64
-                exponent = int(period)
-                while exponent:
-                    if exponent & 1:
-                        result = result * factor >> 64
-                    factor = factor * factor >> 64
-                    exponent >>= 1
-                fee_numerator = fee_numerator * result >> 64
-        if s.variable_fee_control:
-            volatility = min(
-                s.volatility_accumulator,
-                s.max_volatility_accumulator or s.volatility_accumulator,
-            )
-            volatility_step = volatility * s.bin_step
-            fee_numerator = min(
-                s.maximum_fee_numerator,
-                fee_numerator
-                + _ceil_div(
-                    volatility_step * volatility_step * s.variable_fee_control,
-                    100_000_000_000,
-                ),
-            )
+        current_point = (
+            int((_utc(now) if now is not None else state.observed_at).timestamp())
+            if s.activation_type == 1
+            else (s.current_slot if s.current_slot is not None else state.slot)
+        )
+        fee_numerator = meteora_damm_v2_fee_numerator(s, current_point)
         token_a_to_b = token_in == pool.token_a.mint
         reserve_in, reserve_out = (
             (s.reserve_a, s.reserve_b) if token_a_to_b else (s.reserve_b, s.reserve_a)
@@ -935,6 +909,100 @@ class MeteoraDammV2QuoteAdapter:
                 ("claiming", claiming_bps),
             ),
         )
+
+
+def meteora_damm_v2_fee_numerator(
+    state: MeteoraDammV2CompoundingState, current_point: int | None
+) -> int:
+    """Resolve DAMM v2 base, dynamic, and version-capped fees from live state."""
+
+    fee_numerator = state.fee_numerator
+    if state.base_fee_mode in (0, 1):
+        if state.fee_period_frequency <= 0 or state.fee_number_of_periods <= 0:
+            raise UnsupportedPoolState("DAMM v2 time scheduler parameters are unavailable")
+        if current_point is None:
+            raise UnsupportedPoolState("DAMM v2 current slot is unavailable")
+        period = (
+            state.fee_number_of_periods
+            if current_point < state.activation_point
+            else min(
+                state.fee_number_of_periods,
+                (current_point - state.activation_point) // state.fee_period_frequency,
+            )
+        )
+        if state.base_fee_mode == 0:
+            if state.fee_reduction_factor * state.fee_number_of_periods > state.fee_numerator:
+                raise UnsupportedPoolState("DAMM v2 linear time scheduler underflows its fee")
+            fee_numerator = state.fee_numerator - period * state.fee_reduction_factor
+        else:
+            if not 0 <= state.fee_reduction_factor < 10_000:
+                raise UnsupportedPoolState("DAMM v2 exponential time scheduler is invalid")
+            q64 = 1 << 64
+            factor = q64 - state.fee_reduction_factor * q64 // 10_000
+            result = q64
+            exponent = int(period)
+            while exponent:
+                if exponent & 1:
+                    result = result * factor >> 64
+                factor = factor * factor >> 64
+                exponent >>= 1
+            fee_numerator = state.fee_numerator * result >> 64
+        fee_numerator = max(0, fee_numerator)
+    elif state.base_fee_mode in (3, 4):
+        if (
+            current_point is None
+            or state.sqrt_price_step_bps <= 0
+            or state.scheduler_expiration_duration <= 0
+            or state.fee_number_of_periods <= 0
+            or state.init_sqrt_price_x64 <= 0
+            or state.current_sqrt_price_x64 <= 0
+        ):
+            raise UnsupportedPoolState("DAMM v2 market cap scheduler state is unavailable")
+        expired_at = state.activation_point + state.scheduler_expiration_duration
+        if current_point > expired_at or current_point < state.activation_point:
+            period = state.fee_number_of_periods
+        elif state.current_sqrt_price_x64 <= state.init_sqrt_price_x64:
+            period = 0
+        else:
+            period = (
+                (state.current_sqrt_price_x64 - state.init_sqrt_price_x64)
+                * 10_000
+                // state.init_sqrt_price_x64
+                // state.sqrt_price_step_bps
+            )
+            period = min(state.fee_number_of_periods, period)
+        if state.base_fee_mode == 3:
+            if state.fee_reduction_factor * state.fee_number_of_periods > state.fee_numerator:
+                raise UnsupportedPoolState("DAMM v2 linear market cap scheduler underflows its fee")
+            fee_numerator = state.fee_numerator - period * state.fee_reduction_factor
+        else:
+            if not 0 <= state.fee_reduction_factor < 10_000:
+                raise UnsupportedPoolState("DAMM v2 exponential market cap scheduler is invalid")
+            q64 = 1 << 64
+            factor = q64 - state.fee_reduction_factor * q64 // 10_000
+            result = q64
+            exponent = int(period)
+            while exponent:
+                if exponent & 1:
+                    result = result * factor >> 64
+                factor = factor * factor >> 64
+                exponent >>= 1
+            fee_numerator = state.fee_numerator * result >> 64
+        fee_numerator = max(0, fee_numerator)
+    elif state.base_fee_mode != 2:
+        raise UnsupportedPoolState("DAMM v2 base fee mode is unsupported")
+
+    if state.variable_fee_control:
+        volatility = min(
+            state.volatility_accumulator,
+            state.max_volatility_accumulator or state.volatility_accumulator,
+        )
+        volatility_step = volatility * state.bin_step
+        fee_numerator += _ceil_div(
+            volatility_step * volatility_step * state.variable_fee_control,
+            100_000_000_000,
+        )
+    return min(state.maximum_fee_numerator, fee_numerator)
 
 
 class DynamicBondingCurveQuoteAdapter:

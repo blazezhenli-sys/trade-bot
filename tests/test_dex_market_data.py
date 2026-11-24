@@ -20,6 +20,8 @@ from quant_research.dex import (
     PoolMetadata,
     PoolStateSnapshot,
     SolanaToken,
+    UnsupportedPoolState,
+    meteora_damm_v2_fee_numerator,
 )
 from quant_research.dex_market_data import (
     METEORA_BIN_ARRAY_HEADER_SIZE,
@@ -1480,6 +1482,188 @@ def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -
     data[72:74] = b"\x00\x00"
     assert _decode_onchain_pool("meteora-damm-v2", bytes(data)) is None
     assert _decode_onchain_pool("meteora-damm-v2", bytes(data[:1111])) is None
+
+
+@pytest.mark.parametrize("mode", [3, 4])
+def test_meteora_damm_v2_decodes_market_cap_scheduler_modes(mode: int) -> None:
+    fixture = (
+        "market_cap_linear" if mode == 3 else "market_cap_exponential"
+    )
+    data = (Path(__file__).parent / "fixtures" / f"meteora_damm_v2_{fixture}.bin").read_bytes()
+    decoded = _decode_onchain_pool("meteora-damm-v2", data)
+
+    assert decoded is not None
+    assert decoded.damm_base_fee_mode == mode
+    assert decoded.damm_sqrt_price_step_bps == 100
+    assert decoded.damm_scheduler_expiration_duration == 1_000
+    assert decoded.damm_init_sqrt_price_x64 == 1 << 64
+    assert decoded.damm_current_sqrt_price_x64 == (1 << 64) * 103 // 100
+    assert decoded.pool_fee_numerator == 2_500_000
+    missing_price = bytearray(data)
+    missing_price[456:472] = b"\x00" * 16
+    assert _decode_onchain_pool("meteora-damm-v2", bytes(missing_price)) is None
+
+    fee_state = MeteoraDammV2CompoundingState(
+        10_000_000,
+        20_000_000,
+        decoded.pool_fee_numerator,
+        base_fee_mode=mode,
+        activation_point=decoded.damm_activation_point,
+        activation_type=decoded.damm_activation_type,
+        fee_number_of_periods=decoded.damm_fee_number_of_periods,
+        fee_reduction_factor=decoded.damm_fee_reduction_factor,
+        sqrt_price_step_bps=decoded.damm_sqrt_price_step_bps,
+        scheduler_expiration_duration=decoded.damm_scheduler_expiration_duration,
+        init_sqrt_price_x64=decoded.damm_init_sqrt_price_x64,
+        current_sqrt_price_x64=decoded.damm_current_sqrt_price_x64,
+        current_slot=150,
+    )
+    fee = meteora_damm_v2_fee_numerator(fee_state, 150)
+    assert fee < decoded.pool_fee_numerator
+    assert meteora_damm_v2_fee_numerator(fee_state, 1_101) < decoded.pool_fee_numerator
+    quote_pool = PoolMetadata(
+        "market-cap-pool",
+        DexProtocol.METEORA,
+        PoolKind.DYNAMIC_AMM,
+        SolanaToken(decoded.mint_a, 6),
+        SolanaToken(decoded.mint_b, 6),
+        25,
+    )
+    quote = MeteoraDammV2QuoteAdapter().quote_exact_in(
+        quote_pool,
+        PoolStateSnapshot(150, pd.Timestamp.now(tz="UTC"), fee_state),
+        decoded.mint_a,
+        100_000,
+    )
+    assert quote.pool_fee_bps == round(fee * 10_000 / 1_000_000_000)
+
+    now = pd.Timestamp.now(tz="UTC")
+    monitor = SolanaDexMarketMonitor()
+    market_id = f"solana:meteora-damm-v2:market-cap-{mode}"
+    monitor.markets[market_id] = DexMarketSnapshot(
+        market_id,
+        "solana",
+        "meteora-damm-v2",
+        f"market-cap-{mode}",
+        decoded.mint_a,
+        decoded.mint_b,
+        "A",
+        "B",
+        1.0,
+        1.0,
+        1.0,
+        1_000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        now,
+        "fixture",
+    )
+    monitor._current_slot = 150
+    monitor._current_slot_updated_at = now
+    monitor._apply_pool_state(f"market-cap-{mode}", decoded, 150)
+
+    dashboard_row = monitor.markets[market_id]
+    assert dashboard_row.pool_fee_bps == pytest.approx(fee * 10_000 / 1_000_000_000)
+    assert dashboard_row.pool_fee_source == "meteora-damm-v2-pool-account"
+
+
+@pytest.mark.parametrize(
+    ("mode", "fixture"),
+    [(0, "slot_linear"), (1, "slot_exponential")],
+)
+def test_meteora_damm_v2_decodes_slot_activated_schedule_fixtures(
+    mode: int, fixture: str
+) -> None:
+    data = (Path(__file__).parent / "fixtures" / f"meteora_damm_v2_{fixture}.bin").read_bytes()
+
+    decoded = _decode_onchain_pool("meteora-damm-v2", data)
+
+    assert decoded is not None
+    assert decoded.damm_base_fee_mode == mode
+    assert decoded.damm_activation_type == 0
+    assert decoded.damm_fee_period_frequency == 10
+    assert decoded.damm_fee_number_of_periods == 3
+
+
+def test_meteora_damm_v2_slot_scheduler_uses_live_slot_and_current_dynamic_fee() -> None:
+    state = MeteoraDammV2CompoundingState(
+        1_000_000,
+        2_000_000,
+        2_500_000,
+        base_fee_mode=0,
+        activation_point=1_000,
+        activation_type=0,
+        fee_period_frequency=10,
+        fee_number_of_periods=3,
+        fee_reduction_factor=100_000,
+        variable_fee_control=1_000,
+        bin_step=10,
+        volatility_accumulator=100_000,
+        max_volatility_accumulator=1_000_000,
+        current_slot=1_020,
+    )
+    expected_base = 2_300_000
+    dynamic_fee = (100_000 * 10) ** 2 * 1_000
+    expected_dynamic = (dynamic_fee + 100_000_000_000 - 1) // 100_000_000_000
+
+    assert meteora_damm_v2_fee_numerator(state, state.current_slot) == (
+        expected_base + expected_dynamic
+    )
+    with pytest.raises(UnsupportedPoolState, match="current slot"):
+        meteora_damm_v2_fee_numerator(state, None)
+
+
+def test_meteora_damm_v2_slot_updates_refresh_dashboard_fee_row() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    monitor = SolanaDexMarketMonitor()
+    market_id = "solana:meteora-damm-v2:slot-scheduled-pool"
+    monitor.markets[market_id] = DexMarketSnapshot(
+        market_id,
+        "solana",
+        "meteora-damm-v2",
+        "slot-scheduled-pool",
+        "mint-a",
+        "mint-b",
+        "A",
+        "B",
+        1.0,
+        1.0,
+        1.0,
+        1_000.0,
+        100.0,
+        1,
+        1,
+        None,
+        None,
+        now,
+        "fixture",
+    )
+    state = OnchainPoolState(
+        "meteora-damm-v2",
+        "mint-a",
+        "mint-b",
+        reserve_a=1_000_000,
+        reserve_b=2_000_000,
+        pool_fee_bps=25.0,
+        pool_fee_numerator=2_500_000,
+        collect_fee_mode=2,
+        damm_base_fee_mode=0,
+        damm_activation_type=0,
+        damm_activation_point=1_000,
+        damm_fee_period_frequency=10,
+        damm_fee_number_of_periods=3,
+        damm_fee_reduction_factor=100_000,
+    )
+
+    monitor._apply_pool_state("slot-scheduled-pool", state, 1_000)
+    assert monitor.markets[market_id].pool_fee_bps == 25.0
+
+    asyncio.run(monitor._slot_update(1_020))
+
+    assert monitor.markets[market_id].pool_fee_bps == 23.0
 
 
 def test_meteora_damm_v2_compounding_quote_handles_both_directions_and_fee_rounding() -> None:
