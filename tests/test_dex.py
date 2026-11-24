@@ -284,6 +284,35 @@ def test_concentrated_quote_walks_explicit_range_without_midpoint() -> None:
     assert quote.price_impact_bps >= 0
 
 
+def test_byreal_static_clmm_quotes_both_directions_and_stops_at_tick_boundary() -> None:
+    pool = PoolMetadata(
+        "byreal",
+        DexProtocol.BYREAL,
+        PoolKind.CLMM,
+        USDC,
+        TOKEN,
+        25,
+        metadata={"fee_source": "byreal-amm-config-account"},
+    )
+    q64 = 1 << 64
+    state = PoolStateSnapshot(
+        123,
+        NOW,
+        ConcentratedLiquidityState(
+            q64, (ConcentratedLiquiditySegment(q64 // 2, q64 * 2, 1_000_000),)
+        ),
+    )
+    adapter = ConcentratedLiquidityQuoteAdapter()
+    a_to_b = adapter.quote_exact_in(pool, state, USDC.mint, 1_000)
+    b_to_a = adapter.quote_exact_in(pool, state, TOKEN.mint, 1_000)
+    assert a_to_b.amount_out > 0 and b_to_a.amount_out > 0
+    assert a_to_b.pool_fee_bps == 25
+    assert a_to_b.pool_fee_source == "byreal-amm-config-account"
+    assert a_to_b.slot == 123 and a_to_b.state_observed_at == NOW
+    with pytest.raises(ValueError, match="insufficient range"):
+        adapter.quote_exact_in(pool, state, USDC.mint, 10_000_000)
+
+
 def test_dlmm_quote_consumes_multiple_on_chain_bins() -> None:
     pool = PoolMetadata(
         "dlmm",
