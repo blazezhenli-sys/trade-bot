@@ -400,6 +400,9 @@ class _DashboardState:
         self._last_redis_write_ms: float | None = None
         self._last_redis_read_ms: float | None = None
         self._last_payload_build_ms: float | None = None
+        self._websocket_loop: asyncio.AbstractEventLoop | None = None
+        self._websocket_clients: set[asyncio.Queue[None]] = set()
+        self.manager.event_callback = self.notify_websocket_clients
         self.dex_monitor = SolanaDexMarketMonitor(
             GeckoTerminalClient(
                 discovery_pages=max(1, int(os.getenv("SOLANA_DEX_DISCOVERY_PAGES", "2"))),
@@ -421,8 +424,33 @@ class _DashboardState:
             max_account_subscriptions=max(
                 1, int(os.getenv("SOLANA_DEX_MAX_ACCOUNT_SUBSCRIPTIONS", "80"))
             ),
+            event_callback=self.notify_websocket_clients,
         )
         self.dex_task: asyncio.Task[None] | None = None
+
+    def notify_websocket_clients(self) -> None:
+        """Wake browser feeds from socket or quote events, including worker threads."""
+        loop = self._websocket_loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(self._wake_websocket_clients)
+            except RuntimeError:
+                pass
+
+    def _wake_websocket_clients(self) -> None:
+        self._full_payload = None
+        self._visible_cache_payload = None
+        for queue in tuple(self._websocket_clients):
+            queue.put_nowait(None)
+
+    def _register_websocket_client(self) -> asyncio.Queue[None]:
+        self._websocket_loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[None] = asyncio.Queue()
+        self._websocket_clients.add(queue)
+        return queue
+
+    def _remove_websocket_client(self, queue: asyncio.Queue[None]) -> None:
+        self._websocket_clients.discard(queue)
 
     def initialize(self) -> None:
         if self.initialized:
@@ -726,19 +754,29 @@ class _DashboardState:
             self._last_redis_write_ms = (monotonic() - started) * 1000.0
             await asyncio.sleep(0.25)
 
-    async def snapshot(self, visible_symbols: set[str] | None = None) -> dict[str, Any]:
+    async def snapshot(
+        self,
+        visible_symbols: set[str] | None = None,
+        *,
+        prefer_memory_quotes: bool = False,
+    ) -> dict[str, Any]:
         now = monotonic()
         if self.centralized_enabled:
-            read_started = monotonic()
-            stored = await self.redis_store.read()
-            self._last_redis_read_ms = (monotonic() - read_started) * 1000.0
-            if stored is not None:
-                snapshots = _deserialize_quotes(stored.get("quotes", []))
-                errors = stored.get("errors", [])
-                source = "redis"
-            else:
+            if prefer_memory_quotes:
                 snapshots, errors = self.manager.snapshot()
-                source = "memory-fallback"
+                self._last_redis_read_ms = None
+                source = "memory"
+            else:
+                read_started = monotonic()
+                stored = await self.redis_store.read()
+                self._last_redis_read_ms = (monotonic() - read_started) * 1000.0
+                if stored is not None:
+                    snapshots = _deserialize_quotes(stored.get("quotes", []))
+                    errors = stored.get("errors", [])
+                    source = "redis"
+                else:
+                    snapshots, errors = self.manager.snapshot()
+                    source = "memory-fallback"
         else:
             snapshots = []
             errors = []
@@ -826,6 +864,7 @@ async def shutdown() -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
+    state._websocket_loop = asyncio.get_running_loop()
     if state.centralized_enabled:
         state.publisher_task = asyncio.create_task(state.publish_loop())
     else:
@@ -879,6 +918,7 @@ async def config() -> dict[str, Any]:
 async def quotes(websocket: WebSocket) -> None:
     await websocket.accept()
     visible_symbols: set[str] = set()
+    updates = state._register_websocket_client()
 
     async def receive_preferences() -> None:
         nonlocal visible_symbols
@@ -886,21 +926,38 @@ async def quotes(websocket: WebSocket) -> None:
             message = await websocket.receive_json()
             if message.get("type") != "visible_symbols":
                 continue
-            visible_symbols = {
+            next_visible_symbols = {
                 str(symbol).strip().upper().replace("-", "/")
                 for symbol in message.get("symbols", [])
                 if str(symbol).strip()
             }
+            if next_visible_symbols != visible_symbols:
+                visible_symbols = next_visible_symbols
 
     receiver = asyncio.create_task(receive_preferences())
     try:
         await _ensure_initialized()
-        while not receiver.done():
-            await websocket.send_json(await state.snapshot(visible_symbols))
-            await asyncio.sleep(0.5)
+        await websocket.send_json(
+            await state.snapshot(visible_symbols, prefer_memory_quotes=True)
+        )
+        while True:
+            update_task = asyncio.create_task(updates.get())
+            done, _ = await asyncio.wait(
+                (receiver, update_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            if receiver in done:
+                update_task.cancel()
+                await asyncio.gather(update_task, return_exceptions=True)
+                await receiver
+                break
+            await update_task
+            await websocket.send_json(
+                await state.snapshot(visible_symbols, prefer_memory_quotes=True)
+            )
     except WebSocketDisconnect:
         return
     finally:
+        state._remove_websocket_client(updates)
         receiver.cancel()
         await asyncio.gather(receiver, return_exceptions=True)
 

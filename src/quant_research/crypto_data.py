@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Event, Lock, Thread
-from typing import Any, Iterable, List
+from typing import Any, Callable, Iterable, List
 
 import ccxt
 import ccxt.pro as ccxt_pro
@@ -310,6 +310,7 @@ class CryptoWebSocketManager:
         self._errors: dict[tuple[str, str], str] = {}
         self._symbol_shards: dict[tuple[str, str], int] = {}
         self._stream_stats: dict[str, dict[str, Any]] = {}
+        self.event_callback: Callable[[], None] | None = None
 
     def configure(
         self,
@@ -470,6 +471,8 @@ class CryptoWebSocketManager:
                 stats["state"] = "reconnecting"
             elif total_shards:
                 stats["state"] = "connecting"
+        if "state" in updates and self.event_callback is not None:
+            self.event_callback()
 
     def _update_shard_runtime(
         self,
@@ -574,6 +577,8 @@ class CryptoWebSocketManager:
                 },
             )
             stats.update(updates)
+        if ("state" in updates or "last_error" in updates) and self.event_callback is not None:
+            self.event_callback()
 
     def _run_thread(
         self,
@@ -1149,6 +1154,8 @@ class CryptoWebSocketManager:
                 processed_delta=1,
                 processing_ms=(time.perf_counter() - processing_started) * 1000.0,
             )
+        if self.event_callback is not None:
+            self.event_callback()
 
     def _record_error(self, exchange_id: str, symbol: str, error: str) -> None:
         compact = _compact_error(error)
@@ -1156,6 +1163,8 @@ class CryptoWebSocketManager:
             self._errors[(exchange_id, symbol)] = compact
             stats = self._stream_stats.setdefault(exchange_id, {})
             stats["last_error"] = compact
+        if self.event_callback is not None:
+            self.event_callback()
 
 
 def fetch_crypto_quotes(

@@ -2009,10 +2009,12 @@ class SolanaProgramWatcher:
         *,
         reconnect_delay: float = 5.0,
         stats: DexMonitorStats | None = None,
+        event_callback: Callable[[], None] | None = None,
     ) -> None:
         self.websocket_url = websocket_url
         self.reconnect_delay = max(1.0, reconnect_delay)
         self.stats = stats or DexMonitorStats()
+        self.event_callback = event_callback
 
     async def run(
         self,
@@ -2085,6 +2087,8 @@ class SolanaProgramWatcher:
                             if program is not None:
                                 program["healthy"] = True
                             self.stats.healthy_subscriptions += 1
+                            if self.event_callback is not None:
+                                self.event_callback()
                             continue
                         if message.get("method") != "programNotification":
                             continue
@@ -2126,6 +2130,8 @@ class SolanaProgramWatcher:
                             window_messages = 0
                         if elapsed > 1000:
                             self.stats.last_error = "on-chain notification handler exceeded 1s"
+                        if self.event_callback is not None:
+                            self.event_callback()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2134,6 +2140,8 @@ class SolanaProgramWatcher:
                     program["healthy"] = False
                 self.stats.reconnects += 1
                 self.stats.last_error = str(exc)
+                if self.event_callback is not None:
+                    self.event_callback()
                 if not stop_event.is_set():
                     await asyncio.sleep(self.reconnect_delay)
 
@@ -2148,6 +2156,7 @@ class SolanaAccountWatcher:
         reconnect_delay: float = 5.0,
         subscribe_delay: float = 0.1,
         stats: DexMonitorStats | None = None,
+        event_callback: Callable[[], None] | None = None,
     ) -> None:
         self.websocket_url = websocket_url
         self.reconnect_delay = max(1.0, reconnect_delay)
@@ -2155,6 +2164,7 @@ class SolanaAccountWatcher:
         # requests even when the eventual subscription count is reasonable.
         self.subscribe_delay = max(0.01, subscribe_delay)
         self.stats = stats or DexMonitorStats()
+        self.event_callback = event_callback
 
     async def run(
         self,
@@ -2275,6 +2285,8 @@ class SolanaAccountWatcher:
                                 self.stats.healthy_account_subscriptions = len(
                                     address_subscriptions
                                 )
+                                if self.event_callback is not None:
+                                    self.event_callback()
                             continue
                         if "error" in message:
                             if message.get("id") == slot_request_id:
@@ -2296,6 +2308,8 @@ class SolanaAccountWatcher:
                                 slot = int(slot_info.get("slot", 0))
                                 if slot > 0:
                                     await on_slot(slot)
+                                    if self.event_callback is not None:
+                                        self.event_callback()
                             continue
                         if message.get("method") != "accountNotification":
                             continue
@@ -2310,6 +2324,8 @@ class SolanaAccountWatcher:
                             int(result.get("context", {}).get("slot", 0)),
                             value,
                         )
+                        if self.event_callback is not None:
+                            self.event_callback()
                         self.stats.onchain_updates += 1
                         self.stats.last_update_at = _utc_now()
                         account_window_messages += 1
@@ -2326,6 +2342,8 @@ class SolanaAccountWatcher:
                 self.stats.healthy_account_subscriptions = 0
                 self.stats.account_reconnects += 1
                 self.stats.last_error = str(exc)
+                if self.event_callback is not None:
+                    self.event_callback()
                 if not stop_event.is_set():
                     await asyncio.sleep(self.reconnect_delay)
 
@@ -2346,6 +2364,7 @@ class SolanaDexMarketMonitor:
         max_monitored_pools: int = 25,
         max_account_subscriptions: int = 80,
         network_fee_estimator: Callable[[int], NetworkFeeEstimate | None] | None = None,
+        event_callback: Callable[[], None] | None = None,
     ) -> None:
         self.client = client or GeckoTerminalClient()
         self.secondary_client = secondary_client or DexScreenerClient()
@@ -2364,6 +2383,7 @@ class SolanaDexMarketMonitor:
         self.discovery_interval = max(self.refresh_interval, discovery_interval)
         self.max_monitored_pools = max(1, max_monitored_pools)
         self.max_account_subscriptions = max(1, max_account_subscriptions)
+        self.event_callback = event_callback
         self.markets: dict[str, DexMarketSnapshot] = {}
         self.stats = DexMonitorStats()
         self.stop_event = asyncio.Event()
@@ -5089,7 +5109,9 @@ class SolanaDexMarketMonitor:
     async def start(self, *, onchain: bool = True) -> None:
         self.stop_event.clear()
         if onchain:
-            self.watcher = SolanaProgramWatcher(self.websocket_url, stats=self.stats)
+            self.watcher = SolanaProgramWatcher(
+                self.websocket_url, stats=self.stats, event_callback=self.event_callback
+            )
             self.watcher_task = asyncio.create_task(
                 self.watcher.run(
                     SOLANA_DEX_PROGRAMS,
@@ -5099,7 +5121,9 @@ class SolanaDexMarketMonitor:
                     self.stop_event,
                 )
             )
-            self.account_watcher = SolanaAccountWatcher(self.websocket_url, stats=self.stats)
+            self.account_watcher = SolanaAccountWatcher(
+                self.websocket_url, stats=self.stats, event_callback=self.event_callback
+            )
             self.account_watcher_task = asyncio.create_task(
                 self.account_watcher.run(
                     self._account_descriptors_snapshot,
@@ -5157,6 +5181,8 @@ class SolanaDexMarketMonitor:
         self.stats.last_error = " | ".join(errors) if errors else None
         self._sync_api_stats()
         self._last_discovery = time.monotonic()
+        if self.event_callback is not None:
+            self.event_callback()
 
     def _refresh(self) -> None:
         snapshots = self.client.refresh(self._prioritized_addresses())
@@ -5164,6 +5190,8 @@ class SolanaDexMarketMonitor:
         self._resolve_protocol_fees()
         self.stats.last_error = self.client.last_error
         self._sync_api_stats()
+        if self.event_callback is not None:
+            self.event_callback()
 
     async def stop(self) -> None:
         self.stop_event.set()
