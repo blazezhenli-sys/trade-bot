@@ -55,6 +55,7 @@ from .dex import (
     TokenTransferFeeConfig,
     find_cycles,
     maximum_quoteable_input,
+    meteora_dbc_fee_numerator,
     optimize_route,
 )
 from .meteora_dlmm_bridge import quote_exact_in as meteora_sdk_quote_exact_in
@@ -114,7 +115,7 @@ ONCHAIN_POOL_FEE_SOURCES = {
     "pancakeswap-clmm": "pancakeswap-clmm-amm-config",
     "meteora-dlmm": "meteora-dlmm-account",
     "meteora-damm-v2": "meteora-damm-v2-pool-account",
-    "meteora-dbc": "meteora-dbc-pool-config",
+    "meteora-dbc": "meteora-dbc-active-config",
     "byreal": "byreal-amm-config-account",
     "raydium-launchlab": LAUNCHLAB_FEE_SOURCE,
 }
@@ -784,43 +785,72 @@ def _decode_onchain_pool(
 
 
 def _decode_dbc_config(data: bytes) -> DbcConfigState | None:
-    """Decode the flat-fee, no-dynamic-fee subset of DBC PoolConfig."""
+    """Decode the verified fee and curve fields of a DBC config account."""
 
-    if len(data) < 1048 or data[:8] != _anchor_discriminator("PoolConfig"):
+    if data[:8] == _anchor_discriminator("PoolConfig"):
+        offset = 0
+    elif data[:8] == _anchor_discriminator("ConfigWithTransferHook"):
+        # The wrapper stores an embedded PoolConfig after its own discriminator.
+        offset = 8
+    else:
         return None
-    base_fee_mode = data[130]
-    dynamic_fee_initialized = data[136]
-    max_volatility_accumulator = _u32(data, 144)
-    variable_fee_control = _u32(data, 148)
-    bin_step = _u16(data, 152)
-    limiter_duration = _u64(data, 112)
-    limiter_reference_amount = _u64(data, 120)
-    limiter_increment_bps = _u16(data, 128)
-    collect_fee_mode = data[232]
-    activation_type = data[234]
-    fee_numerator = _u64(data, 104)
-    number_of_periods = _u16(data, 128)
-    period_frequency = _u64(data, 112)
-    reduction_factor = _u64(data, 120)
+    if len(data) < 1048 + offset:
+        return None
+
+    def at(index: int) -> int:
+        return index + offset
+
+    base_fee_mode = data[at(130)]
+    dynamic_fee_initialized = data[at(136)]
+    max_volatility_accumulator = _u32(data, at(144))
+    variable_fee_control = _u32(data, at(148))
+    bin_step = _u16(data, at(152))
+    # BaseFeeConfig serializes as cliff u64, first_factor u16,
+    # second_factor u64, third_factor u64, then mode u8.
+    number_of_periods = _u16(data, at(112))
+    period_frequency = _u64(data, at(114))
+    reduction_factor = _u64(data, at(122))
+    limiter_increment_bps = number_of_periods
+    limiter_reference_amount = period_frequency
+    limiter_duration = reduction_factor
     unsupported_limiter = base_fee_mode == 2 and any(
         (limiter_duration, limiter_reference_amount, limiter_increment_bps)
     )
     unsupported_mode = base_fee_mode not in (0, 1, 2)
-    invalid_scheduler = base_fee_mode in (0, 1) and any(
-        (number_of_periods == 0, period_frequency == 0, reduction_factor == 0)
+    cliff_fee_numerator = _u64(data, at(104))
+    scheduler_values = (number_of_periods, period_frequency, reduction_factor)
+    fixed_scheduler = scheduler_values == (0, 0, 0)
+    invalid_scheduler = base_fee_mode in (0, 1) and not fixed_scheduler and any(
+        (
+            number_of_periods == 0,
+            period_frequency == 0,
+            reduction_factor == 0,
+            base_fee_mode == 0 and reduction_factor > cliff_fee_numerator,
+            base_fee_mode == 1 and reduction_factor >= 10_000,
+        )
     )
+    collect_fee_mode = data[at(232)]
+    activation_type = data[at(234)]
     if (
-        (dynamic_fee_initialized != 0 and (bin_step == 0 or max_volatility_accumulator == 0))
+        dynamic_fee_initialized not in (0, 1)
+        or (dynamic_fee_initialized == 1 and (
+            bin_step == 0 or max_volatility_accumulator == 0 or variable_fee_control == 0
+        ))
+        or (
+            dynamic_fee_initialized == 0
+            and any((bin_step, max_volatility_accumulator, variable_fee_control))
+        )
         or unsupported_limiter
         or unsupported_mode
         or invalid_scheduler
         or collect_fee_mode not in (0, 1)
         or activation_type not in (0, 1)
-        or fee_numerator > 990_000_000
+        or cliff_fee_numerator > 990_000_000
     ):
         return None
+    fee_numerator = cliff_fee_numerator
     curve = tuple(
-        (_u128(data, 408 + index * 32), _u128(data, 424 + index * 32))
+        (_u128(data, at(408 + index * 32)), _u128(data, at(424 + index * 32)))
         for index in range(20)
     )
     valid_curve = tuple((price, liquidity) for price, liquidity in curve if price and liquidity)
@@ -831,8 +861,8 @@ def _decode_dbc_config(data: bytes) -> DbcConfigState | None:
         or prices != sorted(set(prices))
     ):
         return None
-    migration_sqrt_price = _u128(data, 280)
-    sqrt_start_price = _u128(data, 392)
+    migration_sqrt_price = _u128(data, at(280))
+    sqrt_start_price = _u128(data, at(392))
     if (
         migration_sqrt_price <= sqrt_start_price
         or sqrt_start_price <= 0
@@ -840,7 +870,7 @@ def _decode_dbc_config(data: bytes) -> DbcConfigState | None:
     ):
         return None
     return DbcConfigState(
-        _pubkey(data, 8), collect_fee_mode, activation_type, fee_numerator, valid_curve,
+        _pubkey(data, at(8)), collect_fee_mode, activation_type, fee_numerator, valid_curve,
         base_fee_mode, period_frequency, number_of_periods, reduction_factor,
         variable_fee_control, bin_step, max_volatility_accumulator,
         migration_sqrt_price, sqrt_start_price,
@@ -3375,6 +3405,8 @@ class SolanaDexMarketMonitor:
         if state is None:
             return
         with self._state_lock:
+            if state.dex_id == "meteora-dbc" and slot is not None:
+                state = replace(state, dbc_slot=slot)
             previous_slot = self._pool_slots.get(pool_address)
             if slot and previous_slot is not None and slot < previous_slot:
                 return
@@ -3393,10 +3425,46 @@ class SolanaDexMarketMonitor:
                 state = replace(
                     state,
                     mint_b=config.quote_mint,
-                    pool_fee_bps=config.fee_numerator * 10_000 / 1_000_000_000,
-                    pool_fee_numerator=config.fee_numerator,
+                    pool_fee_bps=None,
+                    pool_fee_numerator=None,
                     collect_fee_mode=config.collect_fee_mode,
                     dbc_config_state=config,
+                )
+                try:
+                    if (
+                        config.activation_type == 0
+                        and config.period_frequency > 0
+                        and state.dbc_slot <= 0
+                    ):
+                        raise ValueError("DBC fee scheduler requires the current pool slot")
+                    current_point = (
+                        state.dbc_slot
+                        if config.activation_type == 0
+                        else int(time.time())
+                    )
+                    active_fee_numerator = meteora_dbc_fee_numerator(
+                        cliff_fee_numerator=config.fee_numerator,
+                        fee_mode=config.fee_mode,
+                        activation_point=state.dbc_activation_point,
+                        current_point=current_point,
+                        period_frequency=config.period_frequency,
+                        number_of_periods=config.number_of_periods,
+                        reduction_factor=config.reduction_factor,
+                        volatility_accumulator=state.dbc_volatility_accumulator,
+                        variable_fee_control=config.variable_fee_control,
+                        bin_step=config.bin_step,
+                        max_volatility_accumulator=config.max_volatility_accumulator,
+                    )
+                except ValueError:
+                    active_fee_numerator = None
+                state = replace(
+                    state,
+                    pool_fee_numerator=active_fee_numerator,
+                    pool_fee_bps=(
+                        active_fee_numerator * 10_000 / 1_000_000_000
+                        if active_fee_numerator is not None
+                        else None
+                    ),
                 )
             previous_slot = self._pool_slots.get(pool_address)
             if slot and previous_slot is not None and slot < previous_slot:
@@ -3671,15 +3739,27 @@ class SolanaDexMarketMonitor:
         if kind == "dbc_config":
             raw = self._raw_account_data(data)
             owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
-            if raw is None or owner != SOLANA_DEX_PROGRAM_OWNERS["meteora-dbc"]:
-                return
-            config = _decode_dbc_config(raw)
+            config = (
+                _decode_dbc_config(raw)
+                if raw is not None and owner == SOLANA_DEX_PROGRAM_OWNERS["meteora-dbc"]
+                else None
+            )
             if config is None:
+                self._dbc_configs.pop(address, None)
+                pool_state = self._pool_states.get(key)
+                if pool_state is not None:
+                    self._pool_states[key] = replace(
+                        pool_state,
+                        pool_fee_bps=None,
+                        pool_fee_numerator=None,
+                        dbc_config_state=None,
+                    )
+                self._clear_protocol_fee(key, ONCHAIN_POOL_FEE_SOURCES["meteora-dbc"])
                 return
             self._dbc_configs[address] = config
             pool_state = self._pool_states.get(key)
             if pool_state is not None:
-                self._apply_pool_state(key, pool_state, slot)
+                self._apply_pool_state(key, pool_state)
             return
         if kind == "fee_config":
             raw = self._raw_account_data(data)

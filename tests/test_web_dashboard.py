@@ -329,6 +329,53 @@ def test_pancakeswap_dashboard_row_and_per_dex_fee_coverage() -> None:
     }
 
 
+def test_meteora_dbc_dashboard_row_and_per_dex_fee_coverage() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:meteora-dbc:dbc-pool",
+        "solana",
+        "meteora-dbc",
+        "dbc-pool",
+        "dbc-token",
+        "usdc",
+        "DBC",
+        "USDC",
+        1.0,
+        1.0,
+        1.0,
+        None,
+        0.0,
+        0,
+        0,
+        300.0,
+        None,
+        now,
+        "solana-program-discovery",
+        pool_fee_source="meteora-dbc-active-config",
+    )
+    monitor = SimpleNamespace(
+        snapshot=lambda: ([market], {}),
+        route_opportunities_snapshot=lambda: [],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    assert payload["markets"][0]["pool_fee_bps"] == 300.0
+    assert payload["markets"][0]["pool_fee_source"] == "meteora-dbc-active-config"
+    assert payload["health"]["pool_fee_coverage_by_dex"]["meteora-dbc"] == {
+        "pools": 1,
+        "known": 1,
+        "protocol_decoded": 1,
+        "reported": 0,
+        "unknown": 0,
+    }
+
+
 def test_indicative_route_applies_both_known_pool_fees() -> None:
     now = pd.Timestamp.now(tz="UTC")
     markets = [
