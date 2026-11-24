@@ -1,6 +1,9 @@
 import asyncio
 import base64
 import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -45,6 +48,7 @@ from quant_research.dex_market_data import (
     _decode_launchlab_config,
     _decode_meteora_bin_array,
     _decode_onchain_pool,
+    _decode_pancakeswap_clmm_amm_config,
     _decode_raydium_clmm_fee_rate,
     normalize_dex_id,
 )
@@ -854,22 +858,106 @@ def test_clmm_pool_decoders_include_verified_tick_and_fee_state() -> None:
     assert disabled is not None
     assert disabled.swaps_enabled is False
     raydium[389] = 0
-    raydium[390] = 7
-    raydium[1_100] = 1
-
-    decoded_pancake = _decode_onchain_pool("pancakeswap-clmm", bytes(raydium))
-    assert decoded_pancake is not None
-    assert decoded_pancake.tick_spacing == 8
-    assert decoded_pancake.dynamic_fee_active is False
-    assert decoded_pancake.fee_mode == 0
-    assert decoded_pancake.swaps_enabled is True
-    raydium[390] = 0
-    raydium[1_100] = 0
-
     config_data = bytearray(51)
     config_data[:8] = _anchor_discriminator("AmmConfig")
     config_data[47:51] = (2_500).to_bytes(4, "little")
     assert _decode_raydium_clmm_fee_rate(bytes(config_data)) == 2_500
+
+
+def test_pancakeswap_fee_resolver_uses_mainnet_pool_and_config_fixtures() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    manifest = json.loads((fixture_dir / "pancakeswap_clmm_accounts.json").read_text())
+    pool_data = (fixture_dir / "pancakeswap_clmm_pool_state.bin").read_bytes()
+    config_data = (fixture_dir / "pancakeswap_clmm_amm_config.bin").read_bytes()
+
+    assert manifest["program_owner"] == SOLANA_DEX_PROGRAM_OWNERS["pancakeswap-clmm"]
+    assert len(pool_data) == manifest["pool_length"] == 1544
+    assert len(config_data) == manifest["config_length"] == 117
+    pool = _decode_onchain_pool("pancakeswap-clmm", pool_data)
+    config = _decode_pancakeswap_clmm_amm_config(config_data)
+
+    assert pool is not None
+    assert pool.fee_config_address == manifest["config_address"]
+    assert pool.tick_spacing == manifest["pool_tick_spacing"] == 10
+    assert config is not None
+    assert config.trade_fee_rate == manifest["config_trade_fee_rate"] == 100
+    assert config.tick_spacing == pool.tick_spacing
+
+    invalid_rate = bytearray(config_data)
+    invalid_rate[47:51] = (1_000_000).to_bytes(4, "little")
+    assert _decode_pancakeswap_clmm_amm_config(bytes(invalid_rate)) is None
+    invalid_config_layout = bytearray(config_data)
+    invalid_config_layout[0] ^= 1
+    assert _decode_pancakeswap_clmm_amm_config(bytes(invalid_config_layout)) is None
+    assert _decode_pancakeswap_clmm_amm_config(config_data[:-1]) is None
+    invalid_pool_layout = _decode_onchain_pool("pancakeswap-clmm", pool_data[:-1])
+    assert invalid_pool_layout is None
+
+
+def test_pancakeswap_config_account_refresh_requires_owner_layout_and_matching_pool() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    manifest = json.loads((fixture_dir / "pancakeswap_clmm_accounts.json").read_text())
+    config_data = (fixture_dir / "pancakeswap_clmm_amm_config.bin").read_bytes()
+    pool = _decode_onchain_pool(
+        "pancakeswap-clmm",
+        (fixture_dir / "pancakeswap_clmm_pool_state.bin").read_bytes(),
+    )
+    assert pool is not None
+    monitor = SolanaDexMarketMonitor()
+    monitor._pool_states[manifest["pool_address"]] = pool
+    monitor._apply_pool_state(
+        manifest["pool_address"],
+        replace(pool, fee_rate_numerator=100, pool_fee_bps=1.0),
+    )
+    shared_pool = "shared-pancakeswap-pool"
+    monitor._apply_pool_state(
+        shared_pool,
+        replace(pool, fee_rate_numerator=100, pool_fee_bps=1.0),
+    )
+    monitor._account_roles[manifest["config_address"]] = (
+        "clmm_fee_config",
+        manifest["config_address"],
+    )
+
+    def notify(raw: bytes, owner: str, slot: int) -> None:
+        asyncio.run(
+            monitor._account_update(
+                manifest["config_address"],
+                slot,
+                {"owner": owner, "data": [base64.b64encode(raw).decode(), "base64"]},
+            )
+        )
+
+    updated = bytearray(config_data)
+    updated[47:51] = (250).to_bytes(4, "little")
+    notify(bytes(updated), manifest["program_owner"], 10)
+    market = monitor.markets[f"solana:pancakeswap-clmm:{manifest['pool_address']}"]
+    assert market.pool_fee_bps == 2.5
+    assert market.pool_fee_source == "pancakeswap-clmm-amm-config"
+    shared_market = monitor.markets[f"solana:pancakeswap-clmm:{shared_pool}"]
+    assert shared_market.pool_fee_bps == 2.5
+
+    notify(bytes(updated), "wrong-owner", 11)
+    market = monitor.markets[f"solana:pancakeswap-clmm:{manifest['pool_address']}"]
+    assert monitor._pool_states[manifest["pool_address"]].pool_fee_bps is None
+    assert market.pool_fee_bps is None
+    assert market.pool_fee_source is None
+    assert monitor._pool_states[shared_pool].pool_fee_bps is None
+    assert monitor.markets[f"solana:pancakeswap-clmm:{shared_pool}"].pool_fee_bps is None
+
+    mismatched_spacing = bytearray(config_data)
+    mismatched_spacing[51:53] = (8).to_bytes(2, "little")
+    notify(bytes(mismatched_spacing), manifest["program_owner"], 12)
+    assert monitor._pool_states[manifest["pool_address"]].fee_rate_numerator is None
+
+
+def test_pancakeswap_pool_account_rejects_wrong_discriminator_and_length() -> None:
+    fixture_dir = Path(__file__).parent / "fixtures"
+    fixture = (fixture_dir / "pancakeswap_clmm_pool_state.bin").read_bytes()
+    invalid_discriminator = bytearray(fixture)
+    invalid_discriminator[0] ^= 1
+    assert _decode_onchain_pool("pancakeswap-clmm", bytes(invalid_discriminator)) is None
+    assert _decode_onchain_pool("pancakeswap-clmm", fixture[:-1]) is None
 
 
 def _launchlab_config_fixture(curve_type: int, fee_rate: int) -> bytes:
