@@ -1438,8 +1438,8 @@ def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -
     vault_b = bytes(range(97, 129))
     data = bytearray(1112)
     data[:8] = _anchor_discriminator("Pool")
-    data[16:24] = (2_500_000).to_bytes(8, "little")
-    data[24] = 2  # RateLimiter base fee mode; verified flat cliff fee path.
+    data[8:16] = (2_500_000).to_bytes(8, "little")
+    data[16] = 2  # RateLimiter base fee mode; verified flat cliff fee path.
     data[56] = 0  # Dynamic fee disabled.
     data[168:200] = mint_a
     data[200:232] = mint_b
@@ -1458,16 +1458,16 @@ def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -
     assert decoded.pool_fee_numerator == 2_500_000
     assert decoded.collect_fee_mode == 2
 
-    data[24] = 0
-    data[30:32] = (3).to_bytes(2, "little")
-    data[32:40] = (10).to_bytes(8, "little")
-    data[40:48] = (1_000).to_bytes(8, "little")
+    data[16] = 0
+    data[22:24] = (3).to_bytes(2, "little")
+    data[24:32] = (10).to_bytes(8, "little")
+    data[32:40] = (1_000).to_bytes(8, "little")
     data[480] = 1
     scheduled = _decode_onchain_pool("meteora-damm-v2", bytes(data))
     assert scheduled is not None
     assert scheduled.damm_base_fee_mode == 0
     assert scheduled.damm_fee_period_frequency == 10
-    data[24] = 2
+    data[16] = 2
     data[56] = 1
     data[64:68] = (1_000_000).to_bytes(4, "little")
     data[68:72] = (1_000).to_bytes(4, "little")
@@ -1586,6 +1586,53 @@ def test_meteora_damm_v2_decodes_slot_activated_schedule_fixtures(
     assert decoded.damm_activation_type == 0
     assert decoded.damm_fee_period_frequency == 10
     assert decoded.damm_fee_number_of_periods == 3
+
+
+def test_live_meteora_damm_v2_only_b_account_resolves_dashboard_fee() -> None:
+    pool_address = "FNnkNmRSxUTPqy7cEiRGT1CaWx2Y4o1SYTQKu266woiB"
+    data = (
+        Path(__file__).parent / "fixtures" / "meteora_damm_v2_only_b_flat_pool.bin"
+    ).read_bytes()
+    state = _decode_onchain_pool("meteora-damm-v2", data)
+
+    assert state is not None
+    assert state.collect_fee_mode == 1  # Meteora CollectFeeMode::OnlyB
+    assert state.pool_fee_numerator == 100_000
+    assert state.damm_base_fee_mode == 0
+    assert state.pool_fee_bps == 1.0
+
+    now = pd.Timestamp.now(tz="UTC")
+    market_id = f"solana:meteora-damm-v2:{pool_address}"
+    monitor = SolanaDexMarketMonitor()
+    monitor.markets[market_id] = DexMarketSnapshot(
+        market_id,
+        "solana",
+        "meteora-damm-v2",
+        pool_address,
+        state.mint_a,
+        state.mint_b,
+        "SOL",
+        "TOKEN",
+        1.0,
+        1.0,
+        1.0,
+        30_000.0,
+        1_000.0,
+        1,
+        1,
+        None,
+        None,
+        now,
+        "fixture",
+    )
+    live_slot = state.damm_activation_point + 100
+    monitor._current_slot = live_slot
+    monitor._current_slot_updated_at = now
+    monitor._apply_pool_state(pool_address, state, live_slot)
+
+    dashboard_row = monitor.markets[market_id]
+    assert dashboard_row.pool_fee_bps == 1.0
+    assert dashboard_row.pool_fee_source == "meteora-damm-v2-pool-account"
 
 
 def test_meteora_damm_v2_slot_scheduler_uses_live_slot_and_current_dynamic_fee() -> None:

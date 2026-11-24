@@ -713,18 +713,18 @@ def _decode_onchain_pool(
         fee_version = data[8 + 478]
         protocol_fee_percent = data[48]
         compounding_fee_bps = _u16(data, 54)
-        base_fee_mode = data[8 + 8 + 8]
+        base_fee_mode = data[16]
         dynamic_fee_initialized = data[8 + 48]
         dynamic_fee_control = _u32(data, 68)
         dynamic_bin_step = _u16(data, 72)
         dynamic_max_volatility = _u32(data, 64)
         activation_type = data[480]
-        number_of_periods = _u16(data, 30)
-        period_frequency = _u64(data, 32)
-        reduction_factor = _u64(data, 40)
-        fee_numerator = _u64(data, 8 + 8)
+        number_of_periods = _u16(data, 22)
+        fee_numerator = _u64(data, 8)
+        period_frequency = _u64(data, 24) if base_fee_mode in (0, 1) else 0
+        reduction_factor = _u64(data, 32)
         if (
-            collect_fee_mode != 2
+            collect_fee_mode not in (0, 1, 2)
             or base_fee_mode not in (0, 1, 2, 3, 4)
             or fee_version not in (0, 1)
             or dynamic_fee_initialized not in (0, 1)
@@ -734,17 +734,20 @@ def _decode_onchain_pool(
             )
         ):
             return None
-        if base_fee_mode in (0, 1) and (
-            activation_type not in (0, 1)
-            or number_of_periods == 0
-            or period_frequency == 0
-            or reduction_factor == 0
-            or (base_fee_mode == 1 and reduction_factor >= 10_000)
-            or (base_fee_mode == 0 and reduction_factor * number_of_periods > fee_numerator)
-        ):
-            return None
-        sqrt_price_step_bps = _u32(data, 32) if base_fee_mode in (3, 4) else 0
-        scheduler_expiration_duration = _u32(data, 36) if base_fee_mode in (3, 4) else 0
+        if base_fee_mode in (0, 1):
+            schedule_values = (number_of_periods, period_frequency, reduction_factor)
+            if any(schedule_values) and (
+                activation_type not in (0, 1)
+                or any(value == 0 for value in schedule_values)
+                or (base_fee_mode == 1 and reduction_factor >= 10_000)
+                or (
+                    base_fee_mode == 0
+                    and reduction_factor * number_of_periods > fee_numerator
+                )
+            ):
+                return None
+        sqrt_price_step_bps = _u32(data, 24) if base_fee_mode in (3, 4) else 0
+        scheduler_expiration_duration = _u32(data, 28) if base_fee_mode in (3, 4) else 0
         if base_fee_mode in (3, 4) and (
             activation_type not in (0, 1)
             or number_of_periods == 0
@@ -763,7 +766,9 @@ def _decode_onchain_pool(
             return None
         reserve_a, reserve_b = _u64(data, 680), _u64(data, 688)
         maximum_fee = 500_000_000 if fee_version == 0 else 990_000_000
-        if reserve_a <= 0 or reserve_b <= 0 or fee_numerator > maximum_fee:
+        if fee_numerator > maximum_fee or (
+            collect_fee_mode == 2 and (reserve_a <= 0 or reserve_b <= 0)
+        ):
             return None
         return OnchainPoolState(
             dex_id,

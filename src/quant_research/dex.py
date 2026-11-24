@@ -918,20 +918,30 @@ def meteora_damm_v2_fee_numerator(
 
     fee_numerator = state.fee_numerator
     if state.base_fee_mode in (0, 1):
-        if state.fee_period_frequency <= 0 or state.fee_number_of_periods <= 0:
-            raise UnsupportedPoolState("DAMM v2 time scheduler parameters are unavailable")
-        if current_point is None:
-            raise UnsupportedPoolState("DAMM v2 current slot is unavailable")
-        period = (
-            state.fee_number_of_periods
-            if current_point < state.activation_point
-            else min(
-                state.fee_number_of_periods,
-                (current_point - state.activation_point) // state.fee_period_frequency,
-            )
+        schedule_values = (
+            state.fee_period_frequency,
+            state.fee_number_of_periods,
+            state.fee_reduction_factor,
         )
+        if any(schedule_values) and any(value <= 0 for value in schedule_values):
+            raise UnsupportedPoolState("DAMM v2 time scheduler parameters are incomplete")
+        period = 0
+        if any(schedule_values):
+            if current_point is None:
+                raise UnsupportedPoolState("DAMM v2 current slot is unavailable")
+            period = (
+                state.fee_number_of_periods
+                if current_point < state.activation_point
+                else min(
+                    state.fee_number_of_periods,
+                    (current_point - state.activation_point) // state.fee_period_frequency,
+                )
+            )
         if state.base_fee_mode == 0:
-            if state.fee_reduction_factor * state.fee_number_of_periods > state.fee_numerator:
+            if (
+                state.fee_reduction_factor * state.fee_number_of_periods
+                > state.fee_numerator
+            ):
                 raise UnsupportedPoolState("DAMM v2 linear time scheduler underflows its fee")
             fee_numerator = state.fee_numerator - period * state.fee_reduction_factor
         else:
