@@ -216,6 +216,70 @@ def test_dex_payload_includes_fee_aware_indicative_routes() -> None:
     assert payload["health"]["pool_fee_known"] == 2
     assert payload["health"]["pool_fee_reported"] == 1
     assert payload["health"]["pool_fee_protocol_decoded"] == 1
+    assert payload["health"]["pool_fee_coverage_by_dex"] == {
+        "raydium": {
+            "pools": 1,
+            "known": 1,
+            "protocol_decoded": 0,
+            "reported": 1,
+            "unknown": 0,
+        },
+        "pumpswap": {
+            "pools": 1,
+            "known": 1,
+            "protocol_decoded": 1,
+            "reported": 0,
+            "unknown": 0,
+        },
+    }
+
+
+def test_launchlab_fee_is_present_in_dashboard_row_and_dex_coverage() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:raydium-launchlab:pool",
+        "solana",
+        "raydium-launchlab",
+        "pool",
+        "token",
+        "quote",
+        "TOKEN",
+        "QUOTE",
+        1.0,
+        1.0,
+        1.0,
+        5_000.0,
+        1_000.0,
+        1,
+        1,
+        123.45,
+        None,
+        now,
+        "solana-account-notification",
+        pool_fee_source="launchlab-config-account",
+    )
+    monitor = SimpleNamespace(
+        snapshot=lambda: ([market], {}),
+        route_opportunities_snapshot=lambda: [],
+        refresh_interval=30.0,
+        discovery_interval=60.0,
+        websocket_url="wss://example.invalid",
+    )
+    state = object.__new__(_DashboardState)
+    state.dex_monitor = monitor
+
+    payload = state._dex_payload([])
+
+    row = next(item for item in payload["markets"] if item["dex_id"] == "raydium-launchlab")
+    assert row["pool_fee_bps"] == 123.45
+    assert row["pool_fee_source"] == "launchlab-config-account"
+    assert payload["health"]["pool_fee_coverage_by_dex"]["raydium-launchlab"] == {
+        "pools": 1,
+        "known": 1,
+        "protocol_decoded": 1,
+        "reported": 0,
+        "unknown": 0,
+    }
 
 
 def test_indicative_route_applies_both_known_pool_fees() -> None:
