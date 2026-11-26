@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Account update diagnostics</title>
+  <style>
+    body { max-width: 760px; margin: 8vh auto; padding: 0 24px 48px; color: #202124; font: 15px system-ui, sans-serif; }
+    h1 { margin-bottom: 10px; font-size: 1.35rem; font-weight: 600; }
+    p, .status, .label, .row span:first-child { color: #666; }
+    .count { margin: 24px 0 8px; font-size: clamp(4rem, 18vw, 7rem); line-height: 1; font-variant-numeric: tabular-nums; }
+    .detail { margin-top: 24px; line-height: 1.55; }
+    .group { margin-top: 24px; padding-top: 14px; border-top: 1px solid #e5e7eb; }
+    .group h2 { margin: 0 0 8px; color: #333; font-size: .9rem; font-weight: 650; }
+    .row { display: grid; grid-template-columns: minmax(190px, 250px) 1fr; gap: 12px; padding: 4px 0; }
+    .row span:last-child { overflow-wrap: anywhere; color: #222; font-variant-numeric: tabular-nums; }
+    .connected { color: #16803c; }
+    .error { color: #b42318; }
+    .toolbar { display:flex; align-items:center; gap:12px; margin:16px 0; }
+    .toolbar button { padding:7px 11px; border:1px solid #d1d5db; border-radius:6px; background:white; cursor:pointer; }
+    .peaks { color:#333; font-size:13px; }
+    @media (max-width: 540px) { body { margin-top: 7vh; padding: 0 16px 36px; } .row { grid-template-columns: 1fr; gap: 0; padding: 6px 0; } }
+  </style>
+</head>
+<body>
+  <h1>Solana account update listener</h1>
+  <p>Displays the website feed and listener health. Pool discovery is handled by a separate process.</p>
+  <div id="status" class="status">Connecting…</div>
+  <div class="toolbar"><button id="pause">Pause display</button><span id="peaks" class="peaks">60s peaks: collecting…</span></div>
+  <div id="count" class="count">0</div>
+  <div class="label">website WebSocket frames received this session</div>
+  <div class="detail">
+    <section class="group">
+      <h2>Website feed</h2>
+      <div class="row"><span>Endpoint</span><span id="endpoint"></span></div>
+      <div class="row"><span>Last message</span><span id="last">—</span></div>
+      <div class="row"><span>Pool rows in latest frame</span><span id="batch">—</span></div>
+      <div class="row"><span>Pool rows received / coalesced / sent</span><span id="pool-flow">—</span></div>
+      <div class="row"><span>Backend queue delay / previous send</span><span id="delivery">—</span></div>
+      <div class="row"><span>Update source</span><span id="source">—</span></div>
+    </section>
+    <section class="group">
+      <h2>Listener status</h2>
+      <div class="row"><span>Account update rate</span><span id="rate">—</span></div>
+      <div class="row"><span>Subscribed accounts live / desired</span><span id="subscriptions">—</span></div>
+      <div class="row"><span>Account update handler average</span><span id="handler">—</span></div>
+      <div class="row"><span>Processing stages (rolling 60s)</span><span id="stages">—</span></div>
+      <div class="row"><span>Aggregate handler time (last 10s)</span><span id="busy">—</span></div>
+      <div class="row"><span>Cycle candidates / route compute (rolling 60s)</span><span id="routes">—</span></div>
+      <div class="row"><span>Tracking filter</span><span id="route-filter">—</span></div>
+      <div class="row"><span>Finder catalog</span><span id="catalog">—</span></div>
+      <div class="row"><span>Cycle-eligible pools / mints in cycles</span><span id="eligible">—</span></div>
+      <div class="row"><span>Pools selected for monitoring</span><span id="selected">—</span></div>
+      <div class="row"><span>Pool selection ranking</span><span>Base mint and maximum cycle depth filter the cycle graph first. Relevant complete cycles are then ranked by 24-hour activity, reliable liquidity, and account cost; 10% is reserved for exploration. Plan refreshes on filter changes and periodically.</span></div>
+      <div class="row"><span>Program subscriptions</span><span>Disabled in this app</span></div>
+      <div class="row"><span>Last listener error</span><span id="error">—</span></div>
+    </section>
+  </div>
+  <script>
+    const $ = selector => document.querySelector(selector);
+    const endpoint = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/quotes`;
+    $('#endpoint').textContent = endpoint;
+    let received = 0;
+    let socket;
+    let paused = false;
+    const recent = [];
+    const stageWindow = [];
+    let previousStageMs = null;
+    let previousStageCalls = null;
+    let previousRouteCalculationTotal = null;
+    const routeCalculationWindow = [];
+    $('#pause').addEventListener('click',()=>{paused=!paused;$('#pause').textContent=paused?'Resume display':'Pause display';$('#status').textContent=paused?'Display paused; feed monitoring continues':'Connected';});
+    function connect() {
+      $('#status').className = 'status';
+      $('#status').textContent = 'Connecting…';
+      socket = new WebSocket(endpoint);
+      socket.onopen = () => {
+        $('#status').className = 'connected';
+        $('#status').textContent = 'Connected';
+        socket.send(JSON.stringify({type: 'visible_symbols', symbols: []}));
+      };
+      socket.onmessage = event => {
+        received += 1;
+        $('#count').textContent = received;
+        $('#last').textContent = new Date().toLocaleTimeString();
+        let message;
+        try { message = JSON.parse(event.data); } catch { return; }
+        const d = message.diagnostics || {};
+        const dex = d.dex || message.dex?.health || {};
+        const now=Date.now();
+        recent.push({at:now,queue:Number(d.queue_ms)||0,busy:Number(d.recent_handler?.utilization_pct)||0,handler:Number(d.account_handler_count?d.account_handler_ms_total/d.account_handler_count:0)});
+        while(recent.length&&recent[0].at<now-60000)recent.shift();
+        const peak=key=>Math.max(0,...recent.map(item=>item[key]));
+        $('#peaks').textContent=`60s peaks: queue ${peak('queue').toFixed(0)} ms · handler ${peak('handler').toFixed(0)} ms/update · work ${peak('busy').toFixed(0)}%`;
+        if(paused)return;
+        $('#batch').textContent = message.markets?.length ?? 'snapshot/control';
+        $('#pool-flow').textContent = `received ${d.pool_rows_received ?? '—'} · coalesced ${d.pool_rows_coalesced ?? '—'} · sent ${d.pool_rows_sent ?? '—'}`;
+        $('#delivery').textContent = `${Number(d.queue_ms || 0).toFixed(1)} ms · ${Number(d.previous_send_ms || 0).toFixed(1)} ms`;
+        $('#source').textContent = d.sources?.join(', ') || '—';
+        $('#rate').textContent = `${Number(d.account_messages_per_second || dex.account_messages_per_second || 0).toFixed(1)} updates/s`;
+        $('#subscriptions').textContent = `${dex.healthy_account_subscriptions ?? d.healthy_account_subscriptions ?? 0} / ${dex.account_subscriptions ?? d.account_subscriptions ?? 0}`;
+        const count = Number(d.account_handler_count || 0);
+        const total = Number(d.account_handler_ms_total || 0);
+        $('#handler').textContent = `${count ? (total / count).toFixed(2) : '0.00'} ms/update`;
+        const stageTotals=d.stage_ms_total||{};
+        const stageCalls=d.stage_call_count||{};
+        if(previousStageMs){
+          Object.entries(stageTotals).forEach(([name,totalMs])=>{const ms=Math.max(0,Number(totalMs)-Number(previousStageMs[name]||0));const calls=Math.max(0,Number(stageCalls[name]||0)-Number(previousStageCalls[name]||0));if(calls)stageWindow.push({at:now,name,ms,calls});});
+        }
+        while(stageWindow.length&&stageWindow[0].at<now-60000)stageWindow.shift();
+        const stageSums=new Map();stageWindow.forEach(item=>{const total=stageSums.get(item.name)||{ms:0,calls:0};total.ms+=item.ms;total.calls+=item.calls;stageSums.set(item.name,total);});
+        const stageRows=[...stageSums].sort((a,b)=>b[1].ms-a[1].ms).map(([name,total])=>`${name} ${total.ms.toFixed(1)} ms / ${total.calls} calls (${(total.ms/total.calls).toFixed(1)} ms avg)`);
+        $('#stages').textContent=stageRows.length?stageRows.join(' · '):'Collecting stage timings…';
+        previousStageMs={...stageTotals};previousStageCalls={...stageCalls};
+        const handlerWindow=d.recent_handler||{};
+        $('#busy').textContent=`${Number(handlerWindow.utilization_pct||0).toFixed(2)}% · ${handlerWindow.account_count||0} account + ${handlerWindow.program_count||0} program updates`;
+        const routeCalculations=Number(d.route_calculation_count_total||0);
+        if(previousRouteCalculationTotal!==null)routeCalculationWindow.push({at:now,count:Math.max(0,routeCalculations-previousRouteCalculationTotal)});
+        previousRouteCalculationTotal=routeCalculations;
+        while(routeCalculationWindow.length&&routeCalculationWindow[0].at<now-60000)routeCalculationWindow.shift();
+        const routeCalculations60s=routeCalculationWindow.reduce((sum,item)=>sum+item.count,0);
+        const routeStage=stageSums.get('route_recompute')||{ms:0,calls:0};
+        const routeCorePct=routeStage.ms/600;
+        const routeWaitStage=stageSums.get('route_lock_wait')||{ms:0,calls:0};
+        $('#routes').textContent=`${Number(d.route_quote_ready_pool_count_last||0).toLocaleString()} quote-ready pools · ${Number(d.route_quote_ready_mint_count_last||0).toLocaleString()} selected base mints · ${Number(d.route_calculation_count_last||0).toLocaleString()} candidates latest (${Number(d.route_opportunity_count_last||0).toLocaleString()} retained) · ${routeCalculations60s.toLocaleString()} / 60s · compute ${routeStage.ms.toFixed(1)} ms (${routeCorePct.toFixed(2)}% of one core) + lock wait ${routeWaitStage.ms.toFixed(1)} ms / ${routeStage.calls} runs`;
+        const bases=d.route_base_mints??dex.route_base_mints??[];
+        const depth=d.route_graph_max_depth??dex.route_graph_max_depth??4;
+        $('#route-filter').textContent=`${bases.length?bases.join(', '):'all base mints'} · max ${depth} hops`;
+        const countLabel = value => Number.isFinite(Number(value)) ? Number(value).toLocaleString() : '—';
+        $('#catalog').textContent = `${countLabel(d.catalog_pool_count ?? dex.catalog_pool_count ?? dex.discovered_pools)} pools · ${countLabel(d.catalog_token_count ?? dex.catalog_token_count)} distinct mint addresses`;
+        $('#eligible').textContent = `${countLabel(d.listener_eligible_pool_count ?? d.eligible_pool_count ?? dex.listener_eligible_pools ?? dex.eligible_pools)} pools · ${countLabel(d.qualifying_mint_count ?? d.cycle_mint_count ?? dex.qualifying_mint_count ?? dex.unique_tokens)} mints`;
+        $('#selected').textContent = `${countLabel(d.selected_pool_count ?? d.listener_pool_count ?? dex.selected_pool_count ?? dex.listener_pool_count)} pools`;
+        $('#error').textContent = dex.last_error || d.last_error || 'None';
+      };
+      socket.onerror = () => { $('#status').className = 'error'; $('#status').textContent = 'Connection error'; };
+      socket.onclose = () => { $('#status').className = 'status'; $('#status').textContent = 'Disconnected; reconnecting…'; setTimeout(connect, 1500); };
+    }
+    connect();
+  </script>
+</body>
+</html>

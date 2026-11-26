@@ -366,9 +366,11 @@ def parse_token_2022_transfer_fee_config(
 
     if len(data) == 82:
         return None, True
-    if len(data) < 83 or data[82] != 1:  # AccountType::Mint
+    # Extended Token-2022 mints keep the 82-byte base mint layout, pad it to
+    # the 165-byte token-account base size, then store AccountType and TLVs.
+    if len(data) < 166 or any(data[82:165]) or data[165] != 1:  # AccountType::Mint
         return None, False
-    cursor = 83
+    cursor = 166
     config: TokenTransferFeeConfig | None = None
     while cursor < len(data):
         if not any(data[cursor:]):

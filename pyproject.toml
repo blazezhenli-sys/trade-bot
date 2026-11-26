@@ -26,6 +26,7 @@ dependencies = [
     "redis>=5,<6",
     "ccxt>=4.5.64,<4.5.65",
     "websockets>=13,<18",
+    "python-dotenv>=1,<2",
 ]
 
 [project.optional-dependencies]
@@ -38,6 +39,7 @@ dev = [
 [project.scripts]
 quant-research = "quant_research.cli:main"
 crypto-dashboard = "quant_research.web_dashboard:main"
+solana-pool-finder = "quant_research.solana_pool_finder:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/quant_research"]

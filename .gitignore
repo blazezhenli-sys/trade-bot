@@ -9,6 +9,7 @@ data/cache/
 data/*.csv
 data/*.parquet
 data/*.metadata.json
+data/*.sqlite3
 dist/
 build/
 /native/dlmm-quote/target/

@@ -2,6 +2,8 @@ import asyncio
 import base64
 import hashlib
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -38,6 +40,8 @@ from quant_research.dex_market_data import (
     DexScreenerClient,
     GeckoTerminalClient,
     GeckoTerminalRateLimitError,
+    PoolLiquidityObservation,
+    SolanaDexCatalog,
     OnchainPoolDiscovery,
     OnchainPoolState,
     SolanaDexMarketMonitor,
@@ -49,6 +53,7 @@ from quant_research.dex_market_data import (
     _decode_concentrated_tick_array,
     _decode_dbc_config,
     _decode_launchlab_config,
+    _decode_meteora_dynamic_vault_token_account,
     _decode_meteora_bin_array,
     _decode_onchain_pool,
     _decode_pancakeswap_clmm_amm_config,
@@ -532,6 +537,11 @@ def test_pump_fun_pool_state_subscription_is_bounded_to_selected_markets() -> No
     monitor = SolanaDexMarketMonitor()
     monitor.markets["solana:pump-fun:curve"] = snapshot("pump-fun", "curve", WRAPPED_SOL_MINT)
     monitor.markets["solana:raydium-cpmm:other"] = snapshot("raydium-cpmm", "other", "other-quote")
+    for address in ("curve", "other"):
+        monitor._liquidity_observations[address] = PoolLiquidityObservation(
+            1, 1, None, now, "valid"
+        )
+    monitor._sync_liquidity_stats()
 
     monitor._refresh_account_descriptors()
 
@@ -539,23 +549,25 @@ def test_pump_fun_pool_state_subscription_is_bounded_to_selected_markets() -> No
     assert monitor._account_roles["curve"] == ("pool_state", "curve")
 
 
-def test_monitor_only_exposes_tokens_with_two_active_pools() -> None:
+def test_monitor_requires_onchain_reserves_and_two_distinct_dexes() -> None:
     now = pd.Timestamp.now(tz="UTC")
 
-    def pool(pool_address: str, base_mint: str, liquidity: float) -> DexMarketSnapshot:
+    def pool(
+        pool_address: str, dex_id: str, base_mint: str, quote_mint: str
+    ) -> DexMarketSnapshot:
         return DexMarketSnapshot(
-            f"solana:raydium:{pool_address}",
+            f"solana:{dex_id}:{pool_address}",
             "solana",
-            "raydium",
+            dex_id,
             pool_address,
             base_mint,
-            f"quote-{pool_address}",
+            quote_mint,
             "BASE",
             "SOL",
             1.0,
             0.01,
             100.0,
-            liquidity,
+            0.0,
             100.0,
             1,
             1,
@@ -568,13 +580,27 @@ def test_monitor_only_exposes_tokens_with_two_active_pools() -> None:
     monitor = SolanaDexMarketMonitor(max_monitored_pools=10)
     monitor._merge(
         [
-            pool("shared-1", "shared", 1000.0),
-            pool("shared-2", "shared", 500.0),
-            pool("single", "single", 1000.0),
-            pool("empty-1", "empty", 0.0),
-            pool("empty-2", "empty", 0.0),
+            pool("shared-1", "raydium-cpmm", "shared", "quote-a"),
+            pool("shared-2", "orca-whirlpool", "shared", "quote-b"),
+            pool("single-1", "raydium-cpmm", "single", "quote-c"),
+            pool("single-2", "raydium-cpmm", "single", "quote-d"),
+            pool("empty-1", "raydium-cpmm", "empty", "quote-e"),
+            pool("empty-2", "orca-whirlpool", "empty", "quote-f"),
         ]
     )
+    for address in ("shared-1", "shared-2", "single-1", "single-2"):
+        monitor._liquidity_observations[address] = PoolLiquidityObservation(
+            100,
+            200,
+            1 if address == "shared-2" else None,
+            now,
+            "valid",
+        )
+    for address in ("empty-1", "empty-2"):
+        monitor._liquidity_observations[address] = PoolLiquidityObservation(
+            0, 200, None, now, "empty"
+        )
+    monitor._sync_liquidity_stats()
 
     markets, stats = monitor.snapshot()
 
@@ -583,14 +609,32 @@ def test_monitor_only_exposes_tokens_with_two_active_pools() -> None:
     assert stats["eligible_tokens"] == 1
 
 
+def test_unknown_api_dex_ids_remain_pending_until_onchain_owner_check() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    market = DexMarketSnapshot(
+        "solana:meteora:pool", "solana", "meteora", "pool", "mint-a", "mint-b",
+        "A", "B", None, None, None, None, None, 0, 0, None, None, now,
+        "dexscreener",
+    )
+    monitor = SolanaDexMarketMonitor()
+    monitor._merge([market])
+
+    monitor._sync_liquidity_stats()
+
+    assert monitor._next_validation_pool_addresses() == ("pool",)
+    assert monitor.stats.liquidity_pending_pools == 1
+    assert monitor.stats.liquidity_unsupported_pools == 0
+    assert monitor._market_payload(market)["liquidity_validation"]["status"] == "pending"
+
+
 def test_monitor_qualifies_a_token_when_it_is_the_quote_side() -> None:
     now = pd.Timestamp.now(tz="UTC")
 
-    def pool(pool_address: str, base_mint: str) -> DexMarketSnapshot:
+    def pool(pool_address: str, dex_id: str, base_mint: str) -> DexMarketSnapshot:
         return DexMarketSnapshot(
-            f"solana:raydium:{pool_address}",
+            f"solana:{dex_id}:{pool_address}",
             "solana",
-            "raydium",
+            dex_id,
             pool_address,
             base_mint,
             "shared-quote",
@@ -599,7 +643,7 @@ def test_monitor_qualifies_a_token_when_it_is_the_quote_side() -> None:
             1.0,
             0.01,
             100.0,
-            1000.0,
+            0.0,
             100.0,
             1,
             1,
@@ -610,12 +654,218 @@ def test_monitor_qualifies_a_token_when_it_is_the_quote_side() -> None:
         )
 
     monitor = SolanaDexMarketMonitor(max_monitored_pools=10)
-    monitor._merge([pool("quote-1", "base-a"), pool("quote-2", "base-b")])
+    monitor._merge(
+        [pool("quote-1", "raydium-cpmm", "base-a"), pool("quote-2", "orca-whirlpool", "base-b")]
+    )
+    for address in ("quote-1", "quote-2"):
+        monitor._liquidity_observations[address] = PoolLiquidityObservation(
+            1, 1, 1 if address == "quote-2" else None, now, "valid"
+        )
+    monitor._sync_liquidity_stats()
 
     markets, stats = monitor.snapshot()
 
     assert {market.pool_address for market in markets} == {"quote-1", "quote-2"}
     assert stats["eligible_tokens"] == 1
+
+
+def test_concentrated_pool_needs_positive_active_liquidity() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    monitor = SolanaDexMarketMonitor()
+
+    def market(address: str, dex_id: str) -> DexMarketSnapshot:
+        return DexMarketSnapshot(
+            f"solana:{dex_id}:{address}", "solana", dex_id, address,
+            "shared-token", f"quote-{address}", "TOKEN", "QUOTE",
+            1.0, 1.0, 1.0, 0.0, 0.0, 0, 0, None, None, now, "geckoterminal",
+        )
+
+    monitor._merge([market("clmm", "raydium-clmm"), market("cpmm", "raydium-cpmm")])
+    monitor._liquidity_observations["clmm"] = PoolLiquidityObservation(100, 100, 0, now, "empty")
+    monitor._liquidity_observations["cpmm"] = PoolLiquidityObservation(100, 100, None, now, "valid")
+    assert monitor.snapshot()[0] == []
+    monitor._liquidity_observations["clmm"] = PoolLiquidityObservation(100, 100, 10, now, "valid")
+    assert {row.pool_address for row in monitor.snapshot()[0]} == {"clmm", "cpmm"}
+
+
+def test_catalog_persists_pools_observations_and_crawl_checkpoint(tmp_path: Path) -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    path = tmp_path / "catalog.sqlite3"
+    catalog = SolanaDexCatalog(path)
+    markets = [
+        DexMarketSnapshot(
+            f"solana:{dex}:{address}", "solana", dex, address, "mint", f"quote-{address}",
+            "MINT", "QUOTE", None, None, None, 0.0, None, 0, 0, None, None, now, "geckoterminal",
+        )
+        for dex, address in (("raydium-cpmm", "one"), ("orca-whirlpool", "two"))
+    ]
+    for market in markets:
+        catalog.save_market(
+            market,
+            PoolLiquidityObservation(
+                5, 7, 1 if market.dex_id == "orca-whirlpool" else None, now, "valid"
+            ),
+        )
+    catalog.checkpoint("gecko_cursor", "12")
+    catalog.close()
+
+    reopened = SolanaDexCatalog(path)
+    restored, observations, checkpoints = reopened.load()
+    assert {market.pool_address for market in restored} == {"one", "two"}
+    assert observations["one"].reserve_a == 5
+    assert checkpoints["gecko_cursor"] == "12"
+    monitor = SolanaDexMarketMonitor(catalog=reopened)
+    assert {market.pool_address for market in monitor.snapshot()[0]} == {"one", "two"}
+    reopened.close()
+
+
+def test_incremental_gecko_crawl_fetches_one_page_and_retries_rate_limited_cursor(monkeypatch) -> None:
+    client = GeckoTerminalClient(min_request_interval=0, discovery_pages=1)
+    calls: list[str] = []
+
+    def fake_get(path: str):
+        calls.append(path)
+        if len(calls) == 2:
+            raise GeckoTerminalRateLimitError(path, 30)
+        return {"data": [_pool_row()]}
+
+    monkeypatch.setattr(client, "_get", fake_get)
+    first, cursor, path = client.discover_page(0)
+    assert len(first) == 1
+    assert path == "/networks/solana/new_pools?page=1"
+    assert cursor == 1
+    retry, next_cursor, retry_path = client.discover_page(cursor)
+    assert retry == ()
+    assert next_cursor == cursor
+    assert retry_path == "/networks/solana/pools?page=1"
+    assert calls == [
+        "/networks/solana/new_pools?page=1",
+        "/networks/solana/pools?page=1",
+    ]
+
+
+def test_monitor_discovery_accepts_tuple_results_from_both_api_clients(monkeypatch) -> None:
+    monitor = SolanaDexMarketMonitor()
+    monitor.onchain_discovery = None
+    monkeypatch.setattr(
+        monitor.client,
+        "discover_page",
+        lambda cursor: ((), cursor + 1, "/networks/solana/new_pools?page=1"),
+    )
+    monkeypatch.setattr(monitor.secondary_client, "discover", lambda: ())
+    monkeypatch.setattr(monitor, "_resolve_protocol_fees", lambda: None)
+
+    monitor._crawl_catalog_page()
+    monitor._discover()
+
+    assert monitor.stats.catalog_cursor == 1
+
+
+def test_catalog_crawl_uses_remaining_gecko_request_budget() -> None:
+    client = GeckoTerminalClient(min_request_interval=6.0)
+    monitor = SolanaDexMarketMonitor(client, refresh_interval=30.0)
+
+    assert monitor.catalog_crawl_interval_seconds == 10.0
+
+
+def test_catalog_merge_can_run_while_monitor_snapshots_are_read() -> None:
+    monitor = SolanaDexMarketMonitor(route_calculations_enabled=False)
+    now = pd.Timestamp.now(tz="UTC")
+
+    def write_catalog() -> None:
+        for index in range(100):
+            monitor._merge(
+                [
+                    DexMarketSnapshot(
+                        f"solana:raydium-cpmm:pool-{index}", "solana", "raydium-cpmm",
+                        f"pool-{index}", f"mint-{index}", "quote", "TOKEN", "QUOTE",
+                        None, None, None, None, None, 0, 0, None, None, now, "geckoterminal",
+                    )
+                ]
+            )
+
+    def read_snapshots() -> None:
+        for _ in range(100):
+            monitor._eligible_mints()
+            monitor._eligible_markets()
+            monitor._sync_liquidity_stats()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        writer = executor.submit(write_catalog)
+        reader = executor.submit(read_snapshots)
+        writer.result()
+        reader.result()
+
+
+def test_refresh_rotates_onchain_validation_without_waiting_for_catalog_page(monkeypatch) -> None:
+    monitor = SolanaDexMarketMonitor()
+    validated = []
+    monkeypatch.setattr(monitor.client, "refresh", lambda addresses: ())
+    monkeypatch.setattr(monitor, "_discover_onchain", lambda: validated.append(True))
+    monkeypatch.setattr(monitor, "_resolve_protocol_fees", lambda: None)
+
+    monitor._refresh()
+
+    assert validated == [True]
+
+
+def test_validation_batch_scales_to_keep_large_catalogs_fresh() -> None:
+    monitor = SolanaDexMarketMonitor(refresh_interval=30.0)
+
+    assert monitor._validation_batch_size(100) == 20
+    assert monitor._validation_batch_size(391) == 49
+    assert monitor._validation_batch_size(2_000) == 250
+
+
+def test_damm_v1_pool_decoder_reads_mints_and_vaults() -> None:
+    raw = bytearray(168)
+    raw[:8] = _anchor_discriminator("Pool")
+    raw[40:72] = bytes([1]) * 32
+    raw[72:104] = bytes([2]) * 32
+    raw[104:136] = bytes([3]) * 32
+    raw[136:168] = bytes([4]) * 32
+
+    state = _decode_onchain_pool("meteora-damm-v1", bytes(raw))
+
+    assert state is not None
+    assert state.mint_a == _base58_encode(bytes([1]) * 32)
+    assert state.mint_b == _base58_encode(bytes([2]) * 32)
+    assert state.vault_a == _base58_encode(bytes([3]) * 32)
+    assert state.vault_b == _base58_encode(bytes([4]) * 32)
+
+
+def test_meteora_dynamic_vault_decoder_resolves_spl_token_vault() -> None:
+    raw = bytearray(51)
+    raw[:8] = _anchor_discriminator("Vault")
+    raw[19:51] = bytes([5]) * 32
+
+    assert _decode_meteora_dynamic_vault_token_account(bytes(raw)) == _base58_encode(
+        bytes([5]) * 32
+    )
+    assert _decode_meteora_dynamic_vault_token_account(b"not a vault") is None
+
+
+def test_reserve_validation_uses_both_raw_vault_balances() -> None:
+    now = pd.Timestamp.now(tz="UTC")
+    monitor = SolanaDexMarketMonitor()
+    market = DexMarketSnapshot(
+        "solana:raydium-cpmm:pool", "solana", "raydium-cpmm", "pool",
+        "mint-a", "mint-b", "A", "B", None, None, None, 0.0, None,
+        0, 0, None, None, now, "geckoterminal",
+    )
+    monitor._merge([market])
+    monitor._pool_states["pool"] = OnchainPoolState(
+        "raydium-cpmm", "mint-a", "mint-b", "vault-a", "vault-b"
+    )
+    monitor._vault_raw_amounts.update({"vault-a": 10, "vault-b": 20})
+    monitor._vault_updated_at.update({"vault-a": now, "vault-b": now})
+
+    monitor._refresh_pool_liquidity_observation("pool")
+    assert monitor._pool_is_active(market)
+    monitor._vault_raw_amounts["vault-b"] = 0
+    monitor._refresh_pool_liquidity_observation("pool")
+    assert not monitor._pool_is_active(market)
+    assert monitor._liquidity_observations["pool"].status == "empty"
 
 
 def test_discovery_keeps_successful_pages_when_gecko_rate_limits(monkeypatch) -> None:
@@ -1059,6 +1309,17 @@ def test_launchlab_supported_curve_configs_refresh_pool_fee_and_quote_rows() -> 
         state = decoded_pool
         monitor._launchlab_config_fees[config_address] = (curve_type, rate)
         monitor._pool_states[pool_address] = state
+        monitor._vault_raw_amounts[state.vault_a] = 100
+        monitor._vault_raw_amounts[state.vault_b] = 100
+        monitor._vault_updated_at[state.vault_a] = now
+        monitor._vault_updated_at[state.vault_b] = now
+        monitor._liquidity_observations[pool_address] = PoolLiquidityObservation(
+            100, 100, None, now, "valid"
+        )
+        monitor._liquidity_observations[f"other-{pool_address}"] = PoolLiquidityObservation(
+            100, 100, None, now, "valid"
+        )
+        monitor._sync_liquidity_stats()
         monitor._apply_pool_state(pool_address, state)
 
         row = monitor.markets[market_id]
@@ -1269,6 +1530,40 @@ def test_multiple_account_snapshots_retain_each_accounts_context_slot(monkeypatc
     assert set(accounts) == {"pool-a", "pool-b"}
     assert discovery.last_multiple_accounts_slot == 305
     assert discovery.last_account_slots == slots
+
+
+def test_partitioned_program_scan_covers_all_first_byte_prefixes(monkeypatch) -> None:
+    discovery = SolanaProgramPoolDiscovery()
+    seen: set[bytes] = set()
+    from threading import Lock
+
+    seen_lock = Lock()
+
+    def fake_rpc(method, params):
+        assert method == "getProgramAccounts"
+        partition = params[1]["filters"][-1]["memcmp"]
+        prefix = partition["bytes"]
+        # The leading-zero partition is base58 "1"; other one-byte
+        # partitions decode to one byte as well.
+        from quant_research.dex_market_data import _base58_decode
+        with seen_lock:
+            seen.add(_base58_decode(prefix))
+        return []
+
+    monkeypatch.setattr(discovery, "_rpc", fake_rpc)
+    rows = list(discovery.iter_program_accounts_partitioned(
+        "program",
+        [{"memcmp": {"offset": 0, "bytes": "discriminator"}}],
+        partition_offset=72,
+        field_length=32,
+        slice_offset=8,
+        slice_length=325,
+        concurrency=4,
+        request_budget=256,
+    ))
+
+    assert rows == []
+    assert seen == {bytes([value]) for value in range(256)}
 
 
 def test_concentrated_pool_state_refresh_rejects_older_slots() -> None:
@@ -2156,19 +2451,32 @@ def _seed_executable_route_monitor(*, stale: bool = False, missing_fee: bool = F
     return monitor
 
 
+def _wait_for_route_refresh(monitor: SolanaDexMarketMonitor) -> None:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with monitor._route_schedule_lock:
+            running = monitor._route_calculating or monitor._route_pending
+        if monitor.stats.route_recompute_count and not running:
+            return
+        time.sleep(0.01)
+    raise AssertionError("debounced route refresh did not finish")
+
+
 def test_exact_input_cycle_quotes_rank_three_hops_at_all_usdc_sizes() -> None:
     monitor = _seed_executable_route_monitor()
 
     monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(monitor)
     opportunities = monitor.route_opportunities_snapshot()
 
     assert opportunities
-    assert all(row["all_in_available"] for row in opportunities)
-    assert all(row["best_size_raw"] is not None for row in opportunities)
-    assert all(row["network_fee_usd"] > 0 for row in opportunities)
+    fee_available = [row for row in opportunities if row["all_in_available"]]
+    assert fee_available
+    assert all(row["best_size_raw"] is not None for row in fee_available)
+    assert all(row["network_fee_usd"] > 0 for row in fee_available)
     assert all(
         {sample["amount_in_raw"] for sample in row["sample_quotes"]} == set(USDC_INPUT_AMOUNTS)
-        for row in opportunities
+        for row in fee_available
     )
     assert all(
         len(sample["legs"]) == 3
@@ -2182,25 +2490,28 @@ def test_exact_input_cycle_quotes_rank_three_hops_at_all_usdc_sizes() -> None:
         for sample in row["sample_quotes"]
         for leg in sample.get("legs", [])
     )
-    assert all(row["network_costs_excluded"] is False for row in opportunities)
+    assert all(row["network_costs_excluded"] is False for row in fee_available)
 
 
 def test_exact_route_quotes_skip_stale_or_fee_unknown_pool_state() -> None:
     stale_monitor = _seed_executable_route_monitor(stale=True)
     stale_monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(stale_monitor)
     assert stale_monitor.route_opportunities_snapshot() == []
 
     unknown_fee_monitor = _seed_executable_route_monitor(missing_fee=True)
     unknown_fee_monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(unknown_fee_monitor)
     unknown_fee_routes = unknown_fee_monitor.route_opportunities_snapshot()
     assert unknown_fee_routes
     assert all(not row["all_in_available"] for row in unknown_fee_routes)
-    assert all("fee is unknown" in row["all_in_unavailable_reason"] for row in unknown_fee_routes)
+    assert any("fee is unknown" in row["all_in_unavailable_reason"] for row in unknown_fee_routes)
 
 
 def test_account_reserve_updates_recompute_route_opportunity() -> None:
     monitor = _seed_executable_route_monitor()
     monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(monitor)
     before = next(row for row in monitor.route_opportunities_snapshot() if row["all_in_available"])
     before_sample = next(
         sample for sample in before["sample_quotes"] if sample["amount_in"] == 10.0
@@ -2213,6 +2524,7 @@ def test_account_reserve_updates_recompute_route_opportunity() -> None:
             {"parsed": {"info": {"tokenAmount": {"amount": "150000000000"}}}},
         )
     )
+    _wait_for_route_refresh(monitor)
 
     after = next(
         row
@@ -2378,16 +2690,22 @@ def test_raydium_cpmm_discovery_resolves_fee_from_owned_config_account() -> None
             return (OnchainPoolDiscovery("raydium-cpmm", pool_address, state),)
 
         def get_multiple_accounts(self, addresses):
-            if config_address not in addresses:
-                return {}
-            return {
-                config_address: SolanaAccount(
+            result = {}
+            if pool_address in addresses:
+                result[pool_address] = SolanaAccount(
+                    pool_address,
+                    SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"],
+                    bytes(pool_data),
+                    1,
+                )
+            if config_address in addresses:
+                result[config_address] = SolanaAccount(
                     config_address,
                     SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"],
                     bytes(config_data),
                     1,
                 )
-            }
+            return result
 
     market = DexMarketSnapshot(
         f"solana:raydium-cpmm:{pool_address}",

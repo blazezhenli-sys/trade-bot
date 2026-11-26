@@ -112,7 +112,6 @@
       .dex-panel-head h3 { margin: 0; font-size: 14px; }
       .dex-panel-head p { margin: 5px 0 0; font-size: 12px; }
       .dex-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
-      .dex-filter { width: min(280px, 100%); }
       .dex-summary { padding: 10px 14px; color: var(--muted); font-size: 12px; }
       .dex-stat-grid { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 8px; }
       .dex-stat { border: 1px solid var(--line); border-radius: 8px; background: #18223a66; padding: 8px 10px; }
@@ -144,7 +143,7 @@
       .dex-groups { display: grid; gap: 10px; padding: 0 14px 14px; }
       .dex-coin-card { border: 1px solid var(--line); border-radius: 10px; background: #141f35aa; overflow: hidden; }
       .dex-coin-card[open] { border-color: #48649a; }
-      .dex-coin-head { display: grid; grid-template-columns: minmax(180px, 1.5fr) repeat(4, minmax(90px, 1fr)) 22px; gap: 10px; align-items: center; padding: 11px 12px; cursor: pointer; list-style: none; }
+      .dex-coin-head { display: grid; grid-template-columns: minmax(180px, 1.5fr) repeat(3, minmax(90px, 1fr)) 22px; gap: 10px; align-items: center; padding: 11px 12px; cursor: pointer; list-style: none; }
       .dex-coin-head::-webkit-details-marker { display: none; }
       .dex-coin-name { min-width: 0; }
       .dex-coin-name strong { display: block; font-size: 14px; }
@@ -154,6 +153,18 @@
       .dex-coin-stat small { text-transform: uppercase; }
       .dex-coin-chevron { color: var(--muted); text-align: center; }
       .dex-pools { border-top: 1px solid var(--line); overflow-x: auto; }
+      .route-map { margin: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: #0c1426; overflow: hidden; }
+      .route-map-toolbar { display:flex; gap:8px; padding:8px; align-items:center; }
+      .route-map canvas { display:block; width:100%; height:420px; touch-action:none; cursor:grab; }
+      .route-map canvas.dragging { cursor:grabbing; }
+      .route-base-dropdown { position:relative; min-width:min(360px,70vw); }
+      .route-base-dropdown > summary { list-style:none; border:1px solid var(--line); border-radius:7px; padding:8px 10px; background:#0c1426; color:var(--text); }
+      .route-base-dropdown > summary::-webkit-details-marker { display:none; }
+      .route-base-menu { position:absolute; z-index:5; top:calc(100% + 4px); left:0; width:min(420px,80vw); max-height:300px; overflow:auto; padding:8px; border:1px solid var(--line); border-radius:8px; background:#121a2d; box-shadow:0 12px 30px #0009; }
+      .route-base-menu label { display:flex; grid-template-columns:none; align-items:center; gap:8px; padding:5px; color:var(--text); cursor:pointer; }
+      .route-base-menu input { accent-color:#77a8ff; }
+      .route-mint-details { display:none; margin:0 8px 10px; padding:10px; border:1px solid var(--line); border-radius:7px; background:#121a2d; font-size:12px; }
+      .route-mint-details.open { display:block; }
       .dex-pool-table { width: 100%; border-collapse: collapse; font-size: 12px; }
       .dex-pool-table th, .dex-pool-table td { border-top: 1px solid #24304a; padding: 8px 10px; text-align: right; white-space: nowrap; }
       .dex-pool-table th:first-child, .dex-pool-table td:first-child { text-align: left; }
@@ -176,7 +187,6 @@
         .history-controls { grid-template-columns: 1fr 1fr; padding-left: 14px; padding-right: 14px; }
         .dex-stat-grid { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
         .dex-heading { align-items: stretch; flex-direction: column; }
-        .dex-filter { width: 100%; }
         .dex-opportunity-row { grid-template-columns: minmax(190px, 1.5fr) repeat(2, minmax(95px, 1fr)); }
         .dex-opportunity-row .dex-opportunity-metric:nth-of-type(n+4) { display: none; }
         .dex-coin-head { grid-template-columns: minmax(150px, 1.5fr) repeat(3, minmax(80px, 1fr)) 22px; }
@@ -195,7 +205,7 @@
         <div>
           <p class="eyebrow">Live markets</p>
           <h1>Crypto Market Explorer</h1>
-          <p id="app-description">Live Solana pool prices, fees, and route estimates.</p>
+          <p id="app-description">Live state for supported Solana DEX pools.</p>
         </div>
         <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-text">Starting data feed…</span></div>
       </header>
@@ -233,10 +243,11 @@
           <div id="live-chart" class="chart"><div class="empty">Connecting to exchange feeds…</div></div>
         </div>
         <section id="dex-section" class="dex-panel">
-          <div class="dex-panel-head"><div class="dex-heading"><div><h3>Solana DEX markets</h3><p>Prices and liquidity across active pools. Select a token to compare pools and route estimates.</p></div><input id="dex-filter" class="search dex-filter" type="search" placeholder="Search tokens" aria-label="Search DEX tokens" /></div></div>
+          <div class="dex-panel-head"><div class="dex-heading"><div><h3>Solana DEX markets</h3><p>Listener capacity is allocated to complete circular routes in the discovered mint-pool graph. Prices are indicative; balances and volume may be unavailable.</p></div></div></div>
           <div id="dex-summary" class="dex-summary">Discovering Solana pools…</div>
           <div id="dex-opportunities" class="dex-opportunities" hidden></div>
           <div id="dex-indicative-opportunities" class="dex-opportunities" hidden></div>
+          <div class="route-map"><div class="route-map-toolbar"><button id="route-zoom-in" class="toolbar-control small" type="button" aria-label="Zoom in">+</button><button id="route-zoom-out" class="toolbar-control small" type="button" aria-label="Zoom out">−</button><button id="route-reset" class="toolbar-control" type="button">Fit graph</button><span id="route-map-status" class="muted"></span><span class="muted">Drag to move · scroll to zoom · click a mint for details.</span></div><div class="route-map-toolbar"><details id="route-base-dropdown" class="route-base-dropdown"><summary id="route-base-summary">Choose route base mints</summary><div class="route-base-menu"><input id="route-base-search" class="search" type="search" placeholder="Filter tickers or mint addresses"><div id="route-base-options"></div></div></details><button id="route-base-mints-apply" class="toolbar-control" type="button">Apply selected mints</button><button id="route-base-mints-all" class="toolbar-control" type="button">Use all mints</button><label>Max cycle hops <input id="route-cycle-depth" class="toolbar-control small" type="number" min="2" max="8" value="4"></label></div><canvas id="route-map-canvas" aria-label="Cycle eligible pool graph"></canvas><div id="route-mint-details" class="route-mint-details"></div></div>
           <div id="dex-body" class="dex-groups"><div class="empty">No DEX pool observations yet.</div></div>
           <details id="dex-discrepancies-panel" class="dex-discrepancies" hidden><summary>Cross-market comparisons</summary><div id="dex-discrepancies" class="dex-summary"></div></details>
         </section>
@@ -263,12 +274,34 @@
       </section>
     </main>
     <script>
-      const state = { config: null, opportunities: [], socket: null, historyRows: [], lastPayload: null, visibleSymbols: new Set(), visibilityObserver: null, sortOrder: [], sortKey: '', lastSortedAt: 0 };
+      const state = { config: null, opportunities: [], socket: null, historyRows: [], lastPayload: null, visibleSymbols: new Set(), visibilityObserver: null, sortOrder: [], sortKey: '', lastSortedAt: 0, pendingDexMarkets: new Map(), dexRenderScheduled: false };
       const colors = ['#77a8ff', '#38d39f', '#ffb86b', '#c48bff', '#ff7182', '#52d5dd', '#f6d365', '#a6e3a1'];
       const $ = id => document.getElementById(id);
       const escapeHtml = value => String(value).replace(/[&<>'"]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[character]));
       const formatPct = value => value === null || value === undefined ? 'Fee unavailable' : `${value >= 0 ? '+' : ''}${value.toFixed(3)}%`;
       const dateString = date => date.toISOString().slice(0, 10);
+      const formatProviderStatus = providers => Object.entries(providers || {}).map(([name, item]) => {
+        const pending = item.pending_feeds ? ` · ${item.pending_feeds} waiting (${item.awaiting_acknowledgement} awaiting reply, ${item.queued_feeds} queued)` : '';
+        const addresses = (item.pending_addresses || []).map(feed => `${escapeHtml(feed.address)} (${escapeHtml(feed.status)}, ${feed.age_seconds}s)`).join(', ');
+        const examples = addresses ? `: ${addresses}${item.pending_feeds > item.pending_addresses.length ? `, +${item.pending_feeds - item.pending_addresses.length} more` : ''}` : '';
+        const rejected = item.last_rejection ? ` · last rejected ${escapeHtml(item.last_rejection.address)}: ${escapeHtml(item.last_rejection.error)}` : '';
+        const notifications = ` · notifications ${item.notifications_received} received / ${item.notifications_matched} matched / ${item.notifications_unmatched} unknown / ${item.empty_notifications} empty`;
+        return `${escapeHtml(name)}: ${item.live_feeds} accepted / ${item.requested_feeds} requested / ${item.total_feeds} total${pending}${examples}${rejected} · ${item.connected_connections}/${item.connections} connections · ${item.reconnects} reconnects${notifications}`;
+      }).join(' · ') || 'waiting for provider connections';
+      const formatRouteProgress = health => health.route_calculations_enabled === false
+        ? 'Route calculations are disabled.'
+        : `${health.route_quote_ready_pool_count || 0} quote-ready pools · ${health.route_quote_ready_mint_count || 0} start mints checked · ${health.route_cycles_checked || 0} cycles checked · ${health.route_estimates_found || 0} estimates found.`;
+      const formatAccountDataCoverage = coverage => Object.entries(coverage || {})
+        .map(([kind, counts]) => {
+          const examples = (counts.missing_examples || []).map(item => `${escapeHtml(item.address)} (${escapeHtml(item.provider)})`).join(', ');
+          const missing = counts.missing_count ? ` · ${counts.missing_count} waiting${examples ? `: ${examples}${counts.missing_count > counts.missing_examples.length ? ', …' : ''}` : ''}` : '';
+          return `${kind.replaceAll('_', ' ')} ${counts.data} data / ${counts.empty} empty / ${counts.total} total${missing}`;
+        })
+        .join(' · ') || 'waiting for assigned feeds';
+      const formatRouteBlockers = blockers => Object.entries(blockers || {})
+        .filter(([reason, count]) => reason !== 'quote-ready pools' && count > 0)
+        .map(([reason, count]) => `${reason} ${count}`)
+        .join(' · ') || 'no blocked pools in the latest check';
 
       function setConnection(kind, text) {
         $('connection-dot').className = `dot ${kind || ''}`;
@@ -285,14 +318,69 @@
         }).join('');
       }
 
+      function updateDexSummaryFromDiagnostics(diagnostics, payload) {
+        if (!diagnostics || !payload?.dex) return;
+        const health = {...(payload.dex.health || {})};
+        const fields = {
+          catalog_pool_count: 'discovered_pools',
+          listener_eligible_pool_count: 'listener_eligible_pools',
+          selected_pool_count: 'selected_pool_count',
+          qualifying_mint_count: 'unique_tokens',
+          account_messages_per_second: 'account_messages_per_second',
+          account_notification_bytes_per_second: 'account_notification_bytes_per_second',
+          healthy_account_subscriptions: 'healthy_account_subscriptions',
+          account_subscriptions: 'account_subscriptions',
+          account_feeds_by_type: 'account_feeds_by_type',
+          account_feeds_by_dex: 'account_feeds_by_dex',
+          account_feed_descriptor_count: 'account_feed_descriptor_count',
+          account_feed_unclassified_count: 'account_feed_unclassified_count',
+          account_provider_status: 'account_provider_status',
+          account_data_coverage: 'account_data_coverage',
+          route_blocker_counts: 'route_blocker_counts',
+          route_calculations_enabled: 'route_calculations_enabled',
+          route_quote_ready_pool_count_last: 'route_quote_ready_pool_count',
+          route_quote_ready_mint_count_last: 'route_quote_ready_mint_count',
+          route_calculation_count_last: 'route_cycles_checked',
+          route_opportunity_count_last: 'route_estimates_found',
+        };
+        Object.entries(fields).forEach(([source, target]) => {
+          if (diagnostics[source] !== undefined && diagnostics[source] !== null) {
+            health[target] = diagnostics[source];
+          }
+        });
+        payload.dex = {...payload.dex, health};
+        const values = [
+          Number(health.discovered_pools || 0).toLocaleString(),
+          Number(health.listener_eligible_pools || 0).toLocaleString(),
+          Number(health.selected_pool_count || 0).toLocaleString(),
+          Number(health.unique_tokens || 0).toLocaleString(),
+          Number(health.account_messages_per_second || 0).toFixed(1),
+          `${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0}`,
+        ];
+        document.querySelectorAll('#dex-summary .dex-stat strong').forEach((node, index) => {
+          if (values[index] !== undefined) node.textContent = values[index];
+        });
+        const feedTypes = Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${name.replaceAll('_', ' ')} ${count}`).join(' · ') || 'waiting for account subscriptions';
+        const feedDex = Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${dex}: ${Object.entries(counts).map(([name, count]) => `${name.replaceAll('_', ' ')} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions';
+        const feedAccounting = `${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.`;
+        const providerStatus = formatProviderStatus(health.account_provider_status);
+        const routeProgress = formatRouteProgress(health);
+        const accountDataCoverage = formatAccountDataCoverage(health.account_data_coverage);
+        const bytesPerSecond = Number(health.account_notification_bytes_per_second || 0);
+        const updatesPerSecond = Number(health.account_messages_per_second || 0);
+        const notificationData = `${(bytesPerSecond * 8 / 1_000_000).toFixed(2)} Mbit/s (${(bytesPerSecond / 1024).toFixed(1)} KiB/s) received from account updates; average ${updatesPerSecond > 0 ? `${(bytesPerSecond / updatesPerSecond).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.`;
+        const textUpdates = { 'provider-status': providerStatus, 'route-progress': routeProgress, 'route-blockers': formatRouteBlockers(health.route_blocker_counts), 'initial-account-data': accountDataCoverage, 'feed-accounting': feedAccounting, 'feed-types': feedTypes, 'feed-dex': feedDex, 'notification-data': notificationData };
+        Object.entries(textUpdates).forEach(([id, value]) => { const node = document.getElementById(id); if (node) node.textContent = value; });
+      }
+
       function renderDex(payload) {
         const dex = payload.dex || {};
         const health = dex.health || {};
-        const rows = dex.markets || payload.dex_markets || [];
+        const rows = (dex.markets || payload.dex_markets || []);
         const discrepancies = dex.discrepancies || payload.dex_discrepancies || [];
         const opportunities = dex.opportunities || payload.dex_opportunities || [];
         const indicativeOpportunities = dex.indicative_opportunities || payload.dex_indicative_opportunities || [];
-        const source = health.price_source || 'public API';
+        drawRouteMap(dex.route_graph || {nodes: [], edges: []});
         const age = value => value === null || value === undefined ? null : Math.max(0, Number(value));
         const isoAge = value => value ? Math.max(0, (Date.now() - Date.parse(value)) / 1000) : null;
         const ageLabel = value => value === null || value === undefined || !Number.isFinite(Number(value)) ? '—' : `${Number(value).toFixed(1)}s`;
@@ -303,15 +391,16 @@
           if (Math.abs(number) < 0.01) return '$' + number.toPrecision(6);
           return '$' + number.toLocaleString(undefined, {maximumFractionDigits: 6});
         };
-        const lastApiAge = isoAge(health.last_api_success_at);
-        const apiStatus = health.last_api_success_at ? `${ageLabel(lastApiAge)} ago` : 'never';
+        const sol = value => value === null || value === undefined || !Number.isFinite(Number(value))
+          ? '—'
+          : `${Number(value).toLocaleString(undefined, {maximumFractionDigits: 9})} SOL`;
         const programHealth = Object.entries(health.programs || {}).map(([name, item]) => `<span>${escapeHtml(name)} <strong>${item.healthy ? 'live' : 'down'}</strong> · ${(item.updates || 0).toLocaleString()} updates</span>`).join('');
         const feeWarning = health.last_fee_error ? `<div class="dex-warning"><strong>Fee lookup issue:</strong> ${escapeHtml(health.last_fee_error)}</div>` : '';
         const knownFees = health.pool_fee_known || 0;
         const totalFeeRows = knownFees + (health.pool_fee_unknown || 0);
         const exactQuoteProtocols = (health.protocols_with_exact_quote_adapters || []).map(escapeHtml).join(', ');
         const feeCoverage = Object.entries(health.pool_fee_coverage_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)} ${counts.known}/${counts.pools} (${counts.protocol_decoded} on-chain · ${counts.reported} reported · ${counts.unknown} unknown)`).join(' · ');
-        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>active pools</small></div><div class="dex-stat"><strong>${(health.eligible_tokens || 0).toLocaleString()}</strong><small>tokens</small></div><div class="dex-stat"><strong>${knownFees.toLocaleString()} / ${totalFeeRows.toLocaleString()}</strong><small>known pool fees</small></div><div class="dex-stat"><strong>${(health.all_in_optimized_routes || 0).toLocaleString()}</strong><small>all-in route estimates</small></div></div><details class="dex-data-details"><summary>Data coverage and sources</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Pool coverage:</strong> ${health.monitored_pools || 0} pools selected for refresh · ${health.onchain_catalog_pools || 0} observed on-chain · tokens shown when they appear in at least 2 active pools.</div><div class="dex-source-line"><strong>Market data:</strong> ${escapeHtml(source)} · last Gecko response ${apiStatus} · ${(health.api_successes || 0).toLocaleString()}/${(health.api_requests || 0).toLocaleString()} Gecko refreshes · ${(health.dexscreener_successes || 0).toLocaleString()}/${(health.dexscreener_requests || 0).toLocaleString()} DEX Screener · every ${health.api_refresh_interval_seconds ?? '—'}s.</div>${feeCoverage ? `<div class="dex-source-line"><strong>Fees by DEX:</strong> ${feeCoverage} · ${health.token_2022_transfer_fee_known || 0}/${health.token_2022_mints || 0} Token-2022 transfer fee schedules known.</div>` : ''}<div class="dex-source-line"><strong>On-chain:</strong> ${(health.onchain_messages_per_second || 0).toFixed(1)} program updates/s · ${(health.account_messages_per_second || 0).toFixed(1)} account updates/s · ${health.healthy_subscriptions || 0}/${health.subscriptions || 0} programs · ${health.healthy_account_subscriptions || 0}/${health.account_subscriptions || 0} accounts.</div><div class="dex-source-line"><strong>Exact quote adapters:</strong> ${exactQuoteProtocols || 'none'} · ${health.pool_program_owner_resolved || 0}/${health.monitored_pools || 0} selected pool owners resolved.</div><div class="dex-source-line"><strong>API/RPC errors:</strong> ${(health.api_failures || 0).toLocaleString()} Gecko · ${(health.dexscreener_failures || 0).toLocaleString()} DEX Screener · ${health.fee_resolution_failures || 0} fee lookups · ${(health.onchain_discovery_failures || 0).toLocaleString()} on-chain discovery.${(health.api_rate_limits || 0) ? ` ${health.api_rate_limits} Gecko rate limits.` : ''}</div><div class="dex-source-line"><strong>Programs:</strong> ${programHealth || 'not connected'}</div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}${feeWarning}</div></details>`;
+        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>finder pools</small></div><div class="dex-stat"><strong>${(health.listener_eligible_pools || 0).toLocaleString()}</strong><small>cycle-eligible pools</small></div><div class="dex-stat"><strong>${(health.selected_pool_count || rows.length).toLocaleString()}</strong><small>selected pools</small></div><div class="dex-stat"><strong>${(health.unique_tokens || 0).toLocaleString()}</strong><small>mints in cycles</small></div><div class="dex-stat"><strong>${(health.account_messages_per_second || 0).toFixed(1)}</strong><small>account updates / sec</small></div><div class="dex-stat"><strong>${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0}</strong><small>pool data accounts live</small></div></div><details class="dex-data-details"><summary>Data coverage</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Source:</strong> the finder records supported pools. The listener allocates account subscriptions to complete circular routes in the mint-pool graph.</div><div class="dex-source-line"><strong>Limits:</strong> supported account state only. Token balances, verified liquidity, 24h volume, and transaction history may be unavailable.</div><div class="dex-source-line"><strong>Pool fees:</strong> ${knownFees} of ${totalFeeRows} shown pools have a fee decoded from subscribed state; unknown fees are left blank.</div><div class="dex-source-line"><strong>Pool programs:</strong> ${Object.entries(health.dexes || {}).map(([name, count]) => `${escapeHtml(name)} ${count}`).join(' · ') || 'waiting for qualifying pools'}</div><div class="dex-source-line"><strong>Route progress:</strong> <span id="route-progress">${formatRouteProgress(health)}</span></div><div class="dex-source-line"><strong>First quote blocker per pool:</strong> <span id="route-blockers">${formatRouteBlockers(health.route_blocker_counts)}</span></div><div class="dex-source-line"><strong>Account feed replies:</strong> <span id="initial-account-data">${formatAccountDataCoverage(health.account_data_coverage)}</span></div><div class="dex-source-line"><strong>Notification data:</strong> <span id="notification-data"> ${health.account_notification_bytes_per_second == null ? 'waiting for measurements' : `${(health.account_notification_bytes_per_second * 8 / 1_000_000).toFixed(2)} Mbit/s (${(health.account_notification_bytes_per_second / 1024).toFixed(1)} KiB/s)`} received from account updates; average ${health.account_messages_per_second > 0 ? `${(health.account_notification_bytes_per_second / health.account_messages_per_second).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.</span></div><div class="dex-source-line"><strong>Connections by provider:</strong> <span id="provider-status">${formatProviderStatus(health.account_provider_status)}</span></div><div class="dex-source-line"><strong>Feed accounting:</strong> <span id="feed-accounting">${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.</span></div><div class="dex-source-line"><strong>Live feeds by type:</strong> <span id="feed-types">${Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(' · ') || 'waiting for account subscriptions'}</span></div><div class="dex-source-line"><strong>Live feeds by pool type:</strong> <span id="feed-dex">${Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)}: ${Object.entries(counts).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions'}</span></div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}</div></details>`;
         if (!rows.length && !opportunities.length && !indicativeOpportunities.length) {
           $('dex-body').innerHTML = '<div class="empty">No DEX pool observations yet.</div>';
           $('dex-opportunities').innerHTML = '';
@@ -323,6 +412,9 @@
           return;
         }
         const shortMint = mint => mint ? `${String(mint).slice(0, 4)}…${String(mint).slice(-4)}` : '';
+        const tokenAmount = (value, mint) => value === null || value === undefined || !Number.isFinite(Number(value))
+          ? '—'
+          : `${Number(value).toLocaleString(undefined, {maximumFractionDigits: 8})} ${shortMint(mint)}`;
         const feeSourceLabel = source => source === 'geckoterminal' ? 'reported' : source ? 'protocol/config' : 'unknown';
         const opportunityRows = opportunities.slice(0, 10).map(row => {
           const displayLegs = row.legs?.length ? row.legs : (row.sample_quotes || []).find(sample => sample.legs?.length)?.legs || [];
@@ -338,19 +430,30 @@
             return `${escapeHtml(leg.dex_id)} pool fee ${Number(leg.pool_fee_bps).toFixed(1)} bps (${escapeHtml(feeSourceLabel(leg.pool_fee_source))})${componentLabel} · ${Number(leg.pool_fee).toLocaleString(undefined, {maximumFractionDigits: 8})} ${shortMint(leg.pool_fee_mint || leg.token_in)} · transfer in/out ${Number(leg.transfer_fee_in).toLocaleString(undefined, {maximumFractionDigits: 8})}/${Number(leg.transfer_fee_out).toLocaleString(undefined, {maximumFractionDigits: 8})} · ${Number(leg.price_impact_bps).toFixed(1)} bps impact`;
           }).join(' · ');
           const sampleSummary = (row.sample_quotes || []).map(sample => sample.available
-            ? `${money(sample.amount_in)}: ${sample.estimated_net_profit === undefined ? `before network ${money(sample.profit_before_network)}` : `net ${money(sample.estimated_net_profit)}`}`
-            : `${money(sample.amount_in)}: unavailable`).join(' · ');
+            ? `${tokenAmount(sample.amount_in, row.start_mint)}: output ${tokenAmount(sample.amount_out_before_network, row.start_mint)} · ${sample.estimated_net_profit_sol === undefined ? `profit before network ${tokenAmount(sample.profit_before_network, row.start_mint)}` : `net ${sol(sample.estimated_net_profit_sol)}`}`
+            : `${tokenAmount(sample.amount_in, row.start_mint)}: unavailable (${escapeHtml(sample.reason || 'quote unavailable')})`).join(' · ');
+          const displaySample = (row.sample_quotes || [])
+            .filter(sample => sample.available)
+            .sort((a, b) => (b.estimated_net_profit ?? b.profit_before_network ?? -Infinity) - (a.estimated_net_profit ?? a.profit_before_network ?? -Infinity))[0];
           const status = row.all_in_available
-            ? `best size ${money(row.best_size)} · net ${money(row.profit)} · one network fee ${money(row.network_fee_usd)}`
+            ? `best size ${tokenAmount(row.best_size, row.start_mint)} · net ${sol(row.net_profit_sol)} · one network fee ${sol(row.network_fee_sol)}`
             : `all-in unavailable · ${escapeHtml(row.all_in_unavailable_reason || 'required fee or quote state is missing')}`;
-          const profitClass = Number(row.profit) > 0 ? 'positive' : 'warning';
-          const returnLabel = row.return_bps === null || row.return_bps === undefined ? '—' : `${Number(row.return_bps).toFixed(1)} bps`;
-          const impactLabel = row.total_price_impact_bps === null || row.total_price_impact_bps === undefined ? '—' : `${Number(row.total_price_impact_bps).toFixed(1)} bps`;
-          return `<div class="dex-opportunity-row"><div class="dex-opportunity-route"><strong>${escapeHtml(status)}</strong><small>${path || (row.pool_addresses || []).map(shortMint).join(' → ')}<br>${feeImpact}<br>Samples: ${sampleSummary}</small></div><div class="dex-opportunity-metric"><strong>${money(row.amount_out)}</strong><small>estimated USDC output</small></div><div class="dex-opportunity-metric ${profitClass}"><strong>${money(row.profit)} · ${returnLabel}</strong><small>net after pool, token, and network fees</small></div><div class="dex-opportunity-metric"><strong>${impactLabel}</strong><small>composed price impact</small></div><div class="dex-opportunity-metric"><strong>${ageLabel(row.freshness_seconds)}</strong><small>oldest pool state</small></div></div>`;
+          const outputValue = row.amount_out ?? displaySample?.amount_out_before_network;
+          const profitValue = row.all_in_available ? row.net_profit_sol : displaySample?.profit_before_network;
+          const returnValue = row.return_bps ?? displaySample?.return_before_network_bps;
+          const impactValue = row.total_price_impact_bps ?? displaySample?.total_price_impact_bps;
+          const profitClass = Number(profitValue) > 0 ? 'positive' : 'warning';
+          const returnLabel = returnValue === null || returnValue === undefined ? '—' : `${Number(returnValue).toFixed(1)} bps`;
+          const impactLabel = impactValue === null || impactValue === undefined ? '—' : `${Number(impactValue).toFixed(1)} bps`;
+          const outputCaption = `estimated ${shortMint(row.start_mint)} output`;
+          const profitCaption = row.all_in_available ? 'net profit in SOL after pool, token, network fees' : displaySample ? `sample profit before network fee (${shortMint(row.start_mint)})` : 'net profit unavailable';
+          const outputLabel = tokenAmount(outputValue, row.start_mint);
+          const profitLabel = row.all_in_available ? sol(profitValue) : tokenAmount(profitValue, row.start_mint);
+          return `<div class="dex-opportunity-row"><div class="dex-opportunity-route"><strong>${escapeHtml(status)}</strong><small>${path || (row.pool_addresses || []).map(shortMint).join(' → ')}<br>${feeImpact}<br>Samples (starting-token amounts): ${sampleSummary}</small></div><div class="dex-opportunity-metric"><strong>${outputLabel}</strong><small>${outputCaption}</small></div><div class="dex-opportunity-metric ${profitClass}"><strong>${profitLabel} · ${returnLabel}</strong><small>${profitCaption}</small></div><div class="dex-opportunity-metric"><strong>${impactLabel}</strong><small>composed price impact</small></div><div class="dex-opportunity-metric"><strong>${ageLabel(row.freshness_seconds)}</strong><small>oldest pool state</small></div></div>`;
         }).join('');
         $('dex-opportunities').hidden = !opportunities.length;
         $('dex-opportunities').innerHTML = opportunities.length
-          ? `<div class="dex-opportunities-head"><strong>All-in route estimates</strong><span>Fresh reserve-based quotes include pool, token, and estimated network fees.</span></div><div class="dex-opportunity-list">${opportunityRows}</div>`
+          ? `<div class="dex-opportunities-head"><strong>Route estimates</strong><span>Samples include pool and token fees. All-in totals also need an estimated network fee.</span></div><div class="dex-opportunity-list">${opportunityRows}</div>`
           : '';
         const indicativeRows = indicativeOpportunities.slice(0, 10).map(row => {
           const feeStatus = row.fee_data_complete
@@ -370,38 +473,39 @@
         const grouped = new Map();
         rows.slice(0, 1000).forEach(row => {
           [{mint: row.base_mint, symbol: row.base_symbol, price: row.price_usd, role: 'base'}, {mint: row.quote_mint, symbol: row.quote_symbol, price: row.quote_price_usd, role: 'quote'}].forEach(side => {
-            const price = Number(side.price);
-            if (!side.mint || !Number.isFinite(price) || price <= 0) return;
+            const parsedPrice = Number(side.price);
+            const price = Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : null;
+            if (!side.mint) return;
             const group = grouped.get(side.mint) || {mint: side.mint, symbol: side.symbol || side.mint.slice(0, 8), pools: []};
-            group.pools.push({...row, token_price_usd: price, token_role: side.role});
+            const native=Number(row.price_native);
+            const ratio=Number.isFinite(native)&&native>0?(side.role==='base'?`${native.toPrecision(6)} ${row.quote_symbol||'quote'}`:`${(1/native).toPrecision(6)} ${row.base_symbol||'base'}`):null;
+            group.pools.push({...row, token_price_usd: price, token_price_display:price?money(price):(ratio||'—'), token_role: side.role});
             grouped.set(side.mint, group);
           });
         });
         const groups = [...grouped.values()].map(group => {
-          const prices = group.pools.map(row => row.token_price_usd).sort((a, b) => a - b);
-          const median = prices.length % 2 ? prices[(prices.length - 1) / 2] : (prices[prices.length / 2 - 1] + prices[prices.length / 2]) / 2;
+          const prices = group.pools.map(row => row.token_price_usd).filter(price => Number.isFinite(price) && price > 0).sort((a, b) => a - b);
+          const median = prices.length ? (prices.length % 2 ? prices[(prices.length - 1) / 2] : (prices[prices.length / 2 - 1] + prices[prices.length / 2]) / 2) : null;
           const liquidity = group.pools.reduce((total, row) => total + (Number(row.liquidity_usd) || 0), 0);
           const volume = group.pools.reduce((total, row) => total + (Number(row.volume_24h_usd) || 0), 0);
-          return {...group, median, spread: prices[0] ? (prices[prices.length - 1] / prices[0] - 1) * 100 : 0, liquidity, volume};
-        }).sort((a, b) => b.liquidity - a.liquidity || b.volume - a.volume);
+          return {...group, median, spread: prices.length > 1 && prices[0] ? (prices[prices.length - 1] / prices[0] - 1) * 100 : 0, liquidity, volume};
+        }).sort((a, b) => b.pools.length - a.pools.length || b.spread - a.spread);
         const percent = value => `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
-        const search = $('dex-filter').value.trim().toLowerCase();
-        const visibleGroups = search
-          ? groups.filter(group => group.symbol.toLowerCase().includes(search) || group.mint.toLowerCase().includes(search))
-          : groups;
+        const visibleGroups = groups;
         $('dex-body').innerHTML = visibleGroups.length ? visibleGroups.map((group, index) => {
           const mint = group.mint;
-          const poolRows = group.pools.slice().sort((a, b) => (b.liquidity_usd || 0) - (a.liquidity_usd || 0)).map(row => {
+          const poolRows = group.pools.slice().sort((a, b) => Date.parse(b.onchain_last_update_at || 0) - Date.parse(a.onchain_last_update_at || 0)).map(row => {
             const pool = row.pool_address || '';
             const onchainAge = isoAge(row.onchain_last_update_at);
-            const relative = (row.token_price_usd / group.median - 1) * 100;
-            const relativeClass = relative >= 0 ? 'dex-positive' : 'dex-negative';
+            const relative = row.token_price_usd && group.median ? (row.token_price_usd / group.median - 1) * 100 : null;
+            const relativeClass = relative === null ? '' : relative >= 0 ? 'dex-positive' : 'dex-negative';
+            const validation = row.liquidity_validation || {};
             const fee = row.pool_fee_bps === null || row.pool_fee_bps === undefined ? '—' : `${Number(row.pool_fee_bps).toFixed(2)} bps`;
             const feeSource = `<small>${row.pool_fee_bps === null || row.pool_fee_bps === undefined ? 'unknown' : `${feeSourceLabel(row.pool_fee_source)} · ${escapeHtml(row.pool_fee_source || '')}`}${row.quote_unavailable_reason ? ` · ${escapeHtml(row.quote_unavailable_reason)}` : ''}</small>`;
-            const rowInfo = `${pool} · ${row.source || 'unknown source'} · API ${ageLabel(age(row.freshness_seconds))} · chain ${ageLabel(onchainAge)}`;
-            return `<tr><td class="pool-cell" title="${escapeHtml(rowInfo)}"><strong>${escapeHtml(row.dex_id || '')}</strong><small>${escapeHtml(pool.slice(0, 10))}… · ${escapeHtml(row.symbol || '')} · ${ageLabel(age(row.freshness_seconds))}</small></td><td class="number-cell">${money(row.token_price_usd)}</td><td class="number-cell ${relativeClass}">${percent(relative)}</td><td class="number-cell">${money(row.liquidity_usd, true)}</td><td class="number-cell">${money(row.volume_24h_usd, true)}</td><td class="number-cell">${fee}${feeSource}</td></tr>`;
+            const rowInfo = `${pool} · ${row.source || 'unknown source'} · program update ${ageLabel(onchainAge)}`;
+            return `<tr><td class="pool-cell" title="${escapeHtml(rowInfo)}"><strong>${escapeHtml(row.dex_id || '')}</strong><small>${escapeHtml(pool.slice(0, 10))}… · pool account state</small></td><td class="number-cell">${row.token_price_display||money(row.token_price_usd)}</td><td class="number-cell ${relativeClass}">${relative === null ? '—' : percent(relative)}</td><td class="number-cell">Not streamed</td><td class="number-cell">${fee}${feeSource}</td><td class="number-cell">${ageLabel(onchainAge)}</td></tr>`;
           }).join('');
-          return `<details class="dex-coin-card" ${index < 3 ? 'open' : ''}><summary class="dex-coin-head"><div class="dex-coin-name" title="${escapeHtml(mint)}"><strong>${escapeHtml(group.symbol)}</strong><small>${escapeHtml(mint)}</small></div><div class="dex-coin-stat"><strong>${group.pools.length}</strong><small>pools</small></div><div class="dex-coin-stat"><strong>${money(group.median)}</strong><small>median USD</small></div><div class="dex-coin-stat"><strong>${percent(group.spread)}</strong><small>pool spread</small></div><div class="dex-coin-stat"><strong>${money(group.liquidity, true)}</strong><small>total liquidity</small></div><div class="dex-coin-chevron">▾</div></summary><div class="dex-pools"><table class="dex-pool-table"><thead><tr><th>DEX / pool</th><th>Price</th><th>vs median</th><th>Liquidity</th><th>24h volume</th><th>Fee</th></tr></thead><tbody>${poolRows}</tbody></table></div></details>`;
+          return `<details class="dex-coin-card" data-mint="${escapeHtml(mint)}" ${index < 3 ? 'open' : ''}><summary class="dex-coin-head"><div class="dex-coin-name" title="${escapeHtml(mint)}"><strong>${escapeHtml(group.symbol)}</strong><small>${escapeHtml(mint)}</small></div><div class="dex-coin-stat"><strong>${group.pools.length}</strong><small>pools</small></div><div class="dex-coin-stat"><strong>${money(group.median)}</strong><small>median USD</small></div><div class="dex-coin-stat"><strong>${percent(group.spread)}</strong><small>pool spread</small></div><div class="dex-coin-chevron">▾</div></summary><div class="dex-pools"><table class="dex-pool-table"><thead><tr><th>DEX / pool</th><th>Price</th><th>vs token median</th><th>Pool balance data</th><th>Fee</th><th>Last update</th></tr></thead><tbody>${poolRows}</tbody></table></div></details>`;
         }).join('') : '<div class="empty">No tokens match your search.</div>';
         if (!discrepancies.length) {
           $('dex-discrepancies-panel').hidden = true;
@@ -415,6 +519,111 @@
           return `<div class="dex-discrepancy-row"><strong>${escapeHtml(row.token || row.base_mint || '')}</strong><span class="${css}">${percentage >= 0 ? '+' : ''}${percentage.toFixed(2)}%</span><span>${escapeHtml(row.comparison || '')}</span><span>${escapeHtml(row.dex_id || '')} · ${money(row.price_usd)}</span><span class="muted">${ageLabel(row.freshness_seconds)} old</span></div>`;
         }).join('');
         $('dex-discrepancies').innerHTML = `<strong>Largest indicative discrepancies</strong><div class="dex-discrepancy-list">${top}</div>`;
+      }
+
+      const routeMapState = {graph:{nodes:[],edges:[]}, scale:1, x:0, y:0, selectedMint:null, positions:new Map()};
+      function drawRouteMap(graph) {
+        routeMapState.graph = graph;
+        const canvas = $('route-map-canvas'); if (!canvas) return;
+        const rect = canvas.getBoundingClientRect(); const dpr = window.devicePixelRatio || 1;
+        const pixelWidth=Math.max(1,rect.width*dpr),pixelHeight=Math.max(1,rect.height*dpr);
+        if(canvas.width!==pixelWidth||canvas.height!==pixelHeight){canvas.width=pixelWidth;canvas.height=pixelHeight;}
+        const ctx = canvas.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); const w=rect.width,h=rect.height;
+        ctx.clearRect(0,0,w,h); const nodes=graph.nodes||[], edges=graph.edges||[];
+        const baseOptions=$('route-base-options');
+        if(baseOptions){const selected=new Set([...baseOptions.querySelectorAll('input:checked')].map(input=>input.value));const saved=new Set((localStorage.getItem('routeBaseMints')||'').split(',').map(mint=>mint.trim()).filter(Boolean));baseOptions.innerHTML=(graph.mint_options||nodes).map(n=>`<label><input type="checkbox" value="${escapeHtml(n.mint)}" ${(selected.has(n.mint)||(!selected.size&&saved.has(n.mint)))?'checked':''}><span>${escapeHtml(n.symbol||n.mint.slice(0,8))} · ${escapeHtml(n.mint.slice(0,8))}…</span></label>`).join('');const count=baseOptions.querySelectorAll('input:checked').length;$('route-base-summary').textContent=count?`${count} base mint${count===1?'':'s'} selected`:'Choose route base mints';}
+        const bases=[...document.querySelectorAll('#route-base-options input:checked')].map(input=>input.parentElement.textContent.trim().split(' · ')[0]);
+        $('route-map-status').textContent = `${edges.length.toLocaleString()} relevant cycle pools · ${nodes.length.toLocaleString()} mints · ≤${$('route-cycle-depth').value} hops${bases.length?` · base: ${bases.join(', ')}`:''}`;
+        if (!nodes.length) return;
+        const pos=new Map();
+        if(nodes.length<=12){
+          // Keep small, sparse networks together instead of pinning nodes to the canvas edges.
+          const radius=Math.min(w,h)*.25;
+          nodes.forEach((n,i)=>{const angle=-Math.PI/2+2*Math.PI*i/nodes.length;pos.set(n.mint,{x:w/2+Math.cos(angle)*radius,y:h/2+Math.sin(angle)*radius});});
+        } else {
+          // A stable grid keeps large catalogs readable and makes redraws cheap.
+          const columns=Math.ceil(Math.sqrt(nodes.length*w/h)),rows=Math.ceil(nodes.length/columns);
+          nodes.forEach((n,i)=>pos.set(n.mint,{x:w*(i%columns+.5)/columns,y:h*(Math.floor(i/columns)+.5)/rows}));
+        }
+        routeMapState.positions=pos;
+        ctx.save();ctx.translate(routeMapState.x,routeMapState.y);ctx.scale(routeMapState.scale,routeMapState.scale);
+        const bundles=new Map();edges.forEach(e=>{const key=[e.source,e.target].sort().join('|');if(!bundles.has(key))bundles.set(key,{source:e.source,target:e.target,edges:[]});bundles.get(key).edges.push(e);});
+        bundles.forEach(bundle=>{const {source,target,edges:poolEdges}=bundle,a=pos.get(source),b=pos.get(target);if(!a||!b)return;const ready=poolEdges.some(e=>e.quote_ready),live=poolEdges.some(e=>e.live),selected=poolEdges.some(e=>e.selected);ctx.globalAlpha=1;ctx.strokeStyle=ready?'#38d39f':live?'#77a8ff':selected?'#d4a7ff':'#53627f';ctx.lineWidth=Math.min(10,1.5+Math.log2(poolEdges.length+1)*1.5);ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();ctx.fillStyle='#c5d1e8';ctx.font='10px sans-serif';ctx.fillText(`${poolEdges.length} pool${poolEdges.length===1?'':'s'}`,(a.x+b.x)/2+5,(a.y+b.y)/2-5);});
+        nodes.forEach(n=>{const p=pos.get(n.mint);ctx.globalAlpha=1;ctx.fillStyle=n.mint===routeMapState.selectedMint?'#ffd166':'#eef3ff';ctx.beginPath();ctx.arc(p.x,p.y,n.mint===routeMapState.selectedMint?7:4,0,Math.PI*2);ctx.fill();ctx.font='11px sans-serif';ctx.fillText(n.symbol||n.mint.slice(0,5)+'…',p.x+8,p.y-7);});ctx.restore();
+      }
+      (()=>{const c=$('route-map-canvas');let drag=null,frame=0,moved=false;const paint=()=>{if(frame)return;frame=requestAnimationFrame(()=>{frame=0;drawRouteMap(routeMapState.graph);});};const zoom=(factor,px=c.clientWidth/2,py=c.clientHeight/2)=>{const s=routeMapState.scale,next=Math.max(.25,Math.min(8,s*factor)),ratio=next/s;routeMapState.x=px-(px-routeMapState.x)*ratio;routeMapState.y=py-(py-routeMapState.y)*ratio;routeMapState.scale=next;paint();};const showMint=mint=>{routeMapState.selectedMint=mint;const node=routeMapState.graph.nodes.find(n=>n.mint===mint);const connected=routeMapState.graph.edges.filter(e=>e.source===mint||e.target===mint);const label=node?.symbol||mint;const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(label)}</strong> · ${connected.length} connected pool${connected.length===1?'':'s'}<div class="muted" style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(mint)}</div>${connected.slice(0,50).map(e=>`<div>${escapeHtml(e.dex)} · ${escapeHtml(e.pool)} · ${e.quote_ready?'quote-ready':e.live?'live':e.selected?'selected':'not selected'}</div>`).join('')}${connected.length>50?`<div class="muted">Showing first 50 pools</div>`:''}`;paint();};c.addEventListener('wheel',e=>{e.preventDefault();const r=c.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);},{passive:false});c.addEventListener('pointerdown',e=>{if(e.button!==0)return;drag={x:e.clientX-routeMapState.x,y:e.clientY-routeMapState.y,startX:e.clientX,startY:e.clientY};moved=false;c.classList.add('dragging');c.setPointerCapture(e.pointerId);});c.addEventListener('pointermove',e=>{if(!drag)return;if(Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)moved=true;routeMapState.x=e.clientX-drag.x;routeMapState.y=e.clientY-drag.y;paint();});c.addEventListener('pointerup',e=>{if(drag&&!moved){const r=c.getBoundingClientRect(),x=(e.clientX-r.left-routeMapState.x)/routeMapState.scale,y=(e.clientY-r.top-routeMapState.y)/routeMapState.scale;let nearest=null,distance=18;routeMapState.positions.forEach((p,mint)=>{const d=Math.hypot(p.x-x,p.y-y);if(d<distance){nearest=mint;distance=d;}});if(nearest)showMint(nearest);}drag=null;moved=false;c.classList.remove('dragging');});c.addEventListener('pointercancel',()=>{drag=null;moved=false;c.classList.remove('dragging');});$('route-zoom-in').onclick=()=>zoom(1.25);$('route-zoom-out').onclick=()=>zoom(.8);$('route-reset').onclick=()=>{routeMapState.scale=1;routeMapState.x=0;routeMapState.y=0;paint();};$('route-base-mints-apply').onclick=()=>{const mints=[...$('route-base-options').querySelectorAll('input:checked')].map(input=>input.value);localStorage.setItem('routeBaseMints',mints.join(', '));if(state.socket?.readyState===WebSocket.OPEN)state.socket.send(JSON.stringify({type:'route_base_mints',mints}));};$('route-base-mints-all').onclick=()=>{ $('route-base-options').querySelectorAll('input').forEach(input=>input.checked=false);$('route-base-summary').textContent='Choose route base mints';localStorage.removeItem('routeBaseMints');if(state.socket?.readyState===WebSocket.OPEN)state.socket.send(JSON.stringify({type:'route_base_mints',mints:null}));};window.addEventListener('resize',paint);})();
+      $('route-base-options').addEventListener('change',()=>{const count=$('route-base-options').querySelectorAll('input:checked').length;$('route-base-summary').textContent=count?`${count} base mint${count===1?'':'s'} selected`:'Choose route base mints';});
+      $('route-base-search').addEventListener('input',e=>{const q=e.target.value.trim().toLowerCase();$('route-base-options').querySelectorAll('label').forEach(label=>{label.hidden=!label.textContent.toLowerCase().includes(q);});});
+      $('route-cycle-depth').addEventListener('change',e=>{const depth=Math.max(2,Math.min(8,Number(e.target.value)||4));e.target.value=depth;localStorage.setItem('routeCycleDepth',String(depth));if(state.socket?.readyState===WebSocket.OPEN)state.socket.send(JSON.stringify({type:'route_cycle_depth',depth}));});
+
+      function renderDexPoolGroups(payload, affectedMints) {
+        const dex = payload.dex || {};
+        const rows = (dex.markets || payload.dex_markets || []);
+        const latestByPool=new Map(rows.map(row=>[row.pool_address,row]));
+        (dex.route_graph?.edges||[]).forEach(edge=>{const latest=latestByPool.get(edge.pool);if(latest)edge.live=latest.source==='solana-account-notification';});
+        drawRouteMap(dex.route_graph||routeMapState.graph);
+        const groups = new Map([...affectedMints].map(mint => [mint, {mint, symbol: mint.slice(0, 8), pools: []}]));
+        rows.forEach(row => {
+          [
+            {mint: row.base_mint, symbol: row.base_symbol, price: row.price_usd, role: 'base'},
+            {mint: row.quote_mint, symbol: row.quote_symbol, price: row.quote_price_usd, role: 'quote'},
+          ].forEach(side => {
+            const group = groups.get(side.mint);
+            const price = Number(side.price);
+            if (group) {
+              group.symbol = side.symbol || group.symbol;
+              const usd=Number.isFinite(price)&&price>0?price:null;
+              const native=Number(row.price_native);
+              const ratio=Number.isFinite(native)&&native>0?(side.role==='base'?`${native.toPrecision(6)} ${row.quote_symbol||'quote'}`:`${(1/native).toPrecision(6)} ${row.base_symbol||'base'}`):null;
+              group.pools.push({...row, token_price_usd:usd, token_price_display:usd?money(usd):(ratio||'—'), token_role: side.role});
+            }
+          });
+        });
+        const money = (value, compact = false) => {
+          const number = Number(value);
+          if (value === null || value === undefined || !Number.isFinite(number)) return '—';
+          if (compact && Math.abs(number) >= 1000) return '$' + new Intl.NumberFormat(undefined, {notation: 'compact', maximumFractionDigits: 2}).format(number);
+          if (Math.abs(number) < 0.01) return '$' + number.toPrecision(6);
+          return '$' + number.toLocaleString(undefined, {maximumFractionDigits: 6});
+        };
+        const percent = value => `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
+        const cards = new Map([...document.querySelectorAll('#dex-body .dex-coin-card')].map(card => [card.dataset.mint, card]));
+        let needsFullRender = false;
+        groups.forEach(group => {
+          const card = cards.get(group.mint);
+          if (!group.pools.length) {
+            card?.remove();
+            return;
+          }
+          if (!card) { needsFullRender = true; return; }
+          const prices = group.pools.map(row => row.token_price_usd).filter(price => Number.isFinite(price) && price > 0).sort((a, b) => a - b);
+          const median = prices.length ? (prices.length % 2
+            ? prices[(prices.length - 1) / 2]
+            : (prices[prices.length / 2 - 1] + prices[prices.length / 2]) / 2) : null;
+          const liquidity = group.pools.reduce((total, row) => total + (Number(row.liquidity_usd) || 0), 0);
+          const volume = group.pools.reduce((total, row) => total + (Number(row.volume_24h_usd) || 0), 0);
+          const spread = prices.length > 1 && prices[0] ? (prices[prices.length - 1] / prices[0] - 1) * 100 : 0;
+          const poolRows = group.pools.slice().sort((a, b) => Date.parse(b.onchain_last_update_at || 0) - Date.parse(a.onchain_last_update_at || 0)).map(row => {
+            const pool = row.pool_address || '';
+            const onchainAge = row.onchain_last_update_at ? Math.max(0, (Date.now() - Date.parse(row.onchain_last_update_at)) / 1000) : null;
+            const ageLabel = value => value === null || value === undefined ? '—' : `${Number(value).toFixed(1)}s`;
+            const relative = row.token_price_usd && median ? (row.token_price_usd / median - 1) * 100 : null;
+            const relativeClass = relative === null ? '' : relative >= 0 ? 'dex-positive' : 'dex-negative';
+            const validation = row.liquidity_validation || {};
+            const fee = row.pool_fee_bps === null || row.pool_fee_bps === undefined ? '—' : `${Number(row.pool_fee_bps).toFixed(2)} bps`;
+            const feeSourceLabel = row.pool_fee_bps === null || row.pool_fee_bps === undefined ? 'unknown' : (row.pool_fee_source === 'geckoterminal' ? 'reported' : 'protocol/config');
+            const reason = row.quote_unavailable_reason ? ` · ${escapeHtml(row.quote_unavailable_reason)}` : '';
+            const rowInfo = `${pool} · ${row.source || 'unknown source'} · pool update ${ageLabel(onchainAge)}`;
+            return `<tr><td class="pool-cell" title="${escapeHtml(rowInfo)}"><strong>${escapeHtml(row.dex_id || '')}</strong><small>${escapeHtml(pool.slice(0, 10))}… · pool account state</small></td><td class="number-cell">${row.token_price_display||money(row.token_price_usd)}</td><td class="number-cell ${relativeClass}">${relative === null ? '—' : percent(relative)}</td><td class="number-cell">Not streamed</td><td class="number-cell">${fee}<small>${feeSourceLabel}${escapeHtml(row.pool_fee_source ? ` · ${row.pool_fee_source}` : '')}${reason}</small></td><td class="number-cell">${ageLabel(onchainAge)}</td></tr>`;
+          }).join('');
+          const html = `<details class="dex-coin-card" data-mint="${escapeHtml(group.mint)}"><summary class="dex-coin-head"><div class="dex-coin-name" title="${escapeHtml(group.mint)}"><strong>${escapeHtml(group.symbol)}</strong><small>${escapeHtml(group.mint)}</small></div><div class="dex-coin-stat"><strong>${group.pools.length}</strong><small>pools</small></div><div class="dex-coin-stat"><strong>${money(median)}</strong><small>median USD</small></div><div class="dex-coin-stat"><strong>${percent(spread)}</strong><small>pool spread</small></div><div class="dex-coin-chevron">▾</div></summary><div class="dex-pools"><table class="dex-pool-table"><thead><tr><th>DEX / pool</th><th>Price USD</th><th>vs token median</th><th>Pool balance data</th><th>Fee</th><th>Last update</th></tr></thead><tbody>${poolRows}</tbody></table></div></details>`;
+          const template = document.createElement('template');
+          template.innerHTML = html;
+          const replacement = template.content.firstElementChild;
+          replacement.open = card.open;
+          card.replaceWith(replacement);
+        });
+        if (needsFullRender) renderDex(payload);
       }
 
       function sendVisibleSymbols() {
@@ -603,8 +812,43 @@
         const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
         state.socket = new WebSocket(`${protocol}://${location.host}/ws/quotes`);
         const label = state.config?.centralized_enabled === false ? 'DEX market monitor connected' : 'Live exchange feed connected';
-        state.socket.onopen = () => { setConnection('live', label); sendVisibleSymbols(); };
-        state.socket.onmessage = event => { setConnection('live', label); renderLive(JSON.parse(event.data)); };
+        state.socket.onopen = () => { setConnection('live', label); sendVisibleSymbols(); const savedBaseMints=localStorage.getItem('routeBaseMints'); if(savedBaseMints) state.socket.send(JSON.stringify({type:'route_base_mints',mints:savedBaseMints.split(',').map(mint=>mint.trim()).filter(Boolean)})); const savedDepth=Number(localStorage.getItem('routeCycleDepth')||$('route-cycle-depth').value); $('route-cycle-depth').value=savedDepth; state.socket.send(JSON.stringify({type:'route_cycle_depth',depth:savedDepth})); };
+        state.socket.onmessage = event => {
+          setConnection('live', label);
+          const message = JSON.parse(event.data);
+          if (message.type === 'dex_markets') {
+            if (state.lastPayload) {
+              updateDexSummaryFromDiagnostics(message.diagnostics, state.lastPayload);
+            }
+            message.markets.forEach(market => state.pendingDexMarkets.set(market.market_id, market));
+            if (!state.dexRenderScheduled) {
+              state.dexRenderScheduled = true;
+              requestAnimationFrame(() => {
+                state.dexRenderScheduled = false;
+                const payload = state.lastPayload;
+                if (!payload) { state.pendingDexMarkets.clear(); return; }
+                const rows = payload.dex?.markets || payload.dex_markets || [];
+                const indexes = new Map(rows.map((row, index) => [row.market_id, index]));
+                const affectedMints = new Set();
+                state.pendingDexMarkets.forEach((market, marketId) => {
+                  const index = indexes.get(marketId);
+                  const previous = index === undefined ? null : rows[index];
+                  [previous?.base_mint, previous?.quote_mint, market.base_mint, market.quote_mint]
+                    .filter(Boolean).forEach(mint => affectedMints.add(mint));
+                  if (index === undefined) { indexes.set(marketId, rows.length); rows.push(market); }
+                  else rows[index] = market;
+                });
+                state.pendingDexMarkets.clear();
+                payload.dex_markets = rows;
+                payload.dex = {...(payload.dex || {}), markets: rows};
+                renderDexPoolGroups(payload, affectedMints);
+              });
+            }
+            return;
+          }
+          state.lastPayload = message;
+          renderLive(message);
+        };
         state.socket.onerror = () => setConnection('error', 'Feed connection problem');
         state.socket.onclose = () => { setConnection('', 'Feed disconnected; reconnecting…'); setTimeout(connectQuotes, 1500); };
       }
@@ -661,9 +905,6 @@
       $('min-edge').addEventListener('input', rerenderLiveFilters);
       $('fresh-only').addEventListener('change', rerenderLiveFilters);
       $('load-history').addEventListener('click', loadHistory);
-      $('dex-filter').addEventListener('input', () => {
-        if (state.lastPayload) renderDex(state.lastPayload);
-      });
       (async function start() {
         try {
           const response = await fetch('/api/config');

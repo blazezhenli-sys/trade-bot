@@ -8,6 +8,7 @@ added without changing discovery, routing, or profitability code.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Iterable, Mapping, Protocol
@@ -615,8 +616,6 @@ class MeteoraRustQuoteAdapter:
         sdk_state = state.state
         if not sdk_state.bin_arrays:
             raise UnsupportedPoolState("Meteora bin arrays are unavailable")
-        if any(abs(slot - state.slot) > 32 for slot, _, _ in sdk_state.bin_arrays):
-            raise UnsupportedPoolState("Meteora bin arrays are slot-mismatched")
         result = self.quote_fn(
             pool=pool.address,
             amount_in=0,
@@ -646,8 +645,6 @@ class MeteoraRustQuoteAdapter:
         sdk_state = state.state
         if not sdk_state.bin_arrays:
             raise UnsupportedPoolState("Meteora bin arrays are unavailable")
-        if any(abs(slot - state.slot) > 32 for slot, _, _ in sdk_state.bin_arrays):
-            raise UnsupportedPoolState("Meteora bin arrays are slot-mismatched")
         swap_for_y = token_in == pool.token_a.mint
         result = self.quote_fn(
             pool=pool.address,
@@ -1779,7 +1776,7 @@ class NetworkFeeEstimate:
     priority_fee_lamports: int
     compute_units: int
     micro_lamports_per_compute_unit: int
-    sol_price_usd: float
+    sol_price_usd: float | None
     observed_at: pd.Timestamp
     source: str
 
@@ -1794,8 +1791,11 @@ class NetworkFeeEstimate:
             < 0
         ):
             raise ValueError("network fee estimate values cannot be negative")
-        if self.sol_price_usd <= 0 or not self.source:
-            raise ValueError("network fee estimate needs a positive SOL price and source")
+        if (
+            self.sol_price_usd is not None
+            and (not math.isfinite(self.sol_price_usd) or self.sol_price_usd <= 0)
+        ) or not self.source:
+            raise ValueError("network fee estimate has an invalid SOL price or source")
         object.__setattr__(self, "observed_at", _utc(self.observed_at))
 
     @property
@@ -1803,7 +1803,9 @@ class NetworkFeeEstimate:
         return self.base_fee_lamports + self.priority_fee_lamports
 
     @property
-    def usd(self) -> float:
+    def usd(self) -> float | None:
+        if self.sol_price_usd is None:
+            return None
         return self.lamports / 1_000_000_000 * self.sol_price_usd
 
 
