@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve catalog mint addresses to token metadata using GeckoTerminal's public API.
+"""Resolve catalog mint addresses to token metadata using Carbium's batch API.
 
 Usage: python scripts/export_solana_token_map.py [catalog.sqlite3] [output.json]
 The catalog defaults to SOLANA_DEX_CATALOG_PATH or data/solana_dex_catalog.sqlite3.
@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
@@ -107,45 +108,69 @@ def main() -> int:
         }
 
     resolved: dict[str, dict[str, object]] = dict(cached)
-    mint_list = sorted(mints - cached.keys())
-    # GeckoTerminal's public API has no signup requirement and a low rate limit.
-    batch_size = 20
+    # Retry incomplete cached rows too; a provider may have returned an item
+    # without usable display metadata on an earlier run.
+    mint_list = sorted(mint for mint in mints if not cached.get(mint, {}).get("symbol"))
+    # Carbium supports 500 mints per POST and documents a 20-request/minute limit.
+    batch_size = min(500, max(1, int(os.getenv("SOLANA_TOKEN_MAP_BATCH_SIZE", "500"))))
+    request_interval = max(3.05, float(os.getenv("SOLANA_TOKEN_MAP_REQUEST_INTERVAL", "3.1")))
     batch_count = (len(mint_list) + batch_size - 1) // batch_size
-    print(f"Found {len(mints)} cycle-eligible mints; {len(cached.keys() & mints)} already known, looking up {len(mint_list)} in {batch_count} batches.", flush=True)
+    print(f"Found {len(mints)} cycle-eligible mints; {len(cached.keys() & mints)} already known, looking up {len(mint_list)} in {batch_count} batches of up to {batch_size}.", flush=True)
+    resolved_count = sum(bool(resolved.get(mint, {}).get("symbol")) for mint in mints)
     for batch_number, start in enumerate(range(0, len(mint_list), batch_size), start=1):
         batch = mint_list[start:start + batch_size]
-        print(f"Batch {batch_number}/{batch_count}: looking up mints {start + 1}–{start + len(batch)}...", flush=True)
-        url = "https://api.geckoterminal.com/api/v2/networks/solana/tokens/multi/" + ",".join(batch)
-        request = Request(url, headers={"accept": "application/json;version=20230302"})
+        batch_set = set(batch)
+        print(f"Batch {batch_number}/{batch_count}: resolving {len(batch)} mints...", flush=True)
+        request = Request(
+            "https://tokens.carbium.io/tokens/batch",
+            data=json.dumps({"mints": batch}).encode("utf-8"),
+            headers={
+                "accept": "application/json",
+                "content-type": "application/json",
+                "user-agent": "quant-research/0.1",
+            },
+            method="POST",
+        )
         payload = None
-        for attempt in range(1, 7):
+        for attempt in range(1, 6):
             try:
                 with urlopen(request, timeout=30) as response:
                     payload = json.loads(response.read())
                 break
             except HTTPError as error:
-                if error.code == 429 and attempt < 6:
+                if error.code == 429 and attempt < 5:
                     retry_after = error.headers.get("Retry-After")
                     try:
-                        delay = max(12, int(retry_after)) if retry_after else 15 * attempt
+                        delay = max(request_interval, float(retry_after)) if retry_after else request_interval * attempt
                     except ValueError:
-                        delay = 15 * attempt
-                    print(f"Rate limited; retrying batch {batch_number}/{batch_count} in {delay}s (attempt {attempt}/6).", flush=True)
+                        delay = request_interval * attempt
+                    print(f"Rate limited; retrying batch {batch_number}/{batch_count} in {delay:.1f}s (attempt {attempt}/5).", flush=True)
                     time.sleep(delay)
                     continue
-                print(f"Warning: GeckoTerminal lookup failed for batch starting at {start}: {error}", file=sys.stderr)
+                print(f"Warning: Carbium lookup failed for batch {batch_number}/{batch_count}: {error}", file=sys.stderr)
                 break
             except (URLError, TimeoutError, json.JSONDecodeError) as error:
-                print(f"Warning: GeckoTerminal lookup failed for batch starting at {start}: {error}", file=sys.stderr)
+                print(f"Warning: Carbium lookup failed for batch {batch_number}/{batch_count}: {error}", file=sys.stderr)
                 break
         if payload is None:
             continue
-        for token in payload.get("data", []):
-            attributes = token.get("attributes", {})
-            mint = attributes.get("address")
-            if mint in batch:
-                resolved[mint] = {"mint": mint, "symbol": attributes.get("symbol"),
-                                  "name": attributes.get("name"), "source": "GeckoTerminal"}
+        items = payload.get("items")
+        if not isinstance(items, list):
+            print(f"Warning: Carbium returned an invalid batch response for batch {batch_number}/{batch_count}.", file=sys.stderr)
+            continue
+        batch_resolved: dict[str, dict[str, object]] = {}
+        for token in items:
+            if not isinstance(token, dict):
+                continue
+            mint = token.get("mint")
+            if isinstance(mint, str) and mint in batch_set:
+                row = {"mint": mint, "symbol": token.get("symbol"),
+                       "name": token.get("name"), "source": "Carbium"}
+                previous = batch_resolved.get(mint)
+                if previous is None or (not previous.get("symbol") and row.get("symbol")):
+                    batch_resolved[mint] = row
+        resolved.update(batch_resolved)
+        resolved_count += sum(bool(token.get("symbol")) for token in batch_resolved.values())
         with sqlite3.connect(catalog) as connection:
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             connection.executemany(
@@ -155,12 +180,51 @@ def main() -> int:
                        name=excluded.name, source=excluded.source, updated_at=excluded.updated_at""",
                 [(mint, str(token["symbol"] or ""), str(token["name"] or ""),
                   str(token["source"]), now)
-                 for mint, token in resolved.items() if mint in batch and token.get("symbol")],
+                 for mint, token in batch_resolved.items() if token.get("symbol")],
             )
-        resolved_count = sum(bool(resolved.get(mint, {}).get("symbol")) for mint in mints)
-        print(f"Batch {batch_number}/{batch_count} complete: {resolved_count}/{len(mints)} mints resolved.", flush=True)
+        print(
+            f"Batch {batch_number}/{batch_count} complete: {resolved_count}/{len(mints)} mints resolved; "
+            f"unknown={len(payload.get('unknown', []))}.",
+            flush=True,
+        )
         if start + batch_size < len(mint_list):
-            time.sleep(12)  # Stay below the public endpoint's approximate 10 calls/min limit.
+            time.sleep(request_interval)
+
+    # Carbium can return a token row with an empty symbol. Use Jupiter's
+    # exact-mint search as a second source for those rows (up to 100 per call).
+    unresolved = sorted(mint for mint in mints if not resolved.get(mint, {}).get("symbol"))
+    jupiter_batch_size = 100
+    jupiter_batches = [unresolved[i:i + jupiter_batch_size]
+                       for i in range(0, len(unresolved), jupiter_batch_size)]
+    for batch_number, batch in enumerate(jupiter_batches, start=1):
+        query = urlencode({"query": ",".join(batch)})
+        request = Request(
+            f"https://api.jup.ag/tokens/v2/search?{query}",
+            headers={"accept": "application/json", "user-agent": "quant-research/0.1"},
+        )
+        try:
+            with urlopen(request, timeout=30) as response:
+                items = json.loads(response.read())
+        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
+            print(f"Warning: Jupiter lookup failed for batch {batch_number}/{len(jupiter_batches)}: {error}", file=sys.stderr)
+            continue
+        if not isinstance(items, list):
+            print(f"Warning: Jupiter returned an invalid response for batch {batch_number}/{len(jupiter_batches)}.", file=sys.stderr)
+            continue
+        for token in items:
+            if not isinstance(token, dict):
+                continue
+            mint = token.get("id")
+            if mint in batch and token.get("symbol"):
+                resolved[mint] = {
+                    "mint": mint,
+                    "symbol": token.get("symbol"),
+                    "name": token.get("name"),
+                    "source": "Jupiter",
+                }
+        print(f"Jupiter batch {batch_number}/{len(jupiter_batches)}: resolved "
+              f"{sum(bool(resolved.get(mint, {}).get('symbol')) for mint in batch)}/{len(batch)} unresolved mints.",
+              flush=True)
 
     result = {mint: resolved.get(mint, {"mint": mint, "symbol": None, "name": None,
                                         "source": None}) for mint in sorted(mints)}

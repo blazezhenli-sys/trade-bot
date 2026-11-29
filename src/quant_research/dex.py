@@ -9,13 +9,16 @@ added without changing discovery, routing, or profitability code.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
+from time import perf_counter
 from typing import Callable, Iterable, Mapping, Protocol
 
 import pandas as pd
 
 BASIS_POINTS = 10_000
+ROUTE_LEG_QUOTE_CACHE_MAX_ENTRIES = 100_000
 
 
 class DexProtocol(str, Enum):
@@ -275,19 +278,43 @@ class ConstantProductState:
 
 
 @dataclass(frozen=True)
-class MeteoraDammV2CompoundingState:
-    """Verified DAMM v2 compounding-pool reserves and fee for one quote point.
+class RaydiumCpmmQuoteState:
+    """Raydium CP-Swap's tradable reserves and exact fee inputs."""
 
-    DAMM v2 compounding pools use the constant-product liquidity handler. The
-    state carries the live fee inputs needed to resolve the schedule and
-    dynamic component for each quote; incomplete inputs must remain unquotable.
+    reserve_a: int
+    reserve_b: int
+    trade_fee_rate: int
+    creator_fee_rate: int
+    creator_fee_mode: int
+    creator_fee_enabled: bool
+    fee_denominator: int = 1_000_000
+
+    def __post_init__(self) -> None:
+        if self.reserve_a <= 0 or self.reserve_b <= 0:
+            raise ValueError("Raydium CP-Swap tradable reserves must be positive")
+        if self.fee_denominator <= 0:
+            raise ValueError("Raydium CP-Swap fee denominator must be positive")
+        if not 0 <= self.trade_fee_rate < self.fee_denominator:
+            raise ValueError("Raydium CP-Swap trade fee rate is invalid")
+        if not 0 <= self.creator_fee_rate < self.fee_denominator:
+            raise ValueError("Raydium CP-Swap creator fee rate is invalid")
+        if self.creator_fee_mode not in (0, 1, 2):
+            raise ValueError("Raydium CP-Swap creator fee mode is invalid")
+
+
+@dataclass(frozen=True)
+class MeteoraDammV2CompoundingState:
+    """Verified DAMM v2 pool reserves and fee inputs for one quote point.
+
+    The state carries live inputs needed to resolve scheduled and dynamic fees;
+    incomplete inputs must remain unquotable.
     """
 
     reserve_a: int
     reserve_b: int
     fee_numerator: int
     fee_denominator: int = 1_000_000_000
-    fee_in_token_b: bool = True
+    fee_in_token_b: bool = True  # retained for compatibility with older callers
     protocol_fee_percent: int = 20
     compounding_fee_bps: int = 0
     volatility_accumulator: int = 0
@@ -305,7 +332,11 @@ class MeteoraDammV2CompoundingState:
     scheduler_expiration_duration: int = 0
     init_sqrt_price_x64: int = 0
     current_sqrt_price_x64: int = 0
+    liquidity: int = 0
+    sqrt_min_price_x64: int = 0
+    sqrt_max_price_x64: int = 0
     current_slot: int | None = None
+    collect_fee_mode: int = 2
 
     def __post_init__(self) -> None:
         if self.reserve_a <= 0 or self.reserve_b <= 0:
@@ -558,6 +589,8 @@ class SwapQuote:
     pool_fee_mint: str | None = None
     pool_fee_components_bps: tuple[tuple[str, int], ...] = ()
     protocol_fee_amount: int = 0
+    creator_fee_amount: int = 0
+    creator_fee_mint: str | None = None
 
     def __post_init__(self) -> None:
         if self.amount_in <= 0 or self.amount_out < 0:
@@ -587,6 +620,12 @@ class PoolQuoteAdapter(Protocol):
         amount_in: int,
     ) -> SwapQuote:
         """Return the final output amount for one pool swap."""
+
+    def swap_coefficients(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
+        *, now: object | None = None,
+    ) -> tuple[float, float, float] | None:
+        """Return A, B, C for q(a)=A*a/(B+C*a), or None when unsupported."""
 
 
 @dataclass(frozen=True)
@@ -746,12 +785,40 @@ def _fee_amount(amount: int, fee_bps: int) -> int:
     return amount * fee_bps // BASIS_POINTS
 
 
+def _has_zero_transfer_fees(pool: PoolMetadata) -> bool:
+    return all(
+        token.transfer_fee_known
+        and token.transfer_fee_bps == 0
+        and token.transfer_fee_config is None
+        for token in (pool.token_a, pool.token_b)
+    )
+
+
 class ConstantProductQuoteAdapter:
     """Exact-input CPMM quoting for Raydium/PumpSwap-style reserves.
 
     This adapter only accepts an explicit ``ConstantProductState``.  It does
     not infer reserves from a price, midpoint, ticker, or liquidity estimate.
     """
+
+    def swap_coefficients(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
+        *, now: object | None = None,
+    ) -> tuple[float, float, float] | None:
+        if (pool.kind != PoolKind.CPMM or not isinstance(state.state, ConstantProductState)
+                or pool.fee_tiers or token_in not in pool.mints
+                or not _has_zero_transfer_fees(pool)):
+            return None
+        try:
+            fee_bps, _ = pool.fee_for_input(1)
+        except UnsupportedPoolState:
+            return None
+        fee_factor = 1.0 - fee_bps / BASIS_POINTS
+        if token_in == pool.token_a.mint:
+            reserve_in, reserve_out = state.state.reserve_a, state.state.reserve_b
+        else:
+            reserve_in, reserve_out = state.state.reserve_b, state.state.reserve_a
+        return reserve_out * fee_factor, reserve_in, fee_factor
 
     def quote_exact_in(
         self,
@@ -827,8 +894,252 @@ class ConstantProductQuoteAdapter:
         )
 
 
+class RaydiumCpmmQuoteAdapter:
+    """Exact-input quote math matching Raydium CP-Swap's current program."""
+
+    def swap_coefficients(
+        self,
+        pool: PoolMetadata,
+        state: PoolStateSnapshot,
+        token_in: str,
+        *,
+        now: object | None = None,
+    ) -> tuple[float, float, float] | None:
+        del now
+        if (
+            pool.protocol != DexProtocol.RAYDIUM
+            or pool.kind != PoolKind.CPMM
+            or not isinstance(state.state, RaydiumCpmmQuoteState)
+            or token_in not in pool.mints
+            or not _has_zero_transfer_fees(pool)
+        ):
+            return None
+        quote_state = state.state
+        zero_for_one = token_in == pool.token_a.mint
+        creator_fee_on_input = (
+            quote_state.creator_fee_enabled
+            and (
+                quote_state.creator_fee_mode == 0
+                or (quote_state.creator_fee_mode == 1 and zero_for_one)
+                or (quote_state.creator_fee_mode == 2 and not zero_for_one)
+            )
+        )
+        creator_rate = quote_state.creator_fee_rate if quote_state.creator_fee_enabled else 0
+        trade_factor = 1.0 - quote_state.trade_fee_rate / quote_state.fee_denominator
+        if creator_fee_on_input:
+            input_factor = 1.0 - (
+                quote_state.trade_fee_rate + creator_rate
+            ) / quote_state.fee_denominator
+            output_factor = 1.0
+        else:
+            input_factor = trade_factor
+            output_factor = 1.0 - creator_rate / quote_state.fee_denominator
+        reserve_in, reserve_out = (
+            (quote_state.reserve_a, quote_state.reserve_b)
+            if zero_for_one
+            else (quote_state.reserve_b, quote_state.reserve_a)
+        )
+        return (
+            reserve_out * input_factor * output_factor,
+            reserve_in,
+            input_factor,
+        )
+
+    def quote_exact_in(
+        self,
+        pool: PoolMetadata,
+        state: PoolStateSnapshot,
+        token_in: str,
+        amount_in: int,
+    ) -> SwapQuote:
+        if amount_in <= 0:
+            raise ValueError("swap input must be positive")
+        quote_state = state.state
+        if not isinstance(quote_state, RaydiumCpmmQuoteState):
+            raise UnsupportedPoolState(
+                f"pool {pool.address} does not contain Raydium CP-Swap state"
+            )
+        if pool.protocol != DexProtocol.RAYDIUM or pool.kind != PoolKind.CPMM:
+            raise UnsupportedPoolState(f"pool {pool.address} is not a Raydium CP-Swap pool")
+        if token_in not in pool.mints:
+            raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
+
+        zero_for_one = token_in == pool.token_a.mint
+        reserve_in, reserve_out = (
+            (quote_state.reserve_a, quote_state.reserve_b)
+            if zero_for_one
+            else (quote_state.reserve_b, quote_state.reserve_a)
+        )
+        token_in_meta = pool.token(token_in)
+        token_out = pool.other_token(token_in)
+        input_transfer_fee, input_transfer_bps, input_transfer_source = (
+            token_in_meta.transfer_fee_for(amount_in)
+        )
+        after_transfer = amount_in - input_transfer_fee
+        if after_transfer <= 0:
+            raise ValueError("swap input is consumed by the token transfer fee")
+
+        creator_rate = quote_state.creator_fee_rate if quote_state.creator_fee_enabled else 0
+        creator_fee_on_input = (
+            quote_state.creator_fee_enabled
+            and (
+                quote_state.creator_fee_mode == 0
+                or (quote_state.creator_fee_mode == 1 and zero_for_one)
+                or (quote_state.creator_fee_mode == 2 and not zero_for_one)
+            )
+        )
+        denominator = quote_state.fee_denominator
+        if creator_fee_on_input:
+            combined_rate = quote_state.trade_fee_rate + creator_rate
+            total_input_fee = (
+                _ceil_div(after_transfer * combined_rate, denominator)
+                if combined_rate
+                else 0
+            )
+            creator_fee_amount = (
+                total_input_fee * creator_rate // combined_rate
+                if combined_rate
+                else 0
+            )
+            trade_fee_amount = total_input_fee - creator_fee_amount
+            effective_input = after_transfer - total_input_fee
+        else:
+            trade_fee_amount = _ceil_div(
+                after_transfer * quote_state.trade_fee_rate, denominator
+            ) if quote_state.trade_fee_rate else 0
+            effective_input = after_transfer - trade_fee_amount
+            creator_fee_amount = 0
+        if effective_input <= 0:
+            raise ValueError("swap input is consumed by Raydium pool fees")
+
+        curve_output = reserve_out * effective_input // (reserve_in + effective_input)
+        if curve_output <= 0:
+            raise ValueError("swap output rounds to zero")
+        if not creator_fee_on_input and creator_rate:
+            creator_fee_amount = _ceil_div(curve_output * creator_rate, denominator)
+        amount_before_transfer_fee = curve_output - (
+            0 if creator_fee_on_input else creator_fee_amount
+        )
+        if amount_before_transfer_fee <= 0:
+            raise ValueError("Raydium creator fee consumes the swap output")
+        output_transfer_fee, output_transfer_bps, output_transfer_source = (
+            token_out.transfer_fee_for(amount_before_transfer_fee)
+        )
+        amount_out = amount_before_transfer_fee - output_transfer_fee
+        spot_price = reserve_out / reserve_in
+        execution_price = curve_output / effective_input
+        price_impact_bps = max(
+            0.0, (1.0 - execution_price / spot_price) * BASIS_POINTS
+        )
+        trade_fee_bps = int(round(quote_state.trade_fee_rate * BASIS_POINTS / denominator))
+        creator_fee_bps = int(round(creator_rate * BASIS_POINTS / denominator))
+        return SwapQuote(
+            pool_address=pool.address,
+            protocol=pool.protocol,
+            pool_kind=pool.kind,
+            token_in=token_in,
+            token_out=token_out.mint,
+            amount_in=amount_in,
+            amount_out=amount_out,
+            amount_out_before_transfer_fee=amount_before_transfer_fee,
+            pool_fee_amount=(
+                trade_fee_amount + creator_fee_amount
+                if creator_fee_on_input
+                else trade_fee_amount
+            ),
+            input_transfer_fee=input_transfer_fee,
+            output_transfer_fee=output_transfer_fee,
+            price_impact_bps=price_impact_bps,
+            slot=state.slot,
+            pool_fee_bps=trade_fee_bps + creator_fee_bps,
+            pool_fee_source=str((pool.metadata or {}).get("fee_source") or "raydium-amm-config"),
+            transfer_fee_in_bps=input_transfer_bps,
+            transfer_fee_out_bps=output_transfer_bps,
+            transfer_fee_in_source=input_transfer_source,
+            transfer_fee_out_source=output_transfer_source,
+            state_observed_at=state.observed_at,
+            pool_fee_mint=token_in,
+            pool_fee_components_bps=tuple(
+                (name, rate)
+                for name, rate in (("trade", trade_fee_bps), ("creator", creator_fee_bps))
+                if rate
+            ),
+            creator_fee_amount=creator_fee_amount,
+            creator_fee_mint=token_in if creator_fee_on_input else token_out.mint,
+        )
+
+
 class MeteoraDammV2QuoteAdapter:
-    """Quote DAMM v2 compounding pools using Meteora's exact-in invariant."""
+    """Quote DAMM v2 pools using their compounding or concentrated invariant."""
+
+    def swap_coefficients(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
+        *, now: object | None = None,
+    ) -> tuple[float, float, float] | None:
+        if (pool.protocol != DexProtocol.METEORA or pool.kind != PoolKind.DYNAMIC_AMM
+                or not isinstance(state.state, MeteoraDammV2CompoundingState)
+                or token_in not in pool.mints or not _has_zero_transfer_fees(pool)):
+            return None
+        s = state.state
+        current_point = (int((_utc(now) if now is not None else state.observed_at).timestamp())
+                         if s.activation_type == 1 else
+                         (s.current_slot if s.current_slot is not None else state.slot))
+        try:
+            fee = meteora_damm_v2_fee_numerator(s, current_point) / s.fee_denominator
+        except UnsupportedPoolState:
+            return None
+        if not 0 <= fee < 1:
+            return None
+        token_a_to_b = token_in == pool.token_a.mint
+        if s.collect_fee_mode in (0, 1):
+            if s.liquidity <= 0 or s.current_sqrt_price_x64 <= 0:
+                return None
+            # Within the active price range, concentrated liquidity is exactly
+            # constant product with virtual reserves x=L/sqrt(p), y=L*sqrt(p).
+            q64 = 1 << 64
+            virtual_a = s.liquidity * q64 / s.current_sqrt_price_x64
+            virtual_b = s.liquidity * s.current_sqrt_price_x64 / q64
+            reserve_in, reserve_out = (
+                (virtual_a, virtual_b) if token_a_to_b else (virtual_b, virtual_a)
+            )
+        elif s.collect_fee_mode == 2:
+            reserve_in, reserve_out = ((s.reserve_a, s.reserve_b) if token_a_to_b
+                                       else (s.reserve_b, s.reserve_a))
+        else:
+            return None
+        fee_on_input = s.collect_fee_mode != 0 and not token_a_to_b
+        curve_factor = 1.0 - fee if fee_on_input else 1.0
+        output_factor = 1.0 if fee_on_input else 1.0 - fee
+        return reserve_out * curve_factor * output_factor, reserve_in, curve_factor
+
+    def maximum_input(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
+    ) -> int:
+        if (not isinstance(state.state, MeteoraDammV2CompoundingState)
+                or token_in not in pool.mints):
+            return 0
+        s = state.state
+        if s.collect_fee_mode == 2:
+            return s.reserve_a if token_in == pool.token_a.mint else s.reserve_b
+        if s.collect_fee_mode not in (0, 1) or s.liquidity <= 0:
+            return 0
+        sqrt_price = s.current_sqrt_price_x64
+        sqrt_bound = s.sqrt_min_price_x64 if token_in == pool.token_a.mint else s.sqrt_max_price_x64
+        if sqrt_price <= 0 or sqrt_bound <= 0:
+            return 0
+        curve_capacity = (
+            _damm_delta_a(sqrt_bound, sqrt_price, s.liquidity, round_up=True)
+            if token_in == pool.token_a.mint
+            else _damm_delta_b(sqrt_price, sqrt_bound, s.liquidity, round_up=True)
+        )
+        # Return a conservative gross cap. Input fees are collected only for
+        # token B -> A in OnlyB mode; exact quote validation still enforces it.
+        if s.collect_fee_mode == 1 and token_in == pool.token_b.mint:
+            fee = s.fee_numerator
+            if fee >= s.fee_denominator:
+                return 0
+            curve_capacity = curve_capacity * s.fee_denominator // (s.fee_denominator - fee)
+        return curve_capacity
 
     def quote_exact_in(
         self,
@@ -856,17 +1167,13 @@ class MeteoraDammV2QuoteAdapter:
         )
         fee_numerator = meteora_damm_v2_fee_numerator(s, current_point)
         token_a_to_b = token_in == pool.token_a.mint
-        reserve_in, reserve_out = (
-            (s.reserve_a, s.reserve_b) if token_a_to_b else (s.reserve_b, s.reserve_a)
-        )
         token_out = pool.other_token(token_in)
         input_token = pool.token(token_in)
         input_fee, input_bps, input_source = input_token.transfer_fee_for(amount_in)
         net_input = amount_in - input_fee
-        # DAMM v2 rounds each fee up. Depending on fee collection mode the
-        # fee may be taken from input or output; Only-B/compounding pools
-        # always collect in token B.
-        fees_on_input = not s.fee_in_token_b or token_a_to_b is False
+        if s.collect_fee_mode not in (0, 1, 2):
+            raise UnsupportedPoolState("unsupported DAMM v2 fee collection mode")
+        fees_on_input = s.collect_fee_mode != 0 and token_a_to_b is False
         fee = (
             (net_input * fee_numerator + s.fee_denominator - 1) // s.fee_denominator
             if fees_on_input
@@ -875,7 +1182,21 @@ class MeteoraDammV2QuoteAdapter:
         curve_input = net_input - fee
         if curve_input <= 0:
             raise ValueError("swap input is consumed by DAMM v2 fees")
-        gross_out = reserve_out * curve_input // (reserve_in + curve_input)
+        if s.collect_fee_mode in (0, 1):
+            if (s.liquidity <= 0 or s.current_sqrt_price_x64 <= 0
+                    or s.sqrt_min_price_x64 <= 0 or s.sqrt_max_price_x64 <= 0):
+                raise UnsupportedPoolState("DAMM v2 concentrated liquidity bounds unavailable")
+            gross_out = _damm_concentrated_exact_in(
+                s.current_sqrt_price_x64, s.liquidity,
+                s.sqrt_min_price_x64, s.sqrt_max_price_x64,
+                curve_input, token_a_to_b,
+            )
+        else:
+            reserve_in, reserve_out = (
+                (s.reserve_a, s.reserve_b) if token_a_to_b
+                else (s.reserve_b, s.reserve_a)
+            )
+            gross_out = reserve_out * curve_input // (reserve_in + curve_input)
         if gross_out <= 0:
             raise ValueError("swap output rounds to zero")
         if not fees_on_input:
@@ -886,7 +1207,12 @@ class MeteoraDammV2QuoteAdapter:
         out_fee, out_bps, out_source = token_out.transfer_fee_for(raw_out)
         price_impact = max(
             0.0,
-            (1.0 - (raw_out / curve_input) / (reserve_out / reserve_in)) * BASIS_POINTS,
+            (1.0 - (raw_out / curve_input) / (
+                ((s.reserve_b / s.reserve_a) if token_a_to_b else (s.reserve_a / s.reserve_b))
+                if s.collect_fee_mode == 2 else
+                ((s.current_sqrt_price_x64 / 2**64) ** 2 if token_a_to_b
+                 else 1 / ((s.current_sqrt_price_x64 / 2**64) ** 2))
+            )) * BASIS_POINTS,
         )
         total_fee_bps = fee_numerator * BASIS_POINTS / s.fee_denominator
         fee_mint = token_in if fees_on_input else token_out.mint
@@ -906,6 +1232,51 @@ class MeteoraDammV2QuoteAdapter:
                 ("claiming", claiming_bps),
             ),
         )
+
+
+def _damm_delta_a(
+    lower_sqrt: int, upper_sqrt: int, liquidity: int, *, round_up: bool,
+) -> int:
+    if lower_sqrt <= 0 or upper_sqrt < lower_sqrt or liquidity <= 0:
+        raise ValueError("invalid DAMM v2 concentrated liquidity state")
+    numerator = liquidity * (upper_sqrt - lower_sqrt)
+    denominator = lower_sqrt * upper_sqrt
+    return (numerator + denominator - 1) // denominator if round_up else numerator // denominator
+
+
+def _damm_delta_b(
+    lower_sqrt: int, upper_sqrt: int, liquidity: int, *, round_up: bool,
+) -> int:
+    if lower_sqrt <= 0 or upper_sqrt < lower_sqrt or liquidity <= 0:
+        raise ValueError("invalid DAMM v2 concentrated liquidity state")
+    numerator = liquidity * (upper_sqrt - lower_sqrt)
+    denominator = 1 << 128
+    return (numerator + denominator - 1) // denominator if round_up else numerator // denominator
+
+
+def _damm_concentrated_exact_in(
+    sqrt_price: int,
+    liquidity: int,
+    sqrt_min: int,
+    sqrt_max: int,
+    amount_in: int,
+    a_to_b: bool,
+) -> int:
+    """Meteora concentrated-handler exact-in output, with range checks."""
+    if amount_in <= 0 or liquidity <= 0 or sqrt_price <= 0:
+        raise ValueError("invalid DAMM v2 concentrated swap input")
+    if a_to_b:
+        # sqrt' = L*sqrt / (L + amount*sqrt), rounded up.
+        numerator = liquidity * sqrt_price
+        denominator = liquidity + amount_in * sqrt_price
+        next_sqrt = (numerator + denominator - 1) // denominator
+        if next_sqrt < sqrt_min:
+            raise ValueError("DAMM v2 swap exceeds the lower price boundary")
+        return _damm_delta_b(next_sqrt, sqrt_price, liquidity, round_up=False)
+    next_sqrt = sqrt_price + (amount_in << 128) // liquidity
+    if next_sqrt > sqrt_max:
+        raise ValueError("DAMM v2 swap exceeds the upper price boundary")
+    return _damm_delta_a(sqrt_price, next_sqrt, liquidity, round_up=False)
 
 
 def meteora_damm_v2_fee_numerator(
@@ -1180,6 +1551,34 @@ class DynamicBondingCurveQuoteAdapter:
 
 class PumpSwapQuoteAdapter:
     """PumpSwap exact-input math using current fee components and quote reserves."""
+
+    def swap_coefficients(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
+        *, now: object | None = None,
+    ) -> tuple[float, float, float] | None:
+        if (pool.kind != PoolKind.CPMM or not isinstance(state.state, ConstantProductState)
+                or token_in not in pool.mints or not _has_zero_transfer_fees(pool)):
+            return None
+        try:
+            components = self._component_rates(pool)
+        except UnsupportedPoolState:
+            return None
+        fee_rate = sum(rate for _, rate in components) / BASIS_POINTS
+        if not 0 <= fee_rate < 1:
+            return None
+        token_a_in = token_in == pool.token_a.mint
+        quote_reserve = state.state.reserve_b + state.state.virtual_quote_reserves
+        if quote_reserve <= 0:
+            return None
+        if token_a_in:
+            # PumpSwap charges these components from the output token.
+            reserve_in, reserve_out = state.state.reserve_a, quote_reserve
+            input_factor, output_factor = 1.0, 1.0 - fee_rate
+        else:
+            # Input side is divided by (1 + total fee), before exact rounding.
+            reserve_in, reserve_out = quote_reserve, state.state.reserve_a
+            input_factor, output_factor = 1.0 / (1.0 + fee_rate), 1.0
+        return reserve_out * input_factor * output_factor, reserve_in, input_factor
 
     @staticmethod
     def _component_rates(pool: PoolMetadata) -> tuple[tuple[str, int], ...]:
@@ -1811,13 +2210,16 @@ class NetworkFeeEstimate:
 
 @dataclass(frozen=True)
 class RouteOptimizationResult:
-    """Sample quotes and the highest-net-dollar quote found within quote depth."""
+    """Sample and candidate quotes evaluated within the route's quote depth."""
 
     best_quote: RouteQuote | None
     sample_quotes: tuple[RouteQuote, ...]
     maximum_input: int
     evaluated_inputs: tuple[int, ...]
     unavailable_reason: str | None = None
+    candidate_quotes: tuple[RouteQuote, ...] = ()
+    method: str = "numerical"
+    fallback_reason: str | None = None
 
 
 def maximum_quoteable_input(
@@ -1890,13 +2292,11 @@ def optimize_route(
     now: object | None = None,
     score: Callable[[RouteQuote], float] | None = None,
 ) -> RouteOptimizationResult:
-    """Search exact quotes from the minimum to available depth.
+    """Find the best route input, using a closed form for flat-fee CPMM routes.
 
-    The coarse search is logarithmic so it sees useful small and large sizes;
-    each refinement narrows around the best candidate. Explicit fee-tier
-    boundaries are evaluated on both sides because a fee step can move the
-    optimum abruptly. Network cost is passed once to RouteEvaluator for the
-    entire route.
+    Unsupported or piecewise curves use a range-scaled logarithmic search,
+    followed by a few local refinements. Explicit fee-tier boundaries are
+    evaluated on both sides because a fee step can move the optimum abruptly.
     """
 
     if minimum_input <= 0 or maximum_input < minimum_input:
@@ -1905,7 +2305,9 @@ def optimize_route(
     sample_values = tuple(sample_inputs)
     candidates: set[int] = {minimum_input, maximum_input}
     if maximum_input > minimum_input:
-        steps = 64
+        # Keep roughly 20% multiplicative spacing, so narrowing the allowed
+        # trade range proportionally reduces the number of coarse quotes.
+        steps = min(64, max(1, math.ceil(math.log(maximum_input / minimum_input) / math.log(1.2))))
         ratio = (maximum_input / minimum_input) ** (1.0 / steps)
         candidates.update(
             min(maximum_input, max(minimum_input, round(minimum_input * ratio**i)))
@@ -1963,10 +2365,72 @@ def optimize_route(
                 return None
         return quotes[amount]
 
+    # Compose adapter-provided exact-form swap models. Unsupported pool types,
+    # size-tiered fees, and token transfer fees retain the numerical fallback.
+    coefficients: tuple[float, float, float] | None = (1.0, 1.0, 0.0)
+    coefficient_fallback_reason: str | None = None
+    current_mint = route.start_mint
+    for address in route.pool_addresses:
+        market = evaluator.registry.get(address)
+        coefficient_fn = getattr(market.adapter, "swap_coefficients", None)
+        local = coefficient_fn(market.metadata, market.state, current_mint, now=now) if callable(coefficient_fn) else None
+        if local is None:
+            coefficients = None
+            if not callable(coefficient_fn):
+                detail = "adapter has no swap_coefficients method"
+            elif market.metadata.fee_tiers:
+                detail = "pool has size-based fee tiers"
+            elif not _has_zero_transfer_fees(market.metadata):
+                detail = "token transfer fees are nonzero or unknown"
+            else:
+                detail = "adapter cannot represent this pool state analytically"
+            coefficient_fallback_reason = (
+                f"{market.metadata.protocol.value}/{market.metadata.kind.value} "
+                f"pool {address}: {detail}"
+            )
+            break
+        a, b, c = coefficients
+        local_a, local_b, local_c = local
+        coefficients = (
+            local_a * a,
+            local_b * b,
+            local_b * c + local_c * a,
+        )
+        current_mint = market.metadata.other_token(current_mint).mint
+    if coefficients is not None:
+        a, b, c = coefficients
+        if c > 0:
+            optimum = (math.sqrt(a * b) - b) / c
+            optimum = min(maximum_input, max(minimum_input, optimum))
+            analytic_candidates = {
+                min(maximum_input, max(minimum_input, int(math.floor(optimum)) + offset))
+                for offset in range(-2, 4)
+            }
+            candidates = analytic_candidates | {
+                amount for amount in sample_values if minimum_input <= amount <= maximum_input
+            }
+            for amount in sorted(candidates):
+                evaluate(amount)
+            valid_samples = tuple(
+                quotes[amount] for amount in sorted(set(sample_values)) if amount in quotes
+            )
+            if not quotes:
+                return RouteOptimizationResult(
+                    None, valid_samples, maximum_input, (),
+                    "no candidate size could be quoted from current pool state", (),
+                    "analytical", None,
+                )
+            best_amount = max(quotes, key=lambda amount: (scorer(quotes[amount]), amount))
+            return RouteOptimizationResult(
+                quotes[best_amount], valid_samples, maximum_input,
+                tuple(sorted(quotes)), None,
+                tuple(quotes[amount] for amount in sorted(quotes)), "analytical", None,
+            )
+
     for amount in sorted(candidates):
         evaluate(amount)
 
-    for _ in range(5):
+    for _ in range(3):
         viable = sorted(quotes)
         if not viable:
             break
@@ -1976,8 +2440,13 @@ def optimize_route(
         high = viable[index + 1] if index + 1 < len(viable) else maximum_input
         if high - low <= 2:
             break
-        candidates.update(low + (high - low) * step // 32 for step in range(1, 32))
-        for amount in sorted(candidates):
+        refinement = {
+            low + (high - low) * step // 8 for step in range(1, 8)
+        } - set(quotes)
+        if not refinement:
+            break
+        candidates.update(refinement)
+        for amount in sorted(refinement):
             evaluate(amount)
 
     valid_samples = tuple(
@@ -1990,6 +2459,9 @@ def optimize_route(
             maximum_input,
             tuple(sorted(candidates)),
             "no candidate size could be quoted from current pool state",
+            (),
+            "numerical",
+            coefficient_fallback_reason,
         )
     best_amount = max(quotes, key=lambda amount: (scorer(quotes[amount]), amount))
     return RouteOptimizationResult(
@@ -1997,6 +2469,10 @@ def optimize_route(
         valid_samples,
         maximum_input,
         tuple(sorted(quotes)),
+        None,
+        tuple(quotes[amount] for amount in sorted(quotes)),
+        "numerical",
+        coefficient_fallback_reason,
     )
 
 
@@ -2017,6 +2493,35 @@ class RouteEvaluator:
         self.registry = registry
         self.max_state_age = max_state_age
         self.max_slot_skew = max_slot_skew
+        self.quote_call_count = 0
+        self.quote_adapter_ms: dict[str, float] = {}
+        self.quote_leg_cache_hits = 0
+        self.quote_leg_cache_misses = 0
+        self._leg_quote_cache: OrderedDict[
+            tuple[str, str, int, int], tuple[PoolMarket, SwapQuote]
+        ] = OrderedDict()
+        self._marginal_rate_cache: dict[tuple[str, str], float | None] = {}
+
+    def marginal_exchange_rate(
+        self, pool_address: str, token_in: str, *, now: object | None = None,
+    ) -> float | None:
+        """Return the fee-aware zero-size rate, cached for this snapshot."""
+        key = (pool_address, token_in)
+        if key not in self._marginal_rate_cache:
+            market = self.registry.get(pool_address)
+            coefficient_fn = getattr(market.adapter, "swap_coefficients", None)
+            coefficients = (
+                coefficient_fn(market.metadata, market.state, token_in, now=now)
+                if callable(coefficient_fn) else None
+            )
+            rate = (
+                coefficients[0] / coefficients[1]
+                if coefficients is not None and coefficients[1] > 0 else None
+            )
+            self._marginal_rate_cache[key] = (
+                rate if rate is not None and math.isfinite(rate) and rate > 0 else None
+            )
+        return self._marginal_rate_cache[key]
 
     def quote(
         self,
@@ -2026,6 +2531,7 @@ class RouteEvaluator:
         now: object | None = None,
         costs: RouteCostModel | None = None,
     ) -> RouteQuote:
+        self.quote_call_count += 1
         if amount_in <= 0:
             raise ValueError("route input must be positive")
         timestamp = _utc(now if now is not None else pd.Timestamp.now(tz="UTC"))
@@ -2039,21 +2545,45 @@ class RouteEvaluator:
             age = timestamp - market.state.observed_at
             if age < pd.Timedelta(0) or age > self.max_state_age:
                 raise StalePoolState(f"pool {pool_address} state is {age.total_seconds():.3f}s old")
-            if isinstance(
-                market.adapter,
-                (DynamicBondingCurveQuoteAdapter, MeteoraDammV2QuoteAdapter),
-            ):
-                leg = market.adapter.quote_exact_in(
-                    market.metadata,
-                    market.state,
-                    current_mint,
-                    current_amount,
-                    now=timestamp,
-                )
+            cache_key = (
+                pool_address,
+                current_mint,
+                current_amount,
+                timestamp.value,
+            )
+            cached = self._leg_quote_cache.get(cache_key)
+            if cached is not None and cached[0] is market:
+                self.quote_leg_cache_hits += 1
+                self._leg_quote_cache.move_to_end(cache_key)
+                leg = cached[1]
             else:
-                leg = market.adapter.quote_exact_in(
-                    market.metadata, market.state, current_mint, current_amount
-                )
+                self.quote_leg_cache_misses += 1
+                quote_started = perf_counter()
+                try:
+                    if isinstance(
+                        market.adapter,
+                        (DynamicBondingCurveQuoteAdapter, MeteoraDammV2QuoteAdapter),
+                    ):
+                        leg = market.adapter.quote_exact_in(
+                            market.metadata,
+                            market.state,
+                            current_mint,
+                            current_amount,
+                            now=timestamp,
+                        )
+                    else:
+                        leg = market.adapter.quote_exact_in(
+                            market.metadata, market.state, current_mint, current_amount
+                        )
+                finally:
+                    self.quote_adapter_ms[pool_address] = (
+                        self.quote_adapter_ms.get(pool_address, 0.0)
+                        + (perf_counter() - quote_started) * 1000.0
+                    )
+                self._leg_quote_cache[cache_key] = (market, leg)
+                self._leg_quote_cache.move_to_end(cache_key)
+                if len(self._leg_quote_cache) > ROUTE_LEG_QUOTE_CACHE_MAX_ENTRIES:
+                    self._leg_quote_cache.popitem(last=False)
             legs.append(leg)
             current_mint = leg.token_out
             current_amount = leg.amount_out

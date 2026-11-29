@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -31,7 +32,6 @@ from quant_research.dex_market_data import (
     ONCHAIN_DISCOVERY_SLICES,
     SOLANA_DEX_PROGRAM_OWNERS,
     SPL_TOKEN_PROGRAM_ID,
-    USDC_INPUT_AMOUNTS,
     USDC_MINT,
     WRAPPED_SOL_MINT,
     ConcentratedTickArray,
@@ -1024,18 +1024,18 @@ def test_native_pool_decoders_extract_protocol_state_fields() -> None:
     assert decoded.virtual_quote_reserves == 10
     assert decoded.curve_quote_mint == WRAPPED_SOL_MINT
 
-    launchlab = bytearray(373)
-    launchlab[:8] = _anchor_discriminator("LaunchpadPool")
-    launchlab[25] = 0  # active curve
-    launchlab[26:28] = bytes((6, 9))
-    launchlab[45:53] = (1_000).to_bytes(8, "little")
-    launchlab[53:61] = (2_000).to_bytes(8, "little")
-    launchlab[61:69] = (500).to_bytes(8, "little")
-    launchlab[149:181] = bytes(range(129, 161))
-    launchlab[213:245] = mint_a
-    launchlab[245:277] = mint_b
-    launchlab[277:309] = vault_a
-    launchlab[309:341] = vault_b
+    launchlab = bytearray(429)
+    launchlab[:8] = _anchor_discriminator("PoolState")
+    launchlab[17] = 0  # active curve
+    launchlab[18:20] = bytes((6, 9))
+    launchlab[37:45] = (1_000).to_bytes(8, "little")
+    launchlab[45:53] = (2_000).to_bytes(8, "little")
+    launchlab[53:61] = (500).to_bytes(8, "little")
+    launchlab[141:173] = bytes(range(129, 161))
+    launchlab[205:237] = mint_a
+    launchlab[237:269] = mint_b
+    launchlab[269:301] = vault_a
+    launchlab[301:333] = vault_b
     decoded_launchlab = _decode_onchain_pool("raydium-launchlab", bytes(launchlab))
     assert decoded_launchlab is not None
     assert decoded_launchlab.mint_a == _base58_encode(mint_a)
@@ -1223,16 +1223,16 @@ def _launchlab_config_fixture(curve_type: int, fee_rate: int) -> bytes:
 
 
 def _launchlab_pool_fixture(mint_a: bytes, mint_b: bytes, config: bytes) -> bytes:
-    pool = bytearray(373)
-    pool[:8] = _anchor_discriminator("LaunchpadPool")
-    pool[25] = 0
-    pool[26:28] = bytes((6, 9))
-    pool[45:53] = (1_000_000).to_bytes(8, "little")
-    pool[53:61] = (2_000_000).to_bytes(8, "little")
-    pool[61:69] = (500_000).to_bytes(8, "little")
-    pool[149:181] = config
-    pool[213:245] = mint_a
-    pool[245:277] = mint_b
+    pool = bytearray(429)
+    pool[:8] = _anchor_discriminator("PoolState")
+    pool[17] = 0
+    pool[18:20] = bytes((6, 9))
+    pool[37:45] = (1_000_000).to_bytes(8, "little")
+    pool[45:53] = (2_000_000).to_bytes(8, "little")
+    pool[53:61] = (500_000).to_bytes(8, "little")
+    pool[141:173] = config
+    pool[205:237] = mint_a
+    pool[237:269] = mint_b
     return bytes(pool)
 
 
@@ -1740,6 +1740,7 @@ def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -
     data[200:232] = mint_b
     data[232:264] = vault_a
     data[264:296] = vault_b
+    data[456:472] = (1 << 64).to_bytes(16, "little")
     data[484] = 2  # CollectFeeMode::Compounding.
     data[680:688] = (10_000_000).to_bytes(8, "little")
     data[688:696] = (20_000_000).to_bytes(8, "little")
@@ -1748,6 +1749,7 @@ def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -
     assert decoded is not None
     assert decoded.mint_a == _base58_encode(mint_a)
     assert decoded.vault_b == _base58_encode(vault_b)
+    assert decoded.sqrt_price_x64 == 1 << 64
     assert decoded.reserve_a == 10_000_000
     assert decoded.reserve_b == 20_000_000
     assert decoded.pool_fee_numerator == 2_500_000
@@ -2448,6 +2450,10 @@ def _seed_executable_route_monitor(*, stale: bool = False, missing_fee: bool = F
                 "protocol": 5,
                 "creator": 0,
             }
+    monitor._listener_selected_pool_addresses = set(monitor._pool_states)
+    monitor._pool_account_data_blocker = (
+        lambda pool_address, state: "fixture pool state is stale" if stale else None
+    )
     return monitor
 
 
@@ -2462,7 +2468,7 @@ def _wait_for_route_refresh(monitor: SolanaDexMarketMonitor) -> None:
     raise AssertionError("debounced route refresh did not finish")
 
 
-def test_exact_input_cycle_quotes_rank_three_hops_at_all_usdc_sizes() -> None:
+def test_exact_input_cycle_quotes_rank_three_hops_at_all_sample_sizes() -> None:
     monitor = _seed_executable_route_monitor()
 
     monitor._refresh_route_opportunities()
@@ -2475,7 +2481,8 @@ def test_exact_input_cycle_quotes_rank_three_hops_at_all_usdc_sizes() -> None:
     assert all(row["best_size_raw"] is not None for row in fee_available)
     assert all(row["network_fee_usd"] > 0 for row in fee_available)
     assert all(
-        {sample["amount_in_raw"] for sample in row["sample_quotes"]} == set(USDC_INPUT_AMOUNTS)
+        {sample["amount_in"] for sample in row["sample_quotes"]}
+        == {0.1, 0.5, 1.0}
         for row in fee_available
     )
     assert all(
@@ -2514,7 +2521,7 @@ def test_account_reserve_updates_recompute_route_opportunity() -> None:
     _wait_for_route_refresh(monitor)
     before = next(row for row in monitor.route_opportunities_snapshot() if row["all_in_available"])
     before_sample = next(
-        sample for sample in before["sample_quotes"] if sample["amount_in"] == 10.0
+        sample for sample in before["sample_quotes"] if sample["amount_in"] == 0.1
     )
 
     asyncio.run(
@@ -2531,8 +2538,209 @@ def test_account_reserve_updates_recompute_route_opportunity() -> None:
         for row in monitor.route_opportunities_snapshot()
         if row["route_id"] == before["route_id"]
     )
-    after_sample = next(sample for sample in after["sample_quotes"] if sample["amount_in"] == 10.0)
+    after_sample = next(sample for sample in after["sample_quotes"] if sample["amount_in"] == 0.1)
     assert after_sample["amount_out_before_network"] != before_sample["amount_out_before_network"]
+
+
+def test_route_matrix_is_cached_and_pool_updates_only_evaluate_dependent_routes() -> None:
+    monitor = _seed_executable_route_monitor()
+    monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(monitor)
+
+    matrix_rebuilds = monitor.stats.route_matrix_rebuild_count
+    old_rows = dict(monitor._route_result_cache)
+    affected_ids = set(monitor._route_pool_to_ids["pool-usdc-token"])
+    assert affected_ids
+
+    asyncio.run(
+        monitor._account_update(
+            "pool-usdc-token-a",
+            200,
+            {"parsed": {"info": {"tokenAmount": {"amount": "125000000000"}}}},
+        )
+    )
+    _wait_for_route_refresh(monitor)
+
+    assert monitor.stats.route_matrix_rebuild_count == matrix_rebuilds
+    assert monitor.stats.route_evaluated_count_last == len(affected_ids)
+    assert all(
+        monitor._route_result_cache[route_id] is old_rows[route_id]
+        for route_id in old_rows.keys() - affected_ids
+    )
+    assert monitor.stats.route_stale_count == 0
+
+    incremental_results = {
+        route_id: (
+            row["best_size_raw"],
+            row["amount_out_raw"],
+            row["profit_raw"],
+            tuple(
+                (sample["amount_in_raw"], sample.get("amount_out_before_network_raw"))
+                for sample in row["sample_quotes"]
+            ),
+        )
+        for route_id, row in monitor._route_result_cache.items()
+    }
+    monitor._refresh_route_opportunities(force_all=True)
+    _wait_for_route_refresh(monitor)
+    assert {
+        route_id: (
+            row["best_size_raw"],
+            row["amount_out_raw"],
+            row["profit_raw"],
+            tuple(
+                (sample["amount_in_raw"], sample.get("amount_out_before_network_raw"))
+                for sample in row["sample_quotes"]
+            ),
+        )
+        for route_id, row in monitor._route_result_cache.items()
+    } == incremental_results
+
+    monitor._listener_selected_pool_addresses.remove("pool-usdc-token")
+    monitor._refresh_route_opportunities(pool_addresses=())
+    _wait_for_route_refresh(monitor)
+    assert monitor.stats.route_matrix_rebuild_count == matrix_rebuilds + 1
+    assert all(
+        "pool-usdc-token" not in route.pool_addresses
+        for route in monitor._route_matrix.values()
+    )
+
+
+def test_route_fee_refresh_rescores_cached_quotes_without_pool_quote_work() -> None:
+    monitor = _seed_executable_route_monitor()
+    monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(monitor)
+    evaluated_before = monitor.stats.route_evaluated_count_total
+    cached_quotes = {
+        route_id: row["_gross_candidate_quotes"]
+        for route_id, row in monitor._route_result_cache.items()
+    }
+    prior_profit = next(
+        row["profit_raw"]
+        for row in monitor._route_result_cache.values()
+        if row["all_in_available"]
+    )
+
+    now = pd.Timestamp.now(tz="UTC")
+    for route in monitor._route_matrix.values():
+        compute_units = 50_000 + 120_000 * len(route.pool_addresses)
+        monitor._network_fee_cache[compute_units] = (
+            time.monotonic(),
+            NetworkFeeEstimate(5_000_000_000, 0, compute_units, 0, 100.0, now, "fixture fee update"),
+            None,
+        )
+    monitor._refresh_route_opportunities(fee_rescore=True)
+    _wait_for_route_refresh(monitor)
+
+    assert monitor.stats.route_evaluated_count_total == evaluated_before
+    assert all(
+        row["_gross_candidate_quotes"] is cached_quotes[route_id]
+        for route_id, row in monitor._route_result_cache.items()
+    )
+    assert any(row["profit_raw"] != prior_profit for row in monitor._route_result_cache.values())
+    assert monitor.stats.route_stale_count == 0
+
+
+def test_route_matrix_rebuild_preserves_results_for_unchanged_paths() -> None:
+    monitor = _seed_executable_route_monitor()
+    monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(monitor)
+    cached_rows = dict(monitor._route_result_cache)
+    original_routes = set(monitor._route_matrix)
+    rebuilds = monitor.stats.route_matrix_rebuild_count
+
+    address = "disconnected-pool"
+    vault_a, vault_b = f"{address}-a", f"{address}-b"
+    state = OnchainPoolState(
+        "raydium-cpmm", "unconnected-a", "unconnected-b", vault_a, vault_b,
+        decimals_a=6, decimals_b=6,
+    )
+    monitor._pool_states[address] = state
+    monitor._listener_selected_pool_addresses.add(address)
+    monitor._mint_decimals.update({"unconnected-a": 6, "unconnected-b": 6})
+    monitor._vault_raw_amounts.update({vault_a: 1_000_000, vault_b: 1_000_000})
+    monitor._vault_updated_at.update({vault_a: pd.Timestamp.now(tz="UTC"), vault_b: pd.Timestamp.now(tz="UTC")})
+    monitor._vault_slots.update({vault_a: 200, vault_b: 200})
+    now = pd.Timestamp.now(tz="UTC")
+    monitor.markets[f"solana:raydium-cpmm:{address}"] = DexMarketSnapshot(
+        f"solana:raydium-cpmm:{address}", "solana", "raydium-cpmm", address,
+        "unconnected-a", "unconnected-b", "A", "B", 1.0, 1.0, 1.0,
+        1_000.0, 1_000.0, 1, 1, 30.0, None, now, "fixture",
+    )
+    monitor._refresh_route_opportunities(pool_addresses=(), topology_changed=True)
+    _wait_for_route_refresh(monitor)
+
+    assert monitor.stats.route_matrix_rebuild_count == rebuilds + 1
+    assert set(monitor._route_matrix) == original_routes
+    assert all(monitor._route_result_cache[route_id] is row for route_id, row in cached_rows.items())
+    assert monitor.stats.route_evaluated_count_last == 0
+
+
+def test_mint_account_update_dirties_routes_through_all_matching_pools() -> None:
+    monitor = _seed_executable_route_monitor()
+    monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(monitor)
+    usdc_pools = {
+        address
+        for address, state in monitor._pool_states.items()
+        if USDC_MINT in {state.mint_a, state.mint_b}
+    }
+    affected_routes = set().union(
+        *(monitor._route_pool_to_ids[address] for address in usdc_pools)
+    )
+    monitor._account_roles[USDC_MINT] = ("mint", USDC_MINT)
+    mint_data = bytearray(82)
+    mint_data[36:44] = (1_000_000).to_bytes(8, "little")
+    mint_data[44] = 6
+
+    asyncio.run(
+        monitor._account_update(
+            USDC_MINT,
+            300,
+            {"owner": SPL_TOKEN_PROGRAM_ID, "data": [base64.b64encode(mint_data).decode(), "base64"]},
+        )
+    )
+    _wait_for_route_refresh(monitor)
+
+    assert monitor.stats.route_evaluated_count_last == len(affected_routes)
+
+
+def test_pool_change_during_route_evaluation_discards_and_retries_stale_result() -> None:
+    monitor = _seed_executable_route_monitor()
+    monitor._refresh_route_opportunities()
+    _wait_for_route_refresh(monitor)
+
+    entered = threading.Event()
+    release = threading.Event()
+    evaluate = monitor._evaluate_route_opportunities
+    first = True
+
+    def block_first_evaluation(snapshot):
+        nonlocal first
+        if first:
+            first = False
+            entered.set()
+            assert release.wait(5.0)
+        return evaluate(snapshot)
+
+    monitor._evaluate_route_opportunities = block_first_evaluation
+    pool_address = "pool-usdc-token"
+    monitor._refresh_route_opportunities({pool_address})
+    assert entered.wait(5.0)
+    monitor._refresh_route_opportunities({pool_address})
+    assert all(
+        row["stale"]
+        for row in monitor.route_opportunities_snapshot()
+        if row["route_id"] in monitor._route_pool_to_ids[pool_address]
+    )
+    release.set()
+    _wait_for_route_refresh(monitor)
+
+    assert monitor.stats.route_evaluated_count_last == len(
+        monitor._route_pool_to_ids[pool_address]
+    )
+    assert monitor.stats.route_stale_count == 0
+    assert not any(row["stale"] for row in monitor.route_opportunities_snapshot())
 
 
 def test_token_account_raw_amount_parser_preserves_integer_precision() -> None:

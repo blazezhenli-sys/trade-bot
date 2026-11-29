@@ -6,7 +6,7 @@ use serde::Deserialize;
 use solana_sdk::{account::Account, clock::Clock, pubkey::Pubkey};
 use std::{
     collections::HashMap,
-    io::{self, Read},
+    io::{self, BufRead, Read, Write},
 };
 
 #[derive(Clone, Deserialize)]
@@ -121,7 +121,34 @@ fn run(input: Input) -> Result<serde_json::Value> {
     }))
 }
 
+fn serve() -> Result<()> {
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    writeln!(output, "{{\"ready\":true,\"protocol\":1}}")?;
+    output.flush()?;
+
+    for line in io::stdin().lock().lines() {
+        let response = match line {
+            Ok(line) => match serde_json::from_str::<Input>(&line)
+                .context("invalid quote request")
+                .and_then(run)
+            {
+                Ok(result) => serde_json::json!({"ok": true, "result": result}),
+                Err(error) => serde_json::json!({"ok": false, "error": format!("{error:#}")}),
+            },
+            Err(error) => serde_json::json!({"ok": false, "error": error.to_string()}),
+        };
+        serde_json::to_writer(&mut output, &response)?;
+        writeln!(output)?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if std::env::args().any(|argument| argument == "--server") {
+        return serve();
+    }
     let mut raw = String::new();
     io::stdin().read_to_string(&mut raw)?;
     let input: Input = serde_json::from_str(&raw)?;

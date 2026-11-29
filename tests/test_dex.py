@@ -83,6 +83,56 @@ def test_route_evaluation_composes_complete_multi_hop_output() -> None:
     assert quote.net_amount_out == quote.amount_out - 30
 
 
+def test_route_evaluator_reuses_identical_legs_across_routes() -> None:
+    other = SolanaToken("other-mint", 6)
+    registry = DexPoolRegistry()
+    shared = market("shared-usdc-token", USDC, TOKEN, 2_000_000, 2_000_000)
+    registry.upsert(shared)
+    registry.upsert(market("token-sol", TOKEN, SOL, 2_000_000, 3_000_000_000))
+    registry.upsert(market("sol-usdc", SOL, USDC, 3_000_000_000, 2_100_000))
+    registry.upsert(market("token-other", TOKEN, other, 2_000_000, 2_000_000))
+    registry.upsert(market("other-usdc", other, USDC, 2_000_000, 2_100_000))
+    evaluator = RouteEvaluator(registry)
+
+    evaluator.quote(
+        SwapRoute(
+            USDC.mint,
+            USDC.mint,
+            ("shared-usdc-token", "token-sol", "sol-usdc"),
+        ),
+        100_000,
+        now=NOW,
+    )
+    evaluator.quote(
+        SwapRoute(
+            USDC.mint,
+            USDC.mint,
+            ("shared-usdc-token", "token-other", "other-usdc"),
+        ),
+        100_000,
+        now=NOW,
+    )
+
+    assert evaluator.quote_leg_cache_hits == 1
+    assert evaluator.quote_leg_cache_misses == 5
+
+
+def test_route_evaluator_leg_cache_invalidates_when_pool_snapshot_changes() -> None:
+    registry = DexPoolRegistry()
+    original = market("pool-usdc-token", USDC, TOKEN, 2_000_000, 2_000_000)
+    registry.upsert(original)
+    evaluator = RouteEvaluator(registry)
+    route = SwapRoute(USDC.mint, TOKEN.mint, ("pool-usdc-token",))
+
+    evaluator.quote(route, 100_000, now=NOW)
+    updated = market("pool-usdc-token", USDC, TOKEN, 3_000_000, 2_000_000)
+    registry.upsert(updated)
+    evaluator.quote(route, 100_000, now=NOW)
+
+    assert evaluator.quote_leg_cache_hits == 0
+    assert evaluator.quote_leg_cache_misses == 2
+
+
 def test_route_evaluator_rejects_pool_states_with_excess_slot_skew() -> None:
     registry = DexPoolRegistry()
     first = market("pool-usdc-token", USDC, TOKEN, 2_000_000, 2_000_000)

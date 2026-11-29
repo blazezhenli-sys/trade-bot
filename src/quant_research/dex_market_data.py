@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 import hashlib
+import http.client
 import json
 import logging
 import math
@@ -103,6 +104,12 @@ class _DiagnosticRLock:
             self._waits.clear()
         return holds, waits
 
+    def snapshot(self) -> tuple[dict[str, tuple[int, float, float]], dict[str, tuple[int, float, float]]]:
+        with self._metrics_lock:
+            holds = {key: (int(value[0]), float(value[1]), float(value[2])) for key, value in self._holds.items()}
+            waits = {key: (int(value[0]), float(value[1]), float(value[2])) for key, value in self._waits.items()}
+        return holds, waits
+
 from .dex import (
     BondingCurveQuoteAdapter,
     BondingCurveState,
@@ -125,12 +132,14 @@ from .dex import (
     PoolMetadata,
     PoolStateSnapshot,
     PumpSwapQuoteAdapter,
+    RaydiumCpmmQuoteAdapter,
+    RaydiumCpmmQuoteState,
     RouteCostModel,
     RouteEvaluator,
     SolanaToken,
+    SwapRoute,
     TokenTransferFeeConfig,
     UnsupportedPoolState,
-    find_cycles,
     maximum_quoteable_input,
     meteora_damm_v2_fee_numerator,
     meteora_dbc_fee_numerator,
@@ -141,6 +150,7 @@ from .solana_dex import (
     PUMP_FEES_PROGRAM_ID,
     PUMP_PROGRAM_ID,
     PUMPSWAP_FEE_CONFIG,
+    PUMPSWAP_GLOBAL_CONFIG,
     TOKEN_2022_PROGRAM_ID,
     PumpSwapDiscovery,
     PumpSwapFeeConfig,
@@ -159,8 +169,9 @@ SOLANA_RPC_HTTP = "https://api.mainnet-beta.solana.com"
 SOLANA_RPC_WEBSOCKET = "wss://api.mainnet-beta.solana.com"
 SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112"
+SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-USDC_INPUT_AMOUNTS = (10_000_000, 100_000_000, 1_000_000_000)
+ROUTE_SAMPLE_INPUT_MICRO_UNITS = (100_000, 500_000, 1_000_000, 5_000_000)
 POOL_LIQUIDITY_VALIDATION_MAX_AGE_SECONDS = 300.0
 DEFAULT_CATALOG_PATH = Path(__file__).resolve().parents[2] / "data/solana_dex_catalog.sqlite3"
 GECKOTERMINAL_API = "https://api.geckoterminal.com/api/v2"
@@ -169,7 +180,14 @@ STABLECOIN_MINTS = {
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
     "Es9vMFrzaCERmJfrF4H2FYD4qv8fXfYt4JxY8D9uJc5",
 }
+TRUSTED_LST_MINTS = {
+    # Canonical mainnet mints documented by Jito and Marinade.
+    "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",  # jitoSOL
+    "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So",  # mSOL
+}
 ONCHAIN_DISCOVERY_SLICES = {
+    "raydium-amm-v4": (0, 464, 752),
+    "meteora-damm-v2": (0, 696, 1112),
     # Include AmmConfig as well as the vault/mint fields used for quotes.
     "raydium-cpmm": (8, 325, 333),
     "pumpswap": (0, 261, 261),
@@ -184,13 +202,15 @@ ONCHAIN_DISCOVERY_SLICES = {
     # Pump bonding curve account has optional appended fields; the fee and
     # virtual-reserve fields are in its stable prefix.
     "pump-fun": (0, 125, 125),
-    # Raydium SDK LaunchpadPool layout through the config, mint and vault keys.
-    "raydium-launchlab": (0, 373, 373),
+    # Raydium LaunchLab PoolState layout (Anchor account discriminator + state).
+    "raydium-launchlab": (0, 429, 429),
     # Byreal CLMM state through the pool override fee rate.
     "byreal": (0, 1097, 1097),
 }
 # High-cardinality vault-address fields used to partition each pool layout.
 ONCHAIN_DISCOVERY_PARTITION_FIELDS = {
+    "raydium-amm-v4": (336, 32),
+    "meteora-damm-v2": (232, 32),
     "raydium-cpmm": (72, 32),
     "pumpswap": (139, 32),
     "raydium-clmm": (137, 32),
@@ -198,12 +218,13 @@ ONCHAIN_DISCOVERY_PARTITION_FIELDS = {
     "orca-whirlpool": (133, 32),
     "meteora-dlmm": (152, 32),
     "meteora-damm-v1": (136, 32),
-    "raydium-launchlab": (277, 32),
+    "raydium-launchlab": (269, 32),
     "byreal": (137, 32),
 }
 LAUNCHLAB_SUPPORTED_CURVE_TYPES = frozenset({0, 1, 2})
 LAUNCHLAB_FEE_SOURCE = "launchlab-config-account"
 ONCHAIN_POOL_FEE_SOURCES = {
+    "raydium-amm-v4": "raydium-amm-v4-pool-state",
     "orca-whirlpool": "orca-whirlpool-account",
     "raydium-cpmm": "raydium-cpmm-amm-config",
     "raydium-clmm": "raydium-clmm-amm-config",
@@ -218,44 +239,24 @@ ONCHAIN_POOL_FEE_SOURCES = {
 # Mainnet program IDs.  The account discriminator filters keep programSubscribe
 # focused on pool state instead of positions, instructions, and reward accounts.
 SOLANA_DEX_PROGRAMS: dict[str, tuple[str, str]] = {
+    "raydium-amm-v4": (
+        "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+        "LiquidityStateV4",
+    ),
     "raydium-cpmm": (
         "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
-        "PoolState",
-    ),
-    "raydium-clmm": (
-        "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
-        "PoolState",
-    ),
-    "meteora-dlmm": (
-        "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
-        "LbPair",
-    ),
-    "meteora-damm-v1": (
-        "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",
-        "Pool",
-    ),
-    "meteora-damm-v2": (
-        "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
-        "Pool",
-    ),
-    "orca-whirlpool": (
-        "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
-        "Whirlpool",
-    ),
-    "pancakeswap-clmm": (
-        "HpNfyc2Saw7RKkQd8nEL4khUcuPhQ7WwY1B2qjx8jxFq",
         "PoolState",
     ),
     "pumpswap": (
         "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
         "Pool",
     ),
+    "meteora-damm-v2": (
+        "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
+        "Pool",
+    ),
     "raydium-launchlab": (
         "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",
-        "LaunchpadPool",
-    ),
-    "byreal": (
-        "REALQqNEomY6cQGZJUGwywTBD2UmDT32rZcNnfxQ5N2",
         "PoolState",
     ),
 }
@@ -280,6 +281,7 @@ CONCENTRATED_LIQUIDITY_DEX_IDS = frozenset(
 # some observed programs are not yet decoded, so those programs are catalogued
 # here without enabling unsupported on-chain quote paths.
 SOLANA_DEX_PROGRAM_OWNERS: dict[str, str] = {
+    "raydium-amm-v4": "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
     "raydium-cpmm": "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
     "raydium-clmm": "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
     "orca-whirlpool": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
@@ -358,8 +360,6 @@ ONCHAIN_PRICE_MAX_AGE_SECONDS = 120.0
 ACCOUNT_SUBSCRIPTION_ACK_TIMEOUT_SECONDS = 30.0
 ACCOUNT_SUBSCRIPTION_MAX_ACK_RETRIES = 1
 LISTENER_MAX_ROUTE_HOPS = 4
-LISTENER_ROUTE_CANDIDATE_LIMIT = 10_000
-LISTENER_EXPLORATION_SHARE = 0.10
 LISTENER_PLAN_REFRESH_SECONDS = 300.0
 LISTENER_DISCOVERY_REBALANCE_SECONDS = 60.0
 
@@ -416,47 +416,164 @@ def _catalog_cycle_pool_addresses(
 
 
 def _catalog_cycle_pools_for_mints(
-    markets: Iterable[DexMarketSnapshot], target_mints: set[str], max_depth: int
+    markets: Iterable[DexMarketSnapshot], target_mints: set[str], max_depth: int,
+    *, on_search_limit: Callable[[str, int, int], None] | None = None,
+    on_search_complete: Callable[[str, int, int, int, bool], None] | None = None,
+    allow_repeated_mints: bool = False,
+    allow_pool_reuse: bool = False,
+    search_step_cap: int = 103_000,
 ) -> set[str]:
     """Return pool edges in bounded simple cycles rooted at selected mints."""
+    return _catalog_cycle_pool_edges(
+        (
+            (market.pool_address, market.base_mint, market.quote_mint)
+            for market in markets
+        ),
+        target_mints,
+        max_depth,
+        on_search_limit=on_search_limit,
+        on_search_complete=on_search_complete,
+        allow_repeated_mints=allow_repeated_mints,
+        allow_pool_reuse=allow_pool_reuse,
+        search_step_cap=search_step_cap,
+    )
+
+
+def _catalog_cycle_pool_edges(
+    pool_edges: Iterable[tuple[str, str, str]],
+    target_mints: set[str],
+    max_depth: int,
+    *, on_search_limit: Callable[[str, int, int], None] | None = None,
+    on_search_complete: Callable[[str, int, int, int, bool], None] | None = None,
+    allow_repeated_mints: bool = False,
+    allow_pool_reuse: bool = False,
+    search_step_cap: int = 103_000,
+) -> set[str]:
+    """Return pool IDs in bounded simple cycles rooted at selected mints."""
     adjacency: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for market in markets:
-        left, right = market.base_mint, market.quote_mint
+    for pool_id, left, right in pool_edges:
         if left and right and left != right:
-            adjacency[left].append((right, market.pool_address))
-            adjacency[right].append((left, market.pool_address))
+            adjacency[left].append((right, pool_id))
+            adjacency[right].append((left, pool_id))
     included: set[str] = set()
+    if search_step_cap < 1:
+        raise ValueError("search_step_cap must be at least 1")
     for depth in range(2, max_depth + 1):
         for root in target_mints or set(adjacency):
             if root not in adjacency:
                 continue
-            budget = 100_000
+            budget = search_step_cap
             expansions = 0
+            included_before = len(included)
+            truncated = False
 
             def walk(node: str, seen: set[str], path: list[str]) -> None:
-                nonlocal expansions
+                nonlocal expansions, truncated
                 for neighbor, edge in adjacency[node]:
-                    expansions += 1
-                    if expansions > budget:
+                    if truncated:
                         return
+                    # Reversing immediately over the same pool is a no-op
+                    # segment, including inside longer pool-reuse walks.
+                    if allow_pool_reuse and path and path[-1] == edge:
+                        continue
+                    if not allow_pool_reuse and edge in path:
+                        continue
+                    if expansions >= budget:
+                        truncated = True
+                        return
+                    expansions += 1
                     size = len(path) + 1
                     if size == depth and neighbor == root:
                         included.update((*path, edge))
-                    elif size < depth and neighbor not in seen:
-                        walk(neighbor, seen | {neighbor}, [*path, edge])
+                    elif (
+                        size < depth
+                        # The configured base/root mint may only appear as the
+                        # start and final endpoint, never as an intermediate.
+                        and neighbor != root
+                        and (allow_repeated_mints or neighbor not in seen)
+                    ):
+                        walk(
+                            neighbor,
+                            seen if allow_repeated_mints else seen | {neighbor},
+                            [*path, edge],
+                        )
 
             walk(root, {root}, [])
+            if truncated and on_search_limit is not None:
+                on_search_limit(root, depth, budget)
+            if on_search_complete is not None:
+                on_search_complete(
+                    root, depth, expansions, len(included) - included_before,
+                    truncated,
+                )
     return included
+
+
+def _prune_candidate_graph_edges(
+    pool_edges: Iterable[tuple[str, str, str, str]],
+    *,
+    target_mints: set[str] | None = None,
+    max_cycle_hops: int = 4,
+) -> set[str]:
+    """Keep pool edges that participate in bounded cycles rooted at target mints."""
+    active = {
+        pool_id: (dex_id, mint_a, mint_b)
+        for pool_id, dex_id, mint_a, mint_b in pool_edges
+        if pool_id and mint_a and mint_b and mint_a != mint_b
+    }
+    target_mints = target_mints or {WRAPPED_SOL_MINT}
+    return _catalog_cycle_pool_edges(
+        (
+            (pool_id, mint_a, mint_b)
+            for pool_id, (_dex_id, mint_a, mint_b) in active.items()
+        ),
+        target_mints,
+        max_cycle_hops,
+        allow_repeated_mints=True,
+    )
+
+
+def _prune_discovery_graph(markets: Iterable[DexMarketSnapshot]) -> set[str]:
+    """Return pools in bounded wSOL-rooted cycles."""
+    configured_dexes = set(SOLANA_DEX_PROGRAMS)
+    return _prune_candidate_graph_edges(
+        (
+            (market.pool_address, market.dex_id, market.base_mint, market.quote_mint)
+            for market in markets
+            if market.dex_id in configured_dexes
+        )
+    )
+
+
+def _spl_mint_rejection(account: SolanaAccount | None) -> str | None:
+    if account is None:
+        return "mint account missing"
+    if account.owner != SPL_TOKEN_PROGRAM_ID:
+        return "mint is not owned by the standard SPL Token Program"
+    if len(account.data) < 82:
+        return "mint account layout is malformed"
+    if (
+        int.from_bytes(account.data[46:50], "little") != 0
+        and account.address not in (STABLECOIN_MINTS | TRUSTED_LST_MINTS)
+    ):
+        return "mint has freeze authority"
+    # The canonical wrapped-SOL native mint reports zero supply; its token
+    # account balances are backed by native lamports and remain tradable.
+    if (
+        int.from_bytes(account.data[36:44], "little") <= 0
+        and account.address != WRAPPED_SOL_MINT
+    ):
+        return "mint supply is zero"
+    return None
 
 
 def _catalog_route_candidates(
     markets: Iterable[DexMarketSnapshot],
-    activity_scores: Mapping[str, int],
     *,
     max_hops: int = LISTENER_MAX_ROUTE_HOPS,
-    limit: int = LISTENER_ROUTE_CANDIDATE_LIMIT,
+    allow_repeated_mints: bool = False,
 ) -> tuple[tuple[str, ...], ...]:
-    """Enumerate bounded simple cycles, retaining each pool as a distinct edge."""
+    """Enumerate bounded closed routes, using each pool at most once."""
     by_pool = {
         market.pool_address: market
         for market in markets
@@ -467,58 +584,43 @@ def _catalog_route_candidates(
         adjacency[market.base_mint].append(market)
         adjacency[market.quote_mint].append(market)
     routes: set[tuple[str, ...]] = set()
-    per_pass_limit = max(1, limit // 2)
-    orders = (
-        lambda pool: (-activity_scores.get(pool.pool_address, 0), pool.pool_address),
-        lambda pool: (activity_scores.get(pool.pool_address, 0), pool.pool_address),
-    )
-    for order in orders:
-        for edges in adjacency.values():
-            edges.sort(key=order)
-        pass_routes = 0
-        expansions = 0
-        expansion_limit = per_pass_limit * 50
+    for edges in adjacency.values():
+        edges.sort(key=lambda market: market.pool_address)
 
-        def visit(
-            start: str,
-            current: str,
-            path: tuple[str, ...],
-            seen_mints: frozenset[str],
-        ) -> None:
-            nonlocal expansions, pass_routes
-            if pass_routes >= per_pass_limit or expansions >= expansion_limit:
-                return
-            if len(path) >= max_hops:
-                return
-            for market in adjacency[current]:
-                expansions += 1
-                if expansions >= expansion_limit:
-                    return
-                pool_address = market.pool_address
-                if pool_address in path:
-                    continue
-                next_mint = (
-                    market.quote_mint
-                    if current == market.base_mint
-                    else market.base_mint
-                )
-                if next_mint == start:
-                    if path:
-                        routes.add(tuple(sorted((*path, pool_address))))
-                        pass_routes += 1
-                        if pass_routes >= per_pass_limit:
-                            return
-                    continue
-                if next_mint < start or next_mint in seen_mints:
-                    continue
-                visit(start, next_mint, (*path, pool_address), seen_mints | {next_mint})
-                if pass_routes >= per_pass_limit:
-                    return
+    def visit(
+        start: str,
+        current: str,
+        path: tuple[str, ...],
+        seen_mints: frozenset[str],
+    ) -> None:
+        if len(path) >= max_hops:
+            return
+        for market in adjacency[current]:
+            pool_address = market.pool_address
+            if pool_address in path:
+                continue
+            next_mint = (
+                market.quote_mint
+                if current == market.base_mint
+                else market.base_mint
+            )
+            if next_mint == start:
+                if path:
+                    routes.add(tuple(sorted((*path, pool_address))))
+                continue
+            if next_mint < start or (
+                not allow_repeated_mints and next_mint in seen_mints
+            ):
+                continue
+            visit(
+                start,
+                next_mint,
+                (*path, pool_address),
+                seen_mints if allow_repeated_mints else seen_mints | {next_mint},
+            )
 
-        for start in sorted(adjacency):
-            visit(start, start, (), frozenset({start}))
-            if pass_routes >= per_pass_limit or expansions >= expansion_limit:
-                break
+    for start in sorted(adjacency):
+        visit(start, start, (), frozenset({start}))
     return tuple(sorted(routes))
 
 
@@ -760,6 +862,9 @@ class OnchainPoolState:
     damm_scheduler_expiration_duration: int = 0
     damm_init_sqrt_price_x64: int = 0
     damm_current_sqrt_price_x64: int = 0
+    damm_liquidity: int = 0
+    damm_sqrt_min_price_x64: int = 0
+    damm_sqrt_max_price_x64: int = 0
     fee_config: str | None = None
     tick_spacing: int | None = None
     tick_current: int | None = None
@@ -767,6 +872,11 @@ class OnchainPoolState:
     tick_current_index: int | None = None
     fee_rate_numerator: int | None = None
     fee_rate_denominator: int = 1_000_000
+    creator_fee_rate_numerator: int | None = None
+    raydium_cpmm_accrued_fees_a: int | None = None
+    raydium_cpmm_accrued_fees_b: int | None = None
+    raydium_cpmm_creator_fee_mode: int | None = None
+    raydium_cpmm_creator_fee_enabled: bool | None = None
     fee_config_address: str | None = None
     fee_config_valid: bool | None = None
     dynamic_fee_active: bool | None = None
@@ -776,6 +886,12 @@ class OnchainPoolState:
     pool_trade_fee_rate: int | None = None
     decay_fee_flag: int | None = None
     pool_fee_source: str | None = None
+    need_take_pnl_a: int = 0
+    need_take_pnl_b: int = 0
+    open_orders: str | None = None
+    market: str | None = None
+    market_program: str | None = None
+    target_orders: str | None = None
 
 
 @dataclass(frozen=True)
@@ -854,8 +970,47 @@ def _decode_onchain_pool(
 ) -> OnchainPoolState | None:
     """Decode only fields whose layouts are pinned by the protocol sources."""
 
+    if dex_id == "raydium-amm-v4":
+        if len(data) != 752:
+            return None
+        status = _u64(data, 0)
+        pool_open_time = _u64(data, 224)
+        now_seconds = int(time.time())
+        swaps_enabled = status == 6 or (status == 7 and pool_open_time <= now_seconds)
+        fee_numerator, fee_denominator = _u64(data, 176), _u64(data, 184)
+        if fee_denominator <= 0 or fee_numerator >= fee_denominator:
+            return None
+        return OnchainPoolState(
+            dex_id,
+            _pubkey(data, 400),
+            _pubkey(data, 432),
+            _pubkey(data, 336),
+            _pubkey(data, 368),
+            _u64(data, 32),
+            _u64(data, 40),
+            pool_fee_bps=fee_numerator * 10_000 / fee_denominator,
+            swaps_enabled=swaps_enabled,
+            status=status,
+            need_take_pnl_a=_u64(data, 192),
+            need_take_pnl_b=_u64(data, 200),
+            open_orders=_pubkey(data, 496),
+            market=_pubkey(data, 528),
+            market_program=_pubkey(data, 560),
+            target_orders=_pubkey(data, 592),
+        )
     if dex_id == "raydium-cpmm":
         if len(data) < 333 or data[:8] != _anchor_discriminator("PoolState"):
+            return None
+        # Older discovery fixtures only contain the identity prefix. Keep those
+        # decodable for catalog display, but require the full fee fields before
+        # the executable quote path can use this account.
+        has_fee_fields = len(data) >= 413
+        creator_fee_mode = data[389] if has_fee_fields else None
+        creator_fee_enabled_raw = data[390] if has_fee_fields else None
+        if has_fee_fields and (
+            creator_fee_mode not in (0, 1, 2)
+            or creator_fee_enabled_raw not in (0, 1)
+        ):
             return None
         return OnchainPoolState(
             dex_id,
@@ -867,6 +1022,18 @@ def _decode_onchain_pool(
             data[332],
             fee_config_address=_pubkey(data, 8),
             swaps_enabled=not bool(data[329] & (1 << 2)),
+            raydium_cpmm_accrued_fees_a=(
+                _u64(data, 341) + _u64(data, 357) + _u64(data, 397)
+                if has_fee_fields else None
+            ),
+            raydium_cpmm_accrued_fees_b=(
+                _u64(data, 349) + _u64(data, 365) + _u64(data, 405)
+                if has_fee_fields else None
+            ),
+            raydium_cpmm_creator_fee_mode=creator_fee_mode,
+            raydium_cpmm_creator_fee_enabled=(
+                bool(creator_fee_enabled_raw) if has_fee_fields else None
+            ),
         )
     if dex_id == "pumpswap":
         if len(data) < 203 or data[:8] != _anchor_discriminator("Pool"):
@@ -899,23 +1066,25 @@ def _decode_onchain_pool(
             ),
         )
     if dex_id == "raydium-launchlab":
-        if len(data) < 373 or data[:8] != _anchor_discriminator("LaunchpadPool"):
+        if len(data) < 429 or data[:8] != _anchor_discriminator("PoolState"):
             return None
-        status = data[25]
+        # PoolState status: 0=funding/trading, 1=awaiting migration, 2=migrated.
+        status = data[17]
         return OnchainPoolState(
             dex_id,
-            _pubkey(data, 213),
-            _pubkey(data, 245),
-            _pubkey(data, 277),
-            _pubkey(data, 309),
-            data[26],
-            data[27],
+            _pubkey(data, 205),
+            _pubkey(data, 237),
+            _pubkey(data, 269),
+            _pubkey(data, 301),
+            data[18],
+            data[19],
             curve_type=None,
-            real_token_reserves=_u64(data, 61),
-            virtual_token_reserves=_u64(data, 45),
-            virtual_quote_reserves=_u64(data, 53),
-            curve_complete=status != 0,
-            curve_config=_pubkey(data, 149),
+            real_token_reserves=_u64(data, 53),
+            virtual_token_reserves=_u64(data, 37),
+            virtual_quote_reserves=_u64(data, 45),
+            curve_complete=status >= 2,
+            swaps_enabled=status == 0,
+            curve_config=_pubkey(data, 141),
         )
     if dex_id in {"raydium-clmm", "pancakeswap-clmm"}:
         if len(data) < 273 or data[:8] != _anchor_discriminator("PoolState"):
@@ -1030,6 +1199,7 @@ def _decode_onchain_pool(
         dynamic_bin_step = _u16(data, 72)
         dynamic_max_volatility = _u32(data, 64)
         activation_type = data[480]
+        pool_status = data[481]
         number_of_periods = _u16(data, 22)
         fee_numerator = _u64(data, 8)
         period_frequency = _u64(data, 24) if base_fee_mode in (0, 1) else 0
@@ -1087,6 +1257,7 @@ def _decode_onchain_pool(
             _pubkey(data, 200),
             _pubkey(data, 232),
             _pubkey(data, 264),
+            sqrt_price_x64=_u128(data, 456),
             pool_fee_bps=fee_numerator * 10_000 / 1_000_000_000,
             reserve_a=reserve_a,
             reserve_b=reserve_b,
@@ -1102,6 +1273,8 @@ def _decode_onchain_pool(
             damm_base_fee_mode=base_fee_mode,
             damm_activation_point=_u64(data, 472),
             damm_activation_type=activation_type,
+            swaps_enabled=pool_status == 0,
+            status=pool_status,
             damm_fee_period_frequency=period_frequency,
             damm_fee_number_of_periods=number_of_periods,
             damm_fee_reduction_factor=reduction_factor,
@@ -1109,6 +1282,9 @@ def _decode_onchain_pool(
             damm_scheduler_expiration_duration=scheduler_expiration_duration,
             damm_init_sqrt_price_x64=_u128(data, 152),
             damm_current_sqrt_price_x64=_u128(data, 456),
+            damm_liquidity=_u128(data, 360),
+            damm_sqrt_min_price_x64=_u128(data, 424),
+            damm_sqrt_max_price_x64=_u128(data, 440),
         )
     if dex_id == "meteora-dbc":
         if len(data) < 424 or data[:8] != _anchor_discriminator("VirtualPool"):
@@ -1381,6 +1557,18 @@ def _decode_raydium_cpmm_fee_rate(data: bytes) -> int | None:
         return None
     rate = _u64(data, 12)
     return rate if 0 <= rate < 1_000_000 else None
+
+
+def _decode_raydium_cpmm_fee_rates(data: bytes) -> tuple[int, int] | None:
+    """Read CP-Swap trade and creator fee rates from its AmmConfig account."""
+
+    trade_rate = _decode_raydium_cpmm_fee_rate(data)
+    if trade_rate is None:
+        return None
+    creator_rate = _u64(data, 108)
+    if creator_rate < 0 or trade_rate + creator_rate >= 1_000_000:
+        return None
+    return trade_rate, creator_rate
 
 
 def _decode_raydium_clmm_fee_rate(data: bytes) -> int | None:
@@ -1684,7 +1872,9 @@ class DexMarketSnapshot:
             "volume_24h_usd": self.volume_24h_usd,
             "buys_24h": self.buys_24h,
             "sells_24h": self.sells_24h,
-            "pool_fee_bps": self.pool_fee_bps,
+            # A fee without provenance is not safe to present as a verified
+            # pool fee. This can occur in older persisted catalog rows.
+            "pool_fee_bps": self.pool_fee_bps if self.pool_fee_source else None,
             "pool_fee_source": self.pool_fee_source,
             "quote_unavailable_reason": (
                 "verified on-chain fee and quote state are unavailable"
@@ -1775,6 +1965,40 @@ class SolanaDexCatalog:
                 "CREATE INDEX IF NOT EXISTS pool_activity_hourly_time "
                 "ON pool_activity_hourly(hour_start_ms)"
             )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS pending_pools (
+                    pool_address TEXT PRIMARY KEY,
+                    market_json TEXT NOT NULL
+                )"""
+            )
+
+    @staticmethod
+    def _market_from_json(market_json: str) -> DexMarketSnapshot:
+        values = json.loads(market_json)
+        return DexMarketSnapshot(
+            market_id=values["market_id"],
+            chain_id=values["chain_id"],
+            dex_id=values["dex_id"],
+            pool_address=values["pool_address"],
+            base_mint=values["base_mint"],
+            quote_mint=values["quote_mint"],
+            base_symbol=values["base_symbol"],
+            quote_symbol=values["quote_symbol"],
+            price_usd=values.get("price_usd"),
+            price_native=values.get("price_native"),
+            quote_price_usd=values.get("quote_price_usd"),
+            liquidity_usd=values.get("liquidity_usd"),
+            volume_24h_usd=values.get("volume_24h_usd"),
+            buys_24h=values.get("buys_24h", 0),
+            sells_24h=values.get("sells_24h", 0),
+            pool_fee_bps=values.get("pool_fee_bps"),
+            pair_created_at=values.get("pair_created_at"),
+            observed_at=values["observed_at"],
+            source=values["source"],
+            source_url=values.get("source_url"),
+            onchain_last_update_at=values.get("onchain_last_update_at"),
+            pool_fee_source=values.get("pool_fee_source"),
+        )
 
     def load(self) -> tuple[list[DexMarketSnapshot], dict[str, PoolLiquidityObservation], dict[str, str]]:
         with self._lock:
@@ -1788,31 +2012,7 @@ class SolanaDexCatalog:
         observations: dict[str, PoolLiquidityObservation] = {}
         for market_json, liquidity_json in rows:
             try:
-                values = json.loads(market_json)
-                market = DexMarketSnapshot(
-                    market_id=values["market_id"],
-                    chain_id=values["chain_id"],
-                    dex_id=values["dex_id"],
-                    pool_address=values["pool_address"],
-                    base_mint=values["base_mint"],
-                    quote_mint=values["quote_mint"],
-                    base_symbol=values["base_symbol"],
-                    quote_symbol=values["quote_symbol"],
-                    price_usd=values.get("price_usd"),
-                    price_native=values.get("price_native"),
-                    quote_price_usd=values.get("quote_price_usd"),
-                    liquidity_usd=values.get("liquidity_usd"),
-                    volume_24h_usd=values.get("volume_24h_usd"),
-                    buys_24h=values.get("buys_24h", 0),
-                    sells_24h=values.get("sells_24h", 0),
-                    pool_fee_bps=values.get("pool_fee_bps"),
-                    pair_created_at=values.get("pair_created_at"),
-                    observed_at=values["observed_at"],
-                    source=values["source"],
-                    source_url=values.get("source_url"),
-                    onchain_last_update_at=values.get("onchain_last_update_at"),
-                    pool_fee_source=values.get("pool_fee_source"),
-                )
+                market = self._market_from_json(market_json)
                 markets.append(market)
                 if liquidity_json:
                     value = json.loads(liquidity_json)
@@ -1827,6 +2027,31 @@ class SolanaDexCatalog:
             except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                 continue
         return markets, observations, checkpoints
+
+    def load_pending_markets(self) -> list[DexMarketSnapshot]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT market_json FROM pending_pools"
+            ).fetchall()
+        markets: list[DexMarketSnapshot] = []
+        for (market_json,) in rows:
+            try:
+                markets.append(self._market_from_json(market_json))
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+        return markets
+
+    def save_pending_market(self, market: DexMarketSnapshot) -> None:
+        payload = market.as_dict()
+        payload.pop("symbol", None)
+        payload.pop("freshness_seconds", None)
+        payload.pop("quote_unavailable_reason", None)
+        with self._lock, self._connection:
+            self._connection.execute(
+                """INSERT INTO pending_pools(pool_address, market_json) VALUES(?, ?)
+                   ON CONFLICT(pool_address) DO UPDATE SET market_json=excluded.market_json""",
+                (market.pool_address, json.dumps(payload, separators=(",", ":"))),
+            )
 
     def load_token_metadata(self) -> dict[str, dict[str, str | None]]:
         """Return externally enriched token labels keyed by mint address."""
@@ -1884,6 +2109,16 @@ class SolanaDexCatalog:
             self._connection.execute(
                 "UPDATE pools SET liquidity_json = ? WHERE market_id = ?",
                 (json.dumps(observation.as_dict(), separators=(",", ":")), market_id),
+            )
+
+    def delete_pools(self, pool_addresses: Iterable[str]) -> None:
+        addresses = tuple(set(pool_addresses))
+        if not addresses:
+            return
+        with self._lock, self._connection:
+            self._connection.executemany(
+                "DELETE FROM pools WHERE pool_address = ?",
+                ((address,) for address in addresses),
             )
 
     def record_pool_activity(self, activity: Mapping[str, tuple[int, int]]) -> None:
@@ -1959,7 +2194,7 @@ class GeckoTerminalClient:
         network: str = "solana",
         base_url: str = GECKOTERMINAL_API,
         timeout_seconds: float = 15.0,
-        min_request_interval: float = 1.0,
+        min_request_interval: float = 10.0,
         discovery_pages: int = 2,
     ) -> None:
         self.network = network
@@ -2092,6 +2327,9 @@ class GeckoTerminalClient:
                 },
             )
             self.api_requests += 1
+            # Pace all attempts, including 404 and 429 responses, against the
+            # configured request-start interval.
+            self._last_request_at = time.monotonic()
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                     payload = json.loads(response.read())
@@ -2116,7 +2354,6 @@ class GeckoTerminalClient:
                 self.last_api_error_at = _utc_now().isoformat()
                 self.last_error = f"GeckoTerminal request failed: {path}: {exc}"
                 raise DexMarketDataError(f"GeckoTerminal request failed: {path}: {exc}") from exc
-            self._last_request_at = time.monotonic()
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             self.api_failures += 1
             self.last_api_error_at = _utc_now().isoformat()
@@ -2153,6 +2390,111 @@ class GeckoTerminalClient:
                 break
         self.last_error = "; ".join(str(error) for error in errors) if errors else None
         return tuple(rows.values())
+
+    def discover_pool_addresses_by_dex(
+        self,
+        dex_slugs: Iterable[str],
+        *,
+        minimum_liquidity_usd: float = 3_000.0,
+        minimum_volume_24h_usd: float = 5_000.0,
+    ) -> tuple[str, ...]:
+        """List top GeckoTerminal pools by DEX, stopping at configured floors."""
+        addresses: dict[str, None] = {}
+        for dex_slug in dict.fromkeys(slug for slug in dex_slugs if slug):
+            candidate_count_before = len(addresses)
+            low_liquidity_pools = 0
+            stop_reason: str | None = None
+            pages_read = 0
+            for page in range(1, self.discovery_pages + 1):
+                path = (
+                    f"/networks/{self.network}/dexes/{dex_slug}/pools"
+                    f"?sort=h24_volume_usd_desc&page={page}"
+                )
+                payload: dict[str, Any] | None = None
+                for attempt in range(3):
+                    try:
+                        payload = self._get(path)
+                        break
+                    except GeckoTerminalNotFoundError:
+                        stop_reason = "page unavailable"
+                        break
+                    except GeckoTerminalRateLimitError as exc:
+                        if attempt == 2:
+                            logger.warning(
+                                "GeckoTerminal rate limit persisted: slug=%s page=%d; "
+                                "cooling down 30s before the next DEX",
+                                dex_slug,
+                                page,
+                            )
+                            stop_reason = "rate limit retry budget exhausted"
+                            self._cooldown_until = max(
+                                self._cooldown_until,
+                                time.monotonic() + 30.0,
+                            )
+                            break
+                        retry_delay = max(
+                            exc.retry_after,
+                            self.min_request_interval * (attempt + 1),
+                        )
+                        logger.warning(
+                            "GeckoTerminal rate limited DEX pool discovery: slug=%s page=%d "
+                            "attempt=%d; waiting %.1fs",
+                            dex_slug,
+                            page,
+                            attempt + 1,
+                            retry_delay,
+                        )
+                        time.sleep(retry_delay)
+                    except DexMarketDataError as exc:
+                        logger.warning(
+                            "GeckoTerminal DEX pool page failed: slug=%s page=%d error=%s",
+                            dex_slug,
+                            page,
+                            exc,
+                        )
+                        stop_reason = "request failed"
+                        break
+                if payload is None:
+                    break
+                rows = payload.get("data") or []
+                if not rows:
+                    stop_reason = "empty page"
+                    break
+                pages_read += 1
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    attributes = row.get("attributes") or {}
+                    address = str(attributes.get("address") or "")
+                    liquidity_usd = _number(attributes.get("reserve_in_usd"))
+                    volume = _number((attributes.get("volume_usd") or {}).get("h24"))
+                    # Results are sorted by volume, not liquidity. A low
+                    # liquidity row is ineligible but says nothing about the
+                    # next row's liquidity, so skip it and continue. Volume is
+                    # monotonic under this sort and can safely end pagination.
+                    if volume is None or volume < minimum_volume_24h_usd:
+                        stop_reason = (
+                            "24h volume below USD {} (liquidity={}, volume_24h={})"
+                            .format(f"{minimum_volume_24h_usd:,.0f}", liquidity_usd, volume)
+                        )
+                        break
+                    if liquidity_usd is None or liquidity_usd < minimum_liquidity_usd:
+                        low_liquidity_pools += 1
+                        continue
+                    if address:
+                        addresses.setdefault(address, None)
+                if stop_reason is not None:
+                    break
+            logger.info(
+                "GeckoTerminal pool discovery: dex=%s pages=%d candidates=%d "
+                "below_liquidity_floor=%d stop=%s",
+                dex_slug,
+                pages_read,
+                len(addresses) - candidate_count_before,
+                low_liquidity_pools,
+                stop_reason or "page limit",
+            )
+        return tuple(addresses)
 
     def refresh(self, pool_addresses: Iterable[str]) -> tuple[DexMarketSnapshot, ...]:
         addresses = tuple(dict.fromkeys(address for address in pool_addresses if address))
@@ -2352,6 +2694,16 @@ class OnchainPoolDiscovery:
     state: OnchainPoolState
 
 
+@dataclass(frozen=True)
+class _RouteRefreshSnapshot:
+    registry: DexPoolRegistry
+    routes: tuple[tuple[str, Any], ...]
+    pool_versions: Mapping[str, int]
+    topology_version: int = 0
+    fee_rescore: bool = False
+    matrix_rebuilt: bool = False
+
+
 class SolanaProgramPoolDiscovery:
     """Bounded HTTP snapshots of existing pool accounts on public Solana RPC."""
 
@@ -2369,35 +2721,106 @@ class SolanaProgramPoolDiscovery:
         self.rpc_failures = 0
         self._rpc_counter_lock = Lock()
         self._rpc_min_interval_seconds = max(
-            0.0, float(os.getenv("SOLANA_RPC_MIN_REQUEST_INTERVAL", "0.4"))
+            0.0, float(os.getenv("SOLANA_RPC_MIN_REQUEST_INTERVAL", "0.25"))
         )
         self._last_rpc_request_at = 0.0
+        self._rpc_cooldown_until = 0.0
         self.discovered_pools = 0
         self.last_error: str | None = None
         self.last_multiple_accounts_slot = 0
         self.last_account_slots: dict[str, int] = {}
 
-    def _rpc(self, method: str, params: list[Any]) -> Any:
+    def _rpc(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> Any:
         with self._rpc_counter_lock:
-            wait_seconds = self._rpc_min_interval_seconds - (
-                time.monotonic() - self._last_rpc_request_at
+            now = time.monotonic()
+            wait_seconds = max(
+                self._rpc_min_interval_seconds - (now - self._last_rpc_request_at),
+                self._rpc_cooldown_until - now,
             )
             if wait_seconds > 0:
                 time.sleep(wait_seconds)
             self._last_rpc_request_at = time.monotonic()
             request_id = self.rpc_requests + 1
             self.rpc_requests += 1
-        request = urllib.request.Request(
-            self.rpc_url,
-            data=json.dumps(
-                {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
-            ).encode(),
-            headers={"Accept": "application/json", "Content-Type": "application/json"},
-            method="POST",
-        )
+        request_body = json.dumps(
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        ).encode()
+        # urllib's timeout is an inactivity timeout. A server that keeps
+        # trickling bytes can therefore hold a worker indefinitely, even after
+        # the partition scheduler has decided to split the request. For the
+        # discovery request deadline, enforce a monotonic wall-clock budget and
+        # read incrementally so the socket timeout shrinks as the budget runs
+        # down.
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                payload = json.loads(response.read())
+            if timeout_seconds is not None:
+                parsed_url = urlsplit(self.rpc_url)
+                deadline = time.monotonic() + timeout_seconds
+                connection_type = (
+                    http.client.HTTPSConnection
+                    if parsed_url.scheme == "https"
+                    else http.client.HTTPConnection
+                )
+                connection = connection_type(
+                    parsed_url.hostname,
+                    parsed_url.port,
+                    timeout=timeout_seconds,
+                )
+                try:
+                    path = parsed_url.path or "/"
+                    if parsed_url.query:
+                        path = f"{path}?{parsed_url.query}"
+                    connection.request(
+                        "POST",
+                        path,
+                        body=request_body,
+                        headers={
+                            "Accept": "application/json",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    response = connection.getresponse()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("request exceeded hard wall-clock deadline")
+                    if response.status >= 400:
+                        retry_after = response.getheader("Retry-After")
+                        suffix = f" Retry-After: {retry_after}" if retry_after else ""
+                        raise DexMarketDataError(
+                            f"Solana RPC {method} failed: HTTP {response.status}: "
+                            f"{response.reason}.{suffix}"
+                        )
+                    chunks: list[bytes] = []
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("request exceeded hard wall-clock deadline")
+                        if connection.sock is not None:
+                            connection.sock.settimeout(remaining)
+                        chunk = response.read1(64 * 1024)
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("request exceeded hard wall-clock deadline")
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    payload = json.loads(b"".join(chunks))
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("request exceeded hard wall-clock deadline")
+                finally:
+                    connection.close()
+            else:
+                request = urllib.request.Request(
+                    self.rpc_url,
+                    data=request_body,
+                    headers={"Accept": "application/json", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                    payload = json.loads(response.read())
         except HTTPError as exc:
             self.rpc_failures += 1
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
@@ -2405,6 +2828,9 @@ class SolanaProgramPoolDiscovery:
             raise DexMarketDataError(
                 f"Solana RPC {method} failed: HTTP {exc.code}: {exc.reason}.{suffix}"
             ) from exc
+        except DexMarketDataError:
+            self.rpc_failures += 1
+            raise
         except Exception as exc:
             self.rpc_failures += 1
             raise DexMarketDataError(f"Solana RPC {method} failed: {exc}") from exc
@@ -2447,16 +2873,21 @@ class SolanaProgramPoolDiscovery:
         """Yield bounded getProgramAccounts partitions, subdividing large results."""
         from collections import deque
 
-        initial_depth = max(1, min(initial_depth, field_length, max_depth))
+        initial_depth = max(0, min(initial_depth, field_length, max_depth))
         max_depth = max(initial_depth, min(max_depth, field_length))
         concurrency = max(1, concurrency)
         if 256 ** initial_depth > request_budget:
             raise DexMarketDataError(
                 f"Initial partition count {256 ** initial_depth} exceeds RPC request budget {request_budget}"
             )
-        pending = deque(bytes([value]) for value in range(256)) if initial_depth == 1 else deque(
-            value.to_bytes(initial_depth, "big") for value in range(256 ** initial_depth)
-        )
+        if initial_depth == 0:
+            pending = deque([b""])
+        elif initial_depth == 1:
+            pending = deque(bytes([value]) for value in range(256))
+        else:
+            pending = deque(
+                value.to_bytes(initial_depth, "big") for value in range(256 ** initial_depth)
+            )
         if len(pending) > request_budget:
             raise DexMarketDataError(
                 f"Initial partition count {len(pending)} exceeds RPC request budget {request_budget}"
@@ -2501,11 +2932,12 @@ class SolanaProgramPoolDiscovery:
             }, separators=(",", ":")))
 
         def fetch(prefix: bytes) -> list[Mapping[str, Any]]:
-            partition_filter = {"memcmp": {
-                "offset": partition_offset,
-                "bytes": _base58_encode(prefix),
-            }}
-            config_filters = [*filters, partition_filter]
+            config_filters = list(filters)
+            if prefix:
+                config_filters.append({"memcmp": {
+                    "offset": partition_offset,
+                    "bytes": _base58_encode(prefix),
+                }})
             params = [program_id, {
                 "commitment": "confirmed",
                 "encoding": "base64",
@@ -2513,12 +2945,25 @@ class SolanaProgramPoolDiscovery:
                 "dataSlice": {"offset": slice_offset, "length": slice_length},
             }]
             for attempt in range(3):
+                request_started = time.monotonic()
                 try:
-                    result = self._rpc("getProgramAccounts", params)
+                    result = self._rpc(
+                        "getProgramAccounts", params, timeout_seconds=5.0
+                    )
                     if not isinstance(result, list):
                         raise DexMarketDataError("RPC returned a malformed partition result")
+                    if time.monotonic() - request_started > 5.0:
+                        raise DexMarketDataError("partition request exceeded 5 seconds")
                     return result
                 except DexMarketDataError as exc:
+                    if (
+                        "timed out" in str(exc).lower()
+                        or "hard wall-clock deadline" in str(exc).lower()
+                        or "partition request exceeded 5 seconds" in str(exc)
+                    ):
+                        raise DexMarketDataError(
+                            f"partition request exceeded 5 seconds: {exc}"
+                        ) from exc
                     retryable = self._is_response_size_error(exc) or self._is_transient_rpc_error(exc)
                     if retryable and attempt < 2:
                         retry_after = None
@@ -2530,6 +2975,14 @@ class SolanaProgramPoolDiscovery:
                                 retry_after = None
                         delay = retry_after if retry_after is not None else (
                             0.5 * (2 ** attempt) + random.uniform(0.0, 0.5)
+                        )
+                        logger.warning(
+                            "Retrying getProgramAccounts partition: program=%s prefix=%s attempt=%d reason=%s delay=%.1fs",
+                            program_id,
+                            _base58_encode(prefix) or "<root>",
+                            attempt + 2,
+                            exc,
+                            delay,
                         )
                         time.sleep(delay)
                         continue
@@ -2545,31 +2998,69 @@ class SolanaProgramPoolDiscovery:
                         pending.clear()
                         break
                     prefix = pending.popleft()
-                    inflight[executor.submit(fetch, prefix)] = prefix
+                    future = executor.submit(fetch, prefix)
+                    inflight[future] = prefix
                     scheduled += 1
                 save_checkpoint(inflight.values())
                 if not inflight:
                     break
+                # The HTTP layer has a hard five-second wall-clock deadline.
+                # Wait for it to close before scheduling a child partition so
+                # configured concurrency also bounds actual network requests.
                 done, _ = wait(inflight, return_when=FIRST_COMPLETED)
                 for future in done:
                     prefix = inflight.pop(future)
                     try:
                         rows = future.result()
                     except Exception as exc:
-                        if self._is_response_size_error(exc) and len(prefix) < max_depth:
+                        should_subdivide = (
+                            self._is_response_size_error(exc)
+                            or "partition request exceeded 5 seconds" in str(exc).lower()
+                            or "hard wall-clock deadline" in str(exc).lower()
+                        )
+                        if should_subdivide and len(prefix) < max_depth:
                             pending.extend(prefix + bytes([value]) for value in range(256))
                             subdivided += 1
+                            reason = (
+                                "request exceeded 5 seconds"
+                                if "partition request exceeded 5 seconds" in str(exc).lower()
+                                else "response too large"
+                            )
+                            logger.warning(
+                                "Subdividing slow/large RPC partition: program=%s prefix=%s reason=%s next_depth=%d",
+                                program_id,
+                                _base58_encode(prefix) or "<root>",
+                                reason,
+                                len(prefix) + 1,
+                            )
                             print(
-                                f"[solana-rpc] subdividing {program_id} prefix {_base58_encode(prefix)} "
-                                f"to depth {len(prefix) + 1}", flush=True,
+                                f"[solana-rpc] subdividing {program_id} prefix "
+                                f"{_base58_encode(prefix) or '<root>'}: {reason}; "
+                                f"next depth {len(prefix) + 1}", flush=True,
+                            )
+                        elif should_subdivide:
+                            failed += 1
+                            logger.error(
+                                "RPC partition timed out or was too large at maximum shard depth: "
+                                "program=%s prefix=%s max_depth=%d",
+                                program_id,
+                                _base58_encode(prefix) or "<root>",
+                                max_depth,
+                            )
+                            print(
+                                f"[solana-rpc] partition {_base58_encode(prefix) or '<root>'} "
+                                f"failed at maximum shard depth {max_depth}: {exc}",
+                                flush=True,
                             )
                         else:
-                            failed += 1
                             logger.error("RPC partition failed for %s prefix %s: %s", program_id, _base58_encode(prefix), exc)
                             print(
                                 f"[solana-rpc] partition {_base58_encode(prefix)} failed: {exc}", flush=True
                             )
-                            pending.appendleft(prefix)
+                            if scheduled < request_budget:
+                                pending.appendleft(prefix)
+                            else:
+                                failed += 1
                         completed += 1
                         save_checkpoint(inflight.values())
                         continue
@@ -2657,76 +3148,138 @@ class SolanaProgramPoolDiscovery:
                 continue
             print(f"[solana-rpc] querying all {dex_id} pools with partitioned getProgramAccounts ({program_id})", flush=True)
             slice_offset, slice_length, total_length = slice_config
-            base_filters: list[dict[str, Any]] = [
-                {"memcmp": {
+            base_filters: list[dict[str, Any]] = (
+                [{"dataSize": 752}]
+                if dex_id == "raydium-amm-v4"
+                else [{"dataSize": 1112}, {"memcmp": {
                     "offset": 0,
                     "bytes": _base58_encode(_anchor_discriminator(account_name)),
-                }}
-            ]
+                }}]
+                if dex_id == "meteora-damm-v2"
+                else [{"memcmp": {
+                    "offset": 0,
+                    "bytes": _base58_encode(_anchor_discriminator(account_name)),
+                }}]
+            )
             # Raydium CPMM PoolState is exactly 637 bytes. Restricting by
             # layout size excludes any other account types sharing a program.
             if dex_id == "raydium-cpmm":
                 base_filters.append({"dataSize": 637})
+            if dex_id == "meteora-damm-v2":
+                # Meteora's PoolStatus is a u8 at account offset 481:
+                # 0 = enabled, 1 = disabled. Keep the discriminator and exact
+                # account-size filters alongside it.
+                base_filters.append({
+                    "memcmp": {"offset": 481, "bytes": _base58_encode(b"\x00")}
+                })
 
             partition_field = ONCHAIN_DISCOVERY_PARTITION_FIELDS.get(dex_id)
             if partition_field is None:
                 print(f"[solana-rpc] skipping {dex_id}: no verified partition field", flush=True)
                 continue
 
-            def stream_batches(
-                _dex_id=dex_id,
-                _program_id=program_id,
-                _filters=base_filters,
-                _partition_field=partition_field,
-                _slice_offset=slice_offset,
-                _slice_length=slice_length,
-            ):
-                try:
-                    yield from self.iter_program_accounts_partitioned(
-                        _program_id,
-                        _filters,
-                        partition_offset=_partition_field[0],
-                        field_length=_partition_field[1],
-                        slice_offset=_slice_offset,
-                        slice_length=_slice_length,
-                        initial_depth=int(os.getenv("SOLANA_RPC_PARTITION_INITIAL_DEPTH", "1")),
-                        max_depth=int(os.getenv("SOLANA_RPC_PARTITION_MAX_DEPTH", "3")),
-                        concurrency=int(os.getenv("SOLANA_RPC_PARTITION_CONCURRENCY", "1")),
-                        request_budget=int(os.getenv("SOLANA_RPC_PARTITION_REQUEST_BUDGET", "4096")),
-                        checkpoint_load=(
-                            (lambda name=f"rpc-partitions:{_dex_id}": checkpoint_load(name))
-                            if checkpoint_load else None
-                        ),
-                        checkpoint_save=(
-                            (lambda value, name=f"rpc-partitions:{_dex_id}": checkpoint_save(name, value))
-                            if checkpoint_save else None
-                        ),
-                    )
-                except DexMarketDataError as exc:
-                    errors.append(f"{_dex_id}: {exc}")
-                    print(f"[solana-rpc] {_dex_id} scan failed: {exc}", flush=True)
+            if dex_id == "raydium-amm-v4":
+                # Filters are conjunctive, so make one scan for status 6 and
+                # one for status 7. The decoder checks status-7 open_time.
+                scan_variants = [
+                    (
+                        "status-6",
+                        {"memcmp": {
+                            "offset": 0,
+                            "bytes": _base58_encode((6).to_bytes(8, "little")),
+                        }},
+                    ),
+                    (
+                        "status-7",
+                        {"memcmp": {
+                            "offset": 0,
+                            "bytes": _base58_encode((7).to_bytes(8, "little")),
+                        }},
+                    ),
+                ]
+            else:
+                scan_variants = [("", None)]
 
-            streams.append({
-                "dex_id": dex_id,
-                "account_name": account_name,
-                "slice_offset": slice_offset,
-                "slice_length": slice_length,
-                "total_length": total_length,
-                "started": time.monotonic(),
-                "iterator": iter(stream_batches()),
-                "matched": 0,
-                "decoded": 0,
-            })
+            for scan_variant, status_filter in scan_variants:
+                variant_filters = list(base_filters)
+                if status_filter is not None:
+                    variant_filters.append(status_filter)
+                stream_label = f"{dex_id}:{scan_variant}" if scan_variant else dex_id
+
+                def stream_batches(
+                    _dex_id=dex_id,
+                    _stream_label=stream_label,
+                    _program_id=program_id,
+                    _filters=variant_filters,
+                    _partition_field=partition_field,
+                    _slice_offset=slice_offset,
+                    _slice_length=slice_length,
+                ):
+                    try:
+                        # Start with the unpartitioned program query. If it exceeds
+                        # the hard request deadline, the completed timeout triggers
+                        # subdivision before another RPC request is scheduled.
+                        default_partition_depth = 0
+                        dex_env_suffix = _dex_id.upper().replace("-", "_")
+
+                        def partition_setting(name: str, default: int) -> int:
+                            specific_name = f"{name}_{dex_env_suffix}"
+                            return int(os.getenv(
+                                specific_name,
+                                os.getenv(name, str(default)),
+                            ))
+
+                        checkpoint_name = f"rpc-partitions:{_stream_label}"
+                        yield from self.iter_program_accounts_partitioned(
+                            _program_id,
+                            _filters,
+                            partition_offset=_partition_field[0],
+                            field_length=_partition_field[1],
+                            slice_offset=_slice_offset,
+                            slice_length=_slice_length,
+                            initial_depth=partition_setting(
+                                "SOLANA_RPC_PARTITION_INITIAL_DEPTH",
+                                default_partition_depth,
+                            ),
+                            max_depth=partition_setting("SOLANA_RPC_PARTITION_MAX_DEPTH", 3),
+                            concurrency=int(os.getenv("SOLANA_RPC_PARTITION_CONCURRENCY", "1")),
+                            request_budget=int(os.getenv("SOLANA_RPC_PARTITION_REQUEST_BUDGET", "4096")),
+                            checkpoint_load=(
+                                (lambda name=checkpoint_name: checkpoint_load(name))
+                                if checkpoint_load else None
+                            ),
+                            checkpoint_save=(
+                                (lambda value, name=checkpoint_name: checkpoint_save(name, value))
+                                if checkpoint_save else None
+                            ),
+                        )
+                    except DexMarketDataError as exc:
+                        errors.append(f"{_stream_label}: {exc}")
+                        print(f"[solana-rpc] {_stream_label} scan failed: {exc}", flush=True)
+
+                streams.append({
+                    "dex_id": dex_id,
+                    "stream_label": stream_label,
+                    "account_name": account_name,
+                    "slice_offset": slice_offset,
+                    "slice_length": slice_length,
+                    "total_length": total_length,
+                    "started": time.monotonic(),
+                    "iterator": iter(stream_batches()),
+                    "matched": 0,
+                    "decoded": 0,
+                })
 
         while streams:
             stream = streams.popleft()
             dex_id = stream["dex_id"]
+            stream_label = stream["stream_label"]
             account_name = stream["account_name"]
             try:
                 accounts = next(stream["iterator"])
             except StopIteration:
                 print(
-                    f"[solana-rpc] {dex_id} scan finished: {stream['matched']} account rows, "
+                    f"[solana-rpc] {stream_label} scan finished: {stream['matched']} account rows, "
                     f"{stream['decoded']} pools in {time.monotonic() - stream['started']:.1f}s",
                     flush=True,
                 )
@@ -2741,7 +3294,10 @@ class SolanaProgramPoolDiscovery:
                     account.get("account") or {},
                     slice_offset=stream["slice_offset"],
                     total_length=stream["total_length"],
-                    discriminator=_anchor_discriminator(account_name),
+                    discriminator=(
+                        None if dex_id == "raydium-amm-v4"
+                        else _anchor_discriminator(account_name)
+                    ),
                 )
                 pool_address = str(account.get("pubkey") or "")
                 if not pool_address or pool_address in partition_addresses:
@@ -2757,7 +3313,7 @@ class SolanaProgramPoolDiscovery:
                 if collect:
                     discoveries.append(discovery)
             print(
-                f"[solana-rpc] round-robin {dex_id}: {len(accounts)} accounts, "
+                f"[solana-rpc] round-robin {stream_label}: {len(accounts)} accounts, "
                 f"{len(batch_discoveries)} decoded; {len(streams)} other DEX streams queued",
                 flush=True,
             )
@@ -2769,44 +3325,107 @@ class SolanaProgramPoolDiscovery:
         self.last_error = "; ".join(errors) if errors else None
         return tuple(discoveries)
 
-    def get_multiple_accounts(self, addresses: Iterable[str]) -> dict[str, SolanaAccount]:
+    def get_multiple_accounts(
+        self,
+        addresses: Iterable[str],
+        *,
+        data_slice: tuple[int, int] | None = None,
+        progress_label: str | None = None,
+        on_batch: Callable[[tuple[str, ...], Mapping[str, SolanaAccount]], None] | None = None,
+    ) -> dict[str, SolanaAccount]:
         unique = tuple(dict.fromkeys(address for address in addresses if address))
         result: dict[str, SolanaAccount] = {}
         self.last_multiple_accounts_slot = 0
         self.last_account_slots = {}
-        for start in range(0, len(unique), self.max_account_batch):
-            batch = unique[start : start + self.max_account_batch]
-            try:
-                accounts = self._rpc(
-                    "getMultipleAccounts",
-                    [
-                        list(batch),
-                        {"commitment": "confirmed", "encoding": "base64"},
-                    ],
-                )
-            except DexMarketDataError:
-                continue
-            values = (accounts or {}).get("value") if isinstance(accounts, Mapping) else None
-            if not isinstance(values, list):
-                continue
-            context = accounts.get("context") if isinstance(accounts, Mapping) else None
-            batch_slot = int(context.get("slot", 0)) if isinstance(context, Mapping) else 0
-            self.last_multiple_accounts_slot = max(
-                self.last_multiple_accounts_slot,
-                batch_slot,
-            )
-            for address, account in zip(batch, values, strict=False):
-                if isinstance(account, Mapping):
-                    raw = self._account_bytes(account)
-                    if raw is not None:
-                        result[address] = SolanaAccount(
-                            address,
-                            str(account.get("owner") or ""),
-                            raw,
-                            int(account.get("lamports") or 0),
+        total_batches = (len(unique) + self.max_account_batch - 1) // self.max_account_batch
+        batches = [
+            (index, unique[start : start + self.max_account_batch])
+            for index, start in enumerate(range(0, len(unique), self.max_account_batch), start=1)
+        ]
+        concurrency = max(1, min(32, int(os.getenv("SOLANA_RPC_ACCOUNT_FETCH_CONCURRENCY", "4"))))
+
+        def fetch_batch(batch):
+            for attempt in range(4):
+                try:
+                    config: dict[str, Any] = {"commitment": "confirmed", "encoding": "base64"}
+                    if data_slice is not None:
+                        config["dataSlice"] = {"offset": data_slice[0], "length": data_slice[1]}
+                    accounts = self._rpc(
+                        "getMultipleAccounts",
+                        [list(batch), config],
+                    )
+                    return accounts, None
+                except DexMarketDataError as exc:
+                    message = str(exc)
+                    if "HTTP 429" not in message or attempt == 3:
+                        return None, exc
+                    retry_after = 1.0
+                    marker = "Retry-After:"
+                    if marker in message:
+                        try:
+                            retry_after = max(1.0, min(120.0, float(message.split(marker, 1)[1].strip().split()[0])))
+                        except (ValueError, IndexError):
+                            retry_after = min(30.0, 2.0 ** attempt)
+                    with self._rpc_counter_lock:
+                        self._rpc_cooldown_until = max(
+                            self._rpc_cooldown_until,
+                            time.monotonic() + retry_after,
                         )
-                        if batch_slot:
-                            self.last_account_slots[address] = batch_slot
+                    logger.info(
+                        "Solana RPC rate limited account fetch; retrying after %.1fs (attempt %d/4)",
+                        retry_after, attempt + 1,
+                    )
+
+        completed_batches = 0
+        with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="solana-accounts") as executor:
+            futures = {
+                executor.submit(fetch_batch, batch): (batch_index, batch)
+                for batch_index, batch in batches
+            }
+            for future in as_completed(futures):
+                batch_index, batch = futures[future]
+                accounts, error = future.result()
+                completed_batches += 1
+                if error is not None:
+                    logger.warning(
+                        "Solana account fetch batch failed: step=%s batch=%d/%d error=%s",
+                        progress_label or "accounts", batch_index, total_batches, error,
+                    )
+                    continue
+                values = (accounts or {}).get("value") if isinstance(accounts, Mapping) else None
+                if not isinstance(values, list):
+                    continue
+                context = accounts.get("context") if isinstance(accounts, Mapping) else None
+                batch_slot = int(context.get("slot", 0)) if isinstance(context, Mapping) else 0
+                self.last_multiple_accounts_slot = max(
+                    self.last_multiple_accounts_slot,
+                    batch_slot,
+                )
+                for address, account in zip(batch, values, strict=False):
+                    if isinstance(account, Mapping):
+                        raw = self._account_bytes(account)
+                        if raw is not None:
+                            result[address] = SolanaAccount(
+                                address,
+                                str(account.get("owner") or ""),
+                                raw,
+                                int(account.get("lamports") or 0),
+                            )
+                            if batch_slot:
+                                self.last_account_slots[address] = batch_slot
+                if on_batch is not None:
+                    on_batch(batch, {address: result[address] for address in batch if address in result})
+                if progress_label and (completed_batches == 1 or completed_batches % 10 == 0 or completed_batches == total_batches):
+                    logger.debug(
+                        "Solana account fetch progress: step=%s batches_completed=%d/%d last_batch=%d accounts_received=%d/%d concurrency=%d",
+                        progress_label,
+                        completed_batches,
+                        total_batches,
+                        batch_index,
+                        len(result),
+                        len(unique),
+                        concurrency,
+                    )
         return result
 
     def current_epoch(self) -> int:
@@ -2816,6 +3435,14 @@ class SolanaProgramPoolDiscovery:
             return int(result["epoch"])
         except (KeyError, TypeError, ValueError) as exc:
             raise DexMarketDataError("Solana RPC getEpochInfo returned an invalid result") from exc
+
+    def current_slot(self) -> int:
+        """Read the slot used to evaluate slot-activated DAMM v2 pools."""
+        result = self._rpc("getSlot", [{"commitment": "confirmed"}])
+        try:
+            return int(result)
+        except (TypeError, ValueError) as exc:
+            raise DexMarketDataError("Solana RPC getSlot returned an invalid result") from exc
 
     def recent_prioritization_fees(self) -> tuple[int, ...]:
         """Read recent free-RPC priority-fee samples in micro-lamports per CU."""
@@ -2913,6 +3540,8 @@ class DexMonitorStats:
     program_non_pool_notifications_skipped: int = 0
     program_unmonitored_skipped: int = 0
     program_pool_addresses_seen: set[str] = field(default_factory=set)
+    program_update_queue_size: int = 0
+    finder_update_queue_size: int = 0
     program_apply_ms_total: float = 0.0
     program_apply_count: int = 0
     program_market_rows_published: int = 0
@@ -2924,6 +3553,11 @@ class DexMonitorStats:
     route_opportunity_count_last: int = 0
     route_quote_ready_pool_count_last: int = 0
     route_quote_ready_mint_count_last: int = 0
+    route_matrix_rebuild_count: int = 0
+    route_dirty_count_last: int = 0
+    route_evaluated_count_total: int = 0
+    route_evaluated_count_last: int = 0
+    route_stale_count: int = 0
     stage_ms_total: dict[str, float] = field(default_factory=dict)
     stage_ms_max: dict[str, float] = field(default_factory=dict)
     stage_call_count: dict[str, int] = field(default_factory=dict)
@@ -3087,7 +3721,10 @@ class SolanaProgramWatcher:
             return
         reconnect_attempt = 0
         pool_discriminators = {
-            dex_id: _anchor_discriminator(account_name)
+            dex_id: (
+                None if dex_id == "raydium-amm-v4"
+                else _anchor_discriminator(account_name)
+            )
             for dex_id, (_program_id, account_name) in programs.items()
         }
         pending_updates: dict[str, tuple[str, int, bytes, int]] = {}
@@ -3099,6 +3736,7 @@ class SolanaProgramWatcher:
             nonlocal coalesced_updates
             while True:
                 address = await update_queue.get()
+                self.stats.program_update_queue_size = update_queue.qsize()
                 update = pending_updates.pop(address, None)
                 queued_addresses.discard(address)
                 if update is None:
@@ -3118,6 +3756,7 @@ class SolanaProgramWatcher:
                     self.stats.onchain_processing_ms_max, elapsed
                 )
                 update_queue.task_done()
+                self.stats.program_update_queue_size = update_queue.qsize()
 
         worker = asyncio.create_task(process_updates())
         while not stop_event.is_set():
@@ -3201,14 +3840,18 @@ class SolanaProgramWatcher:
                         # bounded set; retain a fallback label if it is not.
                         dex_id = subscriptions.get(subscription, "unknown")
                         pool_address = str(value.get("pubkey") or "")
-                        if pool_address:
-                            self.stats.program_pool_addresses_seen.add(pool_address)
                         if not pool_address:
                             continue
                         account_data = base64.b64decode(encoded)
-                        if account_data[:8] != pool_discriminators.get(dex_id):
+                        expected_discriminator = pool_discriminators.get(dex_id)
+                        if (
+                            (expected_discriminator is not None
+                             and account_data[:8] != expected_discriminator)
+                            or (dex_id == "raydium-amm-v4" and len(account_data) != 752)
+                        ):
                             self.stats.program_non_pool_notifications_skipped += 1
                             continue
+                        self.stats.program_pool_addresses_seen.add(pool_address)
                         if on_pool_notification is not None:
                             on_pool_notification(pool_address, received_at_ms)
                         if pool_address in queued_addresses:
@@ -3216,6 +3859,7 @@ class SolanaProgramWatcher:
                         else:
                             queued_addresses.add(pool_address)
                             update_queue.put_nowait(pool_address)
+                            self.stats.program_update_queue_size = update_queue.qsize()
                         pending_updates[pool_address] = (
                             dex_id,
                             int(result.get("context", {}).get("slot", 0)),
@@ -3254,16 +3898,17 @@ class SolanaProgramWatcher:
                                 f"{stage}={total_ms:.0f}ms/{calls}"
                                 for total_ms, stage, calls in stage_costs[:6]
                             ) or "none"
-                            logger.info(
+                            logger.debug(
                                 "Solana program stream: %.1f notifications/s, %.1f pool updates/s, "
                                 "%d non-pool skipped, %d processed, %d coalesced, "
-                                "%d distinct accounts, avg handler %.1f ms; stage time: %s",
+                                "%d distinct pools seen, %d queued, avg handler %.1f ms; stage time: %s",
                                 window_notifications / elapsed_window,
                                 window_messages / elapsed_window,
                                 self.stats.program_non_pool_notifications_skipped - window_skipped_before,
                                 processed,
                                 coalesced_updates,
                                 len(self.stats.program_pool_addresses_seen),
+                                self.stats.program_update_queue_size + self.stats.finder_update_queue_size,
                                 average_handler_ms,
                                 stage_summary,
                             )
@@ -3299,6 +3944,46 @@ class SolanaProgramWatcher:
         await asyncio.gather(worker, return_exceptions=True)
 
 
+class _AccountSubscriptionGate:
+    """Serialize accountSubscribe requests across one provider's connections."""
+
+    def __init__(self, minimum_interval: float) -> None:
+        self.minimum_interval = max(0.01, minimum_interval)
+        self._next_request_at = 0.0
+        self._deferred_until = 0.0
+        self._generation = 0
+        self._lock = asyncio.Lock()
+
+    async def wait_turn(self) -> None:
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                request_at = max(now, self._next_request_at, self._deferred_until)
+                self._next_request_at = request_at + self.minimum_interval
+                generation = self._generation
+            delay = request_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+                async with self._lock:
+                    if generation != self._generation:
+                        # A provider rate-limit response moved the send
+                        # schedule while this request was waiting. Rebook it
+                        # after the provider's retry-after window.
+                        continue
+            return
+
+    async def defer(self, seconds: float) -> None:
+        async with self._lock:
+            self._deferred_until = max(
+                self._deferred_until,
+                time.monotonic() + max(self.minimum_interval, seconds),
+            )
+            # Any requests already waiting were scheduled before we learned
+            # the provider's retry-after window. Requeue them from its end.
+            self._next_request_at = self._deferred_until
+            self._generation += 1
+
+
 class SolanaAccountWatcher:
     """Reconnectable account subscriptions for vault and mint state."""
 
@@ -3314,7 +3999,9 @@ class SolanaAccountWatcher:
         stats: DexMonitorStats | None = None,
         event_callback: Callable[..., None] | None = None,
         subscription_callback: Callable[[], None] | None = None,
+        role_callback: Callable[[str], str] | None = None,
         initial_subscriptions_settled: asyncio.Event | None = None,
+        subscription_gate: _AccountSubscriptionGate | None = None,
     ) -> None:
         self.websocket_url = websocket_url
         self.reconnect_delay = max(1.0, reconnect_delay)
@@ -3327,7 +4014,9 @@ class SolanaAccountWatcher:
         self.stats = stats or DexMonitorStats()
         self.event_callback = event_callback
         self.subscription_callback = subscription_callback
+        self.role_callback = role_callback
         self.initial_subscriptions_settled = initial_subscriptions_settled
+        self.subscription_gate = subscription_gate
         self.connection_state = "starting"
         self.reconnects = 0
         self.target_feed_count = 0
@@ -3340,6 +4029,7 @@ class SolanaAccountWatcher:
         self.account_notifications_matched = 0
         self.account_notifications_unmatched = 0
         self.empty_account_notifications = 0
+        self.notifications_by_role: dict[str, dict[str, int]] = {}
         self._wait_before_reconnect = SolanaProgramWatcher._wait_before_reconnect
 
     @property
@@ -3394,7 +4084,7 @@ class SolanaAccountWatcher:
                     close_timeout=5,
                 ) as socket:
                     self.connection_state = "connected"
-                    logger.info(
+                    logger.debug(
                         "WebSocket connected to %s (%s)",
                         self.service_name,
                         self.label,
@@ -3438,13 +4128,32 @@ class SolanaAccountWatcher:
                             })
                         self.pending_feed_details = tuple(details)
 
+                    def sync_acknowledged_subscription_counts() -> None:
+                        # Provider acceptance is the feed health signal. The
+                        # initial-notification set remains a stricter guard for
+                        # quoting routes that need account bytes.
+                        acknowledged_count = sum(
+                            address in self.accepted_addresses
+                            for address in address_subscriptions
+                        )
+                        self.stats.healthy_account_shard_subscriptions[self.shard_id] = acknowledged_count
+                        self.stats.healthy_account_subscriptions = sum(
+                            self.stats.healthy_account_shard_subscriptions.values()
+                        )
+
                     async def send_requests() -> None:
                         nonlocal requests_sent
                         while True:
                             request, delay_after = await send_queue.get()
+                            is_account_subscribe = (
+                                '"method":"accountSubscribe"'
+                                in request.replace(" ", "")
+                            )
+                            if is_account_subscribe and self.subscription_gate is not None:
+                                await self.subscription_gate.wait_turn()
                             await socket.send(request)
                             send_queue.task_done()
-                            if '"method":"accountSubscribe"' in request.replace(" ", ""):
+                            if is_account_subscribe:
                                 requests_sent += 1
                                 try:
                                     request_id = int(json.loads(request).get("id"))
@@ -3590,9 +4299,8 @@ class SolanaAccountWatcher:
                                         len(desired),
                                     )
                         self.stats.account_shard_subscriptions[self.shard_id] = len(active_descriptors)
-                        self.stats.healthy_account_shard_subscriptions[self.shard_id] = len(address_subscriptions)
+                        sync_acknowledged_subscription_counts()
                         self.stats.account_subscriptions = sum(self.stats.account_shard_subscriptions.values())
-                        self.stats.healthy_account_subscriptions = sum(self.stats.healthy_account_shard_subscriptions.values())
                         publish_pending_details()
                         if (
                             self.initial_subscriptions_settled is not None
@@ -3645,8 +4353,7 @@ class SolanaAccountWatcher:
                                 subscriptions[message["result"]] = address
                                 address_subscriptions[address] = message["result"]
                                 self.accepted_addresses.add(address)
-                                self.stats.healthy_account_shard_subscriptions[self.shard_id] = len(address_subscriptions)
-                                self.stats.healthy_account_subscriptions = sum(self.stats.healthy_account_shard_subscriptions.values())
+                                sync_acknowledged_subscription_counts()
                                 publish_pending_details()
                                 if self.subscription_callback is not None:
                                     self.subscription_callback()
@@ -3686,6 +4393,39 @@ class SolanaAccountWatcher:
                             self.stats.last_error = str(message["error"])
                             error_obj = message["error"]
                             error_text = str(error_obj)
+                            if (
+                                self.subscription_gate is not None
+                                and isinstance(error_obj, dict)
+                                and (
+                                    error_obj.get("code") == -32005
+                                    or "rps limit" in error_text.lower()
+                                )
+                            ):
+                                retry_after = self.subscribe_delay
+                                error_data = error_obj.get("data")
+                                retry_value = (
+                                    error_data.get("try_again_in")
+                                    if isinstance(error_data, dict)
+                                    else None
+                                )
+                                if isinstance(retry_value, (int, float)):
+                                    retry_after = max(retry_after, float(retry_value))
+                                elif isinstance(retry_value, str):
+                                    value = retry_value.strip().lower()
+                                    try:
+                                        if value.endswith("ms"):
+                                            retry_after = max(
+                                                retry_after, float(value[:-2]) / 1000.0
+                                            )
+                                        elif value.endswith("s"):
+                                            retry_after = max(
+                                                retry_after, float(value[:-1])
+                                            )
+                                        else:
+                                            retry_after = max(retry_after, float(value))
+                                    except ValueError:
+                                        pass
+                                await self.subscription_gate.defer(retry_after)
                             error_key = (
                                 str(error_obj.get("code")),
                                 str(error_obj.get("message")),
@@ -3722,10 +4462,20 @@ class SolanaAccountWatcher:
                             self.account_notifications_unmatched += 1
                             continue
                         self.account_notifications_matched += 1
-                        self.notified_addresses.add(address)
+                        role = self.role_callback(address) if self.role_callback else "unknown"
+                        role_counts = self.notifications_by_role.setdefault(
+                            role, {"received": 0, "matched": 0, "empty": 0}
+                        )
+                        role_counts["received"] += 1
+                        role_counts["matched"] += 1
                         if not value:
                             self.empty_account_notifications += 1
+                            role_counts["empty"] += 1
                             self.empty_addresses.add(address)
+                            # Record this connection's initial response before
+                            # the handler refreshes routes, so its readiness
+                            # guard sees the snapshot that triggered the refresh.
+                            self.notified_addresses.add(address)
                             await on_update(
                                 address,
                                 int(result.get("context", {}).get("slot", 0)),
@@ -3737,6 +4487,12 @@ class SolanaAccountWatcher:
                         if not first_update_logged:
                             logger.debug("%s received its first update for %s", self.label, address)
                             first_update_logged = True
+                        # Route updates can be scheduled inside on_update, so
+                        # mark this subscription ready before handing it the
+                        # initial snapshot. A handler exception disconnects
+                        # the watcher and clears this set in the reconnect
+                        # path below.
+                        self.notified_addresses.add(address)
                         started = time.perf_counter()
                         await on_update(
                             address,
@@ -3858,8 +4614,23 @@ class SolanaDexMarketMonitor:
             if network_fee_estimator is not None
             else self._estimate_network_fee if network_fee_enabled else None
         )
+        self._network_fee_estimator_async = (
+            network_fee_estimator is None and network_fee_enabled
+        )
+        self._network_fee_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="solana-network-fee")
+            if self._network_fee_estimator_async
+            else None
+        )
         self._network_fee_cache: dict[int, tuple[float, NetworkFeeEstimate | None, str | None]] = {}
+        self._network_fee_cache_lock = RLock()
+        self._network_fee_futures: dict[
+            int, Future[tuple[NetworkFeeEstimate | None, str | None]]
+        ] = {}
         self._recent_priority_fee_cache: tuple[float, int] | None = None
+        self._network_fee_cache_seconds = max(
+            15.0, float(os.getenv("SOLANA_NETWORK_FEE_CACHE_SECONDS", "60"))
+        )
         self._current_epoch: int | None = None
         self._current_epoch_checked_at = 0.0
         self.websocket_url = websocket_url
@@ -3878,6 +4649,8 @@ class SolanaDexMarketMonitor:
         self.route_calculations_enabled = route_calculations_enabled
         self.event_callback = event_callback
         self.markets: dict[str, DexMarketSnapshot] = {}
+        self._market_ids_by_pool: dict[str, list[str]] = defaultdict(list)
+        self._catalog_topology_version = 0
         self.stats = DexMonitorStats()
         self.stop_event = asyncio.Event()
         self.started_monotonic = time.monotonic()
@@ -3892,12 +4665,9 @@ class SolanaDexMarketMonitor:
         self._account_roles: dict[str, tuple[str, str]] = {}
         self._listener_selected_pool_addresses: set[str] = set()
         self._listener_plan_cache_at = 0.0
-        self._listener_plan_cache_pool_count = -1
+        self._listener_plan_cache_topology_version = -1
         self._listener_cycle_pool_addresses: set[str] = set()
         self._listener_route_candidates: tuple[tuple[str, ...], ...] = ()
-        self._listener_allocation_cache_at = 0.0
-        self._listener_allocation_cache_pool_count = -1
-        self._listener_allocated_pool_addresses: set[str] = set()
         self._pool_states: dict[str, OnchainPoolState] = {}
         self._launchlab_config_fees: dict[str, tuple[int, int] | None] = {}
         self._launchlab_config_slots: dict[str, int] = {}
@@ -3907,6 +4677,7 @@ class SolanaDexMarketMonitor:
         self._dbc_configs: dict[str, DbcConfigState] = {}
         self._pool_slots: dict[str, int] = {}
         self._meteora_bin_arrays: dict[tuple[str, int], MeteoraBinArray] = {}
+        self._meteora_bin_array_indices_by_pool: dict[str, set[int]] = defaultdict(set)
         self._meteora_pool_raw: dict[str, tuple[bytes, int, pd.Timestamp]] = {}
         self._meteora_bitmap_raw: dict[str, tuple[bytes, int, pd.Timestamp]] = {}
         self._mint_raw_data: dict[str, bytes] = {}
@@ -3920,8 +4691,11 @@ class SolanaDexMarketMonitor:
         self._pool_program_owners: dict[str, str] = {}
         self._account_data_addresses: set[str] = set()
         self._account_empty_addresses: set[str] = set()
+        # Preserve exact confirmed bytes for transaction construction.
+        self._account_raw_data: dict[str, tuple[bytes, int, pd.Timestamp]] = {}
         self._onchain_candidates: dict[str, OnchainPoolState] = {}
         self._tick_arrays: dict[str, ConcentratedTickArray] = {}
+        self._tick_array_addresses_by_pool: dict[str, set[str]] = defaultdict(set)
         self._tick_array_slots: dict[str, int] = {}
         self._tick_array_updated_at: dict[str, pd.Timestamp] = {}
         self._tick_array_expected_starts: dict[str, tuple[str, int]] = {}
@@ -3938,7 +4712,16 @@ class SolanaDexMarketMonitor:
         self._mint_transfer_fee_known: dict[str, bool] = {}
         self._mint_prices_usd: dict[str, float] = {mint: 1.0 for mint in STABLECOIN_MINTS}
         self._route_opportunities: list[dict[str, Any]] = []
+        self._route_result_cache: dict[str, dict[str, Any]] = {}
+        self._route_stale_ids: set[str] = set()
+        self._route_matrix: dict[str, Any] = {}
+        self._route_pool_to_ids: dict[str, set[str]] = defaultdict(set)
+        self._route_matrix_signature: tuple[Any, ...] | None = None
+        self._route_evaluation_samples: deque[dict[str, Any]] = deque(maxlen=500)
+        self._route_evaluation_samples_lock = Lock()
         self._last_route_blockers: dict[str, int] = {}
+        self._last_pool_quote_blockers: dict[str, str] = {}
+        self._last_pool_quote_ready_addresses: set[str] = set()
         self.route_base_mints: set[str] | None = None
         self.route_graph_max_depth = 4
         self._state_lock = _DiagnosticRLock()
@@ -3946,10 +4729,15 @@ class SolanaDexMarketMonitor:
         self._route_timer: threading.Timer | None = None
         self._route_pending = False
         self._route_calculating = False
-        self._route_last_started = 0.0
+        self._route_force_all_dirty = True
+        self._route_dirty_pool_addresses: set[str] = set()
+        self._route_dirty_ids: set[str] = set()
+        self._route_pool_versions: Counter[str] = Counter()
+        self._route_input_signatures: dict[str, tuple[Any, ...]] = {}
+        self._route_topology_version = 0
+        self._route_fee_rescore_pending = False
         self._last_notified_route_signature: tuple[tuple[Any, ...], ...] | None = None
-        self._route_debounce_seconds = 0.15
-        self._route_min_interval_seconds = 1.0
+        self._route_debounce_seconds = 0.0
         self._merge_lock = RLock()
         self._last_discovery = 0.0
         self._pool_activity_cache_lock = Lock()
@@ -3966,44 +4754,46 @@ class SolanaDexMarketMonitor:
             self._sync_liquidity_stats(force=True)
             self._refresh_account_descriptors()
 
-    def _catalog_pool_addresses(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(market.pool_address for market in self._market_values_snapshot()))
-
     def _listener_graph_plan(
         self, *, force: bool = False
     ) -> tuple[tuple[DexMarketSnapshot, ...], tuple[tuple[str, ...], ...]]:
-        markets = self._market_values_snapshot()
         now = time.monotonic()
-        pool_count_changed = len(markets) != self._listener_plan_cache_pool_count
+        topology_changed = (
+            self._catalog_topology_version != self._listener_plan_cache_topology_version
+        )
         if (
             not force
             and now - self._listener_plan_cache_at < LISTENER_PLAN_REFRESH_SECONDS
             and (
-                not pool_count_changed
+                not topology_changed
                 or now - self._listener_plan_cache_at < LISTENER_DISCOVERY_REBALANCE_SECONDS
             )
         ):
-            by_address = {market.pool_address: market for market in markets}
             eligible = tuple(
-                market
+                pool_markets[-1]
                 for address in self._listener_cycle_pool_addresses
-                if (market := by_address.get(address)) is not None
+                if (pool_markets := self._markets_for_pool_snapshot(address))
             )
             return eligible, self._listener_route_candidates
-        activity_scores = self._recent_pool_activity_scores()
+        markets = self._market_values_snapshot()
         cycle_pools = _catalog_cycle_pool_addresses(markets)
         cycle_markets = tuple(
             market for market in markets if market.pool_address in cycle_pools
         )
         relevant_pool_addresses = _catalog_cycle_pools_for_mints(
-            cycle_markets, self.route_base_mints or set(), self.route_graph_max_depth
+            cycle_markets,
+            self.route_base_mints or set(),
+            self.route_graph_max_depth,
+            allow_repeated_mints=True,
         )
         cycle_markets = tuple(
             market for market in cycle_markets if market.pool_address in relevant_pool_addresses
         )
-        routes = _catalog_route_candidates(cycle_markets, activity_scores)
+        routes = _catalog_route_candidates(
+            cycle_markets, allow_repeated_mints=True
+        )
         self._listener_plan_cache_at = now
-        self._listener_plan_cache_pool_count = len(markets)
+        self._listener_plan_cache_topology_version = self._catalog_topology_version
         self._listener_cycle_pool_addresses = {market.pool_address for market in cycle_markets}
         self._listener_route_candidates = routes
         logger.debug(
@@ -4023,6 +4813,10 @@ class SolanaDexMarketMonitor:
             for mint in (market.base_mint, market.quote_mint)
         }
 
+    def _catalog_pool_addresses(self) -> tuple[str, ...]:
+        with self._state_lock:
+            return tuple(self._market_ids_by_pool)
+
     def _listener_eligible_markets(self) -> tuple[DexMarketSnapshot, ...]:
         return self._listener_graph_plan()[0]
 
@@ -4041,24 +4835,25 @@ class SolanaDexMarketMonitor:
             )
         )
 
-    def _scanner_good_pool_addresses(self) -> set[str]:
-        return {
-            market.pool_address
-            for market in self._market_values_snapshot()
-            if self._scanner_pool_is_good(market)
-        }
-
     def _record_stage(self, name: str, started: float) -> None:
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self.stats.stage_ms_total[name] = self.stats.stage_ms_total.get(name, 0.0) + elapsed_ms
         self.stats.stage_ms_max[name] = max(self.stats.stage_ms_max.get(name, 0.0), elapsed_ms)
         self.stats.stage_call_count[name] = self.stats.stage_call_count.get(name, 0) + 1
 
-    def _is_monitored_pool(self, pool_address: str) -> bool:
-        return bool(pool_address)
-
-    def _is_route_monitored_pool(self, pool_address: str) -> bool:
-        return bool(pool_address)
+    def slow_route_evaluations(self, window_seconds: float = 60.0, limit: int = 5) -> list[dict[str, Any]]:
+        """Return the slowest recent route evaluations with their timed phases."""
+        cutoff = time.monotonic() - max(0.0, window_seconds)
+        with self._route_evaluation_samples_lock:
+            recent = [
+                row for row in self._route_evaluation_samples
+                if row["at"] >= cutoff
+            ]
+            recent.sort(key=lambda row: row["total_ms"], reverse=True)
+            return [
+                {key: value for key, value in row.items() if key != "at"}
+                for row in recent[:max(0, limit)]
+            ]
 
     def _account_descriptor_signature(
         self, state: OnchainPoolState | None, pool_address: str
@@ -4280,6 +5075,34 @@ class SolanaDexMarketMonitor:
     def _market_payload(self, market: DexMarketSnapshot) -> dict[str, Any]:
         payload = market.as_dict()
         observation = self._liquidity_observations.get(market.pool_address)
+        with self._state_lock:
+            state = self._pool_states.get(market.pool_address)
+            if state is not None:
+                mint_a, mint_b = state.mint_a, state.mint_b
+                decimals_a = (
+                    state.decimals_a
+                    if state.decimals_a is not None
+                    else self._mint_decimals.get(mint_a)
+                )
+                decimals_b = (
+                    state.decimals_b
+                    if state.decimals_b is not None
+                    else self._mint_decimals.get(mint_b)
+                )
+            else:
+                mint_a = mint_b = None
+                decimals_a = decimals_b = None
+
+        symbols = {
+            market.base_mint: market.base_symbol,
+            market.quote_mint: market.quote_symbol,
+        }
+
+        def human_reserve(raw: int | None, decimals: int | None) -> str | None:
+            if raw is None or decimals is None:
+                return None
+            return format(Decimal(raw).scaleb(-decimals), "f")
+
         if observation is None:
             status = "pending"
             age = None
@@ -4290,6 +5113,16 @@ class SolanaDexMarketMonitor:
             "status": status,
             "reserve_a": observation.reserve_a if observation else None,
             "reserve_b": observation.reserve_b if observation else None,
+            "reserve_a_mint": mint_a,
+            "reserve_b_mint": mint_b,
+            "reserve_a_symbol": symbols.get(mint_a, mint_a[:8] if mint_a else None),
+            "reserve_b_symbol": symbols.get(mint_b, mint_b[:8] if mint_b else None),
+            "reserve_a_amount": human_reserve(
+                observation.reserve_a if observation else None, decimals_a
+            ),
+            "reserve_b_amount": human_reserve(
+                observation.reserve_b if observation else None, decimals_b
+            ),
             "active_liquidity": observation.active_liquidity if observation else None,
             "age_seconds": age,
             "reason": observation.reason if observation else None,
@@ -4420,9 +5253,9 @@ class SolanaDexMarketMonitor:
                 }
             )
             previous = self.markets.get(canonical_id)
-            self.markets[canonical_id] = _preserve_fee_metadata(previous, candidate)
+            self._set_market(canonical_id, _preserve_fee_metadata(previous, candidate))
             if market_id != canonical_id:
-                del self.markets[market_id]
+                self._delete_market(market_id)
         self.stats.discovered_pools = len(self.markets)
 
     def _eligible_mints(self) -> set[str]:
@@ -4464,44 +5297,46 @@ class SolanaDexMarketMonitor:
     def _apply_protocol_fee_updates(self, updates: Mapping[str, tuple[float, str]]) -> None:
         if not updates:
             return
-        changed = False
+        changed_pools: set[str] = set()
         with self._state_lock:
-            for market_id, market in self._market_items_snapshot():
-                update = updates.get(market.pool_address)
-                if update is None:
-                    continue
-                fee_bps, source = update
-                candidate = DexMarketSnapshot(
-                    **{
-                        **market.__dict__,
-                        "pool_fee_bps": fee_bps,
-                        "pool_fee_source": source,
-                    }
-                )
-                selected = _preserve_fee_metadata(market, candidate)
-                if (
-                    selected.pool_fee_bps != market.pool_fee_bps
-                    or selected.pool_fee_source != market.pool_fee_source
-                ):
-                    self.markets[market_id] = selected
-                    changed = True
-        if changed:
-            self._refresh_route_opportunities()
+            for pool_address, update in updates.items():
+                for market in self._markets_for_pool_snapshot(pool_address):
+                    market_id = market.market_id
+                    fee_bps, source = update
+                    candidate = DexMarketSnapshot(
+                        **{
+                            **market.__dict__,
+                            "pool_fee_bps": fee_bps,
+                            "pool_fee_source": source,
+                        }
+                    )
+                    selected = _preserve_fee_metadata(market, candidate)
+                    if (
+                        selected.pool_fee_bps != market.pool_fee_bps
+                        or selected.pool_fee_source != market.pool_fee_source
+                    ):
+                        self._set_market(market_id, selected)
+                        changed_pools.add(market.pool_address)
+        if changed_pools:
+            self._refresh_route_opportunities(changed_pools)
 
     def _clear_protocol_fee(self, pool_address: str, source: str) -> None:
         """Invalidate a protocol-derived fee after its on-chain account fails validation."""
 
         changed = False
         with self._state_lock:
-            for market_id, market in self._market_items_snapshot():
-                if market.pool_address != pool_address or market.pool_fee_source != source:
+            for market in self._markets_for_pool_snapshot(pool_address):
+                if market.pool_fee_source != source:
                     continue
-                self.markets[market_id] = DexMarketSnapshot(
-                    **{**market.__dict__, "pool_fee_bps": None, "pool_fee_source": None}
+                self._set_market(
+                    market.market_id,
+                    DexMarketSnapshot(
+                        **{**market.__dict__, "pool_fee_bps": None, "pool_fee_source": None}
+                    ),
                 )
                 changed = True
         if changed:
-            self._refresh_route_opportunities()
+            self._refresh_route_opportunities({pool_address})
 
     def _pumpswap_fee_updates(
         self, fee_config: PumpSwapFeeConfig, pool_addresses: set[str]
@@ -4700,6 +5535,7 @@ class SolanaDexMarketMonitor:
                 "notifications_matched": 0,
                 "notifications_unmatched": 0,
                 "empty_notifications": 0,
+                "notifications_by_role": {},
             })
             item["connections"] += 1
             item["connected_connections"] += watcher.connection_state == "connected"
@@ -4711,6 +5547,12 @@ class SolanaDexMarketMonitor:
             item["notifications_matched"] += watcher.account_notifications_matched
             item["notifications_unmatched"] += watcher.account_notifications_unmatched
             item["empty_notifications"] += watcher.empty_account_notifications
+            for role, counts in watcher.notifications_by_role.items():
+                role_totals = item["notifications_by_role"].setdefault(
+                    role, {"received": 0, "matched": 0, "empty": 0}
+                )
+                for counter in role_totals:
+                    role_totals[counter] += counts[counter]
             pending = watcher.pending_feed_details
             item["queued_feeds"] += sum(feed["status"] == "queued to send" for feed in pending)
             item["awaiting_acknowledgement"] += sum(
@@ -4741,6 +5583,18 @@ class SolanaDexMarketMonitor:
     def route_blocker_counts(self) -> dict[str, int]:
         """Return the latest first-failure reason counts for selected pools."""
         return dict(self._last_route_blockers)
+
+    def state_lock_diagnostics(self) -> dict[str, list[dict[str, Any]]]:
+        """Return cumulative lock hold and contention totals by code location."""
+        holds, waits = self._state_lock.snapshot()
+        summarize = lambda rows: [
+            {"location": location, "count": count, "total_ms": total_ms, "max_ms": max_ms,
+             "avg_ms": total_ms / count if count else 0.0}
+            for location, (count, total_ms, max_ms) in sorted(
+                rows.items(), key=lambda item: item[1][1], reverse=True
+            )[:8]
+        ]
+        return {"holders": summarize(holds), "wait_sites": summarize(waits)}
 
     def _account_descriptors_for_shard(self, shard_id: int, shard_count: int) -> dict[str, str]:
         descriptors = self._account_descriptors_snapshot()
@@ -4806,195 +5660,20 @@ class SolanaDexMarketMonitor:
         finally:
             self._record_stage("account_subscriptions", started)
 
-    def _route_account_sets(
-        self,
-        markets: tuple[DexMarketSnapshot, ...],
-        descriptors: Mapping[str, str],
-        roles: Mapping[str, tuple[str, str]],
-    ) -> dict[str, set[str]]:
-        accounts_by_pool = {
-            market.pool_address: {
-                address
-                for address in (market.pool_address, market.base_mint, market.quote_mint)
-                if address in descriptors
-            }
-            for market in markets
-        }
-        pools_by_mint: dict[str, set[str]] = defaultdict(set)
-        for market in markets:
-            pools_by_mint[market.base_mint].add(market.pool_address)
-            pools_by_mint[market.quote_mint].add(market.pool_address)
-        states = dict(self._pool_states_snapshot())
-        direct_pool_roles = {
-            "pool_state", "vault", "meteora_dynamic_vault", "dlmm_bitmap",
-            "dlmm_bin_array", "tick_array", "dbc_config",
-        }
-        for address, (kind, related) in roles.items():
-            if address not in descriptors:
-                continue
-            if kind in direct_pool_roles:
-                owners = {related} if related in accounts_by_pool else set()
-            elif kind == "mint":
-                owners = pools_by_mint.get(related, set())
-            elif kind == "fee_config":
-                owners = {
-                    market.pool_address for market in markets if market.dex_id == "pumpswap"
-                }
-            elif kind == "launchlab_config":
-                owners = {
-                    pool for pool, state in states.items()
-                    if state.curve_config == related and pool in accounts_by_pool
-                }
-            elif kind == "clmm_fee_config":
-                owners = {
-                    pool for pool, state in states.items()
-                    if state.fee_config_address == related and pool in accounts_by_pool
-                }
-            else:
-                owners = set()
-            for pool in owners:
-                accounts_by_pool[pool].add(address)
-        return accounts_by_pool
-
-    def _allocate_listener_routes(
-        self,
-        markets: tuple[DexMarketSnapshot, ...],
-        routes: tuple[tuple[str, ...], ...],
-        account_sets: Mapping[str, set[str]],
-        *,
-        shard_count: int,
-        shard_limit: int,
-        shard_limits: list[int] | None = None,
-    ) -> tuple[set[str], set[str]]:
-        """Rank complete cycles once, then pack them under per-shard account limits."""
-        market_by_pool = {market.pool_address: market for market in markets}
-        route_pool_sets = [
-            frozenset(route)
-            for route in routes
-            if len(route) >= 2 and all(pool in market_by_pool for pool in route)
-        ]
-        if not route_pool_sets:
-            return set(), set()
-
-        activity = self._recent_pool_activity_scores()
-        route_count_by_pool: Counter[str] = Counter(
-            pool for route in route_pool_sets for pool in route
-        )
-        eligible_route_pools = set(market_by_pool)
-        accounts_per_pool = {
-            pool: set(account_sets.get(pool, ())) for pool in eligible_route_pools
-        }
-
-        effective_limits = shard_limits or [shard_limit] * shard_count
-
-        def shard(address: str) -> int:
-            return _weighted_account_shard(address, effective_limits)
-
-        def counts_for(accounts: set[str]) -> list[int]:
-            counts = [0] * shard_count
-            for address in accounts:
-                counts[shard(address)] += 1
-            return counts
-
-        def route_activity(route: frozenset[str]) -> float:
-            return sum(math.log1p(max(0, activity.get(pool, 0))) for pool in route) / len(route)
-
-        liquidity_now = _utc_now()
-
-        def reliable_liquidity(pool: str) -> float | None:
-            market = market_by_pool[pool]
-            observation = self._liquidity_observations.get(pool)
-            if (
-                observation is None
-                or observation.status != "valid"
-                or (liquidity_now - observation.observed_at).total_seconds()
-                > POOL_LIQUIDITY_VALIDATION_MAX_AGE_SECONDS
-                or market.liquidity_usd is None
-                or not math.isfinite(float(market.liquidity_usd))
-                or float(market.liquidity_usd) <= 0
-                or (liquidity_now - market.observed_at).total_seconds()
-                > POOL_LIQUIDITY_VALIDATION_MAX_AGE_SECONDS
-            ):
-                return None
-            return float(market.liquidity_usd)
-
-        def route_quality(route: frozenset[str]) -> float:
-            activity_score = route_activity(route)
-            known_liquidity = [
-                liquidity
-                for pool in route
-                if (liquidity := reliable_liquidity(pool)) is not None
-            ]
-            liquidity_bonus = 0.0
-            if len(known_liquidity) == len(route):
-                liquidity_bonus = min(
-                    0.5, 0.5 * math.log1p(min(known_liquidity)) / math.log1p(1_000_000)
-                )
-            centrality = sum(route_count_by_pool[pool] for pool in route) / len(route)
-            reuse_bonus = 1.0 + 0.15 * math.log1p(centrality)
-            return (1.0 + activity_score + liquidity_bonus) * reuse_bonus
-
-        selected_pools: set[str] = set()
-        selected_accounts: set[str] = set()
-        current_counts = counts_for(selected_accounts)
-        core_limits = [
-            max(1, limit - (max(1, int(limit * LISTENER_EXPLORATION_SHARE)) if limit >= 10 else 0))
-            for limit in effective_limits
-        ]
-
-        def try_add(route: frozenset[str], limits: list[int]) -> tuple[bool, set[str]]:
-            new_pools = set(route) - selected_pools
-            added_accounts = set().union(*(accounts_per_pool[pool] for pool in new_pools))
-            added_accounts -= selected_accounts
-            proposed = current_counts.copy()
-            for address in added_accounts:
-                proposed[shard(address)] += 1
-            if any(count > limit for count, limit in zip(proposed, limits)):
-                return False, added_accounts
-            selected_pools.update(new_pools)
-            selected_accounts.update(added_accounts)
-            current_counts[:] = proposed
-            return True, added_accounts
-
-        def initial_route_cost(route: frozenset[str]) -> int:
-            return len(set().union(*(accounts_per_pool[pool] for pool in route)))
-
-        ranked_routes = sorted(
-            route_pool_sets,
-            key=lambda route: (
-                -route_quality(route) / max(1, initial_route_cost(route)),
-                tuple(sorted(route)),
-            ),
-        )
-        remaining: set[frozenset[str]] = set()
-        for route in ranked_routes:
-            added, _accounts = try_add(route, core_limits)
-            if not added:
-                remaining.add(route)
-
-        # Reserve remaining slots for less-seen routes, including new discoveries.
-        for route in sorted(
-            remaining,
-            key=lambda candidate: (
-                route_activity(candidate),
-                -sum(route_count_by_pool[pool] for pool in candidate),
-                tuple(sorted(candidate)),
-            ),
-        ):
-            try_add(route, effective_limits)
-
-        return selected_pools, selected_accounts
-
     def _refresh_account_descriptors_impl(self) -> None:
         """Prepare auxiliary account descriptors for every known pool."""
 
-        desired: dict[str, str] = {PUMPSWAP_FEE_CONFIG: "base64"}
+        desired: dict[str, str] = {
+            PUMPSWAP_FEE_CONFIG: "base64",
+            PUMPSWAP_GLOBAL_CONFIG: "base64",
+        }
         roles: dict[str, tuple[str, str]] = {
-            PUMPSWAP_FEE_CONFIG: ("fee_config", PUMPSWAP_FEE_CONFIG)
+            PUMPSWAP_FEE_CONFIG: ("fee_config", PUMPSWAP_FEE_CONFIG),
+            PUMPSWAP_GLOBAL_CONFIG: ("pump_global_config", PUMPSWAP_GLOBAL_CONFIG),
         }
         tick_array_expected_starts: dict[str, tuple[str, int]] = {}
         stage_started = time.perf_counter()
-        eligible_markets, route_candidates = self._listener_graph_plan()
+        eligible_markets, _route_candidates = self._listener_graph_plan()
         self._record_stage("descriptor_graph_plan", stage_started)
         stage_started = time.perf_counter()
         selected_by_address = {
@@ -5094,56 +5773,19 @@ class SolanaDexMarketMonitor:
                 roles[state.config_address] = ("dbc_config", pool_address)
         self._record_stage("descriptor_account_build", stage_started)
 
-        stage_started = time.perf_counter()
-        pool_account_sets = self._route_account_sets(
-            eligible_markets, desired, roles
-        )
-        self._record_stage("descriptor_account_sets", stage_started)
-        shard_count = max(1, int(os.getenv("SOLANA_ACCOUNT_SHARDS", "5")))
-        shard_limit = max(1, int(os.getenv("SOLANA_ACCOUNT_SUBSCRIPTION_LIMIT", "80")))
         shard_limits = self._account_shard_capacities(len(desired))
         shard_count = len(shard_limits)
         eligible_pool_addresses = {market.pool_address for market in eligible_markets}
-        now_monotonic = time.monotonic()
-        selected_pool_addresses = set(self._listener_allocated_pool_addresses)
-        catalog_pool_count_changed = (
-            self._listener_allocation_cache_pool_count != len(self.markets)
-        )
-        allocation_due = (
-            self._listener_allocation_cache_at <= 0.0
-            or now_monotonic - self._listener_allocation_cache_at
-            >= LISTENER_PLAN_REFRESH_SECONDS
-            or (
-                catalog_pool_count_changed
-                and now_monotonic - self._listener_allocation_cache_at
-                >= LISTENER_DISCOVERY_REBALANCE_SECONDS
+        # Monitor every pool in the current route graph. Provider layout scales
+        # connections up to configured limits; fail loudly if it cannot fit all
+        # account targets instead of silently dropping routes.
+        selected_pool_addresses = eligible_pool_addresses
+        selected_account_addresses = set(desired)
+        if sum(shard_limits) < len(selected_account_addresses):
+            raise RuntimeError(
+                f"Solana account providers can handle {sum(shard_limits)} subscriptions, "
+                f"but current routes require {len(selected_account_addresses)}"
             )
-            or not selected_pool_addresses <= eligible_pool_addresses
-        )
-
-        def account_addresses_for(pools: set[str]) -> set[str]:
-            return set().union(*(pool_account_sets.get(pool, set()) for pool in pools)) if pools else set()
-
-        selected_account_addresses = account_addresses_for(selected_pool_addresses)
-        account_counts = [0] * shard_count
-        for address in selected_account_addresses:
-            account_counts[_weighted_account_shard(address, shard_limits)] += 1
-        if any(count > limit for count, limit in zip(account_counts, shard_limits)):
-            allocation_due = True
-        if allocation_due:
-            stage_started = time.perf_counter()
-            selected_pool_addresses, selected_account_addresses = self._allocate_listener_routes(
-                eligible_markets,
-                route_candidates,
-                pool_account_sets,
-                shard_count=shard_count,
-                shard_limit=shard_limit,
-                shard_limits=shard_limits,
-            )
-            self._record_stage("descriptor_allocation", stage_started)
-            self._listener_allocated_pool_addresses = set(selected_pool_addresses)
-            self._listener_allocation_cache_at = now_monotonic
-            self._listener_allocation_cache_pool_count = len(self.markets)
         stage_started = time.perf_counter()
         selected_by_address = {
             pool: market
@@ -5168,6 +5810,11 @@ class SolanaDexMarketMonitor:
         )
         self._account_descriptors = desired
         self._account_roles = roles
+        self._account_raw_data = {
+            address: value
+            for address, value in self._account_raw_data.items()
+            if address in desired
+        }
         active_tick_array_expected_starts = {
             address: tick_array_expected_starts[address]
             for address, role in roles.items()
@@ -5180,6 +5827,9 @@ class SolanaDexMarketMonitor:
                 self._tick_array_slots.pop(address, None)
                 self._tick_array_updated_at.pop(address, None)
         self._tick_array_expected_starts = active_tick_array_expected_starts
+        self._tick_array_addresses_by_pool = defaultdict(set)
+        for address, (pool_address, _start_index) in active_tick_array_expected_starts.items():
+            self._tick_array_addresses_by_pool[pool_address].add(address)
         self._record_stage("descriptor_install", stage_started)
 
     @staticmethod
@@ -5316,17 +5966,20 @@ class SolanaDexMarketMonitor:
         liquidity_usd = (
             self._pool_liquidity_usd(market, state, price_native) if state is not None else None
         )
-        self.markets[market_id] = DexMarketSnapshot(
-            **{
-                **market.__dict__,
-                "price_native": price_native,
-                "price_usd": price_usd,
-                "quote_price_usd": quote_price_usd,
-                "liquidity_usd": liquidity_usd or market.liquidity_usd,
-                "source": "solana-account-notification",
-                "observed_at": now,
-                "onchain_last_update_at": now,
-            }
+        self._set_market(
+            market_id,
+            DexMarketSnapshot(
+                **{
+                    **market.__dict__,
+                    "price_native": price_native,
+                    "price_usd": price_usd,
+                    "quote_price_usd": quote_price_usd,
+                    "liquidity_usd": liquidity_usd or market.liquidity_usd,
+                    "source": "solana-account-notification",
+                    "observed_at": now,
+                    "onchain_last_update_at": now,
+                }
+            ),
         )
         self.stats.onchain_price_updates += 1
 
@@ -5466,6 +6119,11 @@ class SolanaDexMarketMonitor:
                 state = replace(
                     state,
                     fee_rate_numerator=previous_state.fee_rate_numerator,
+                    creator_fee_rate_numerator=(
+                        previous_state.creator_fee_rate_numerator
+                        if state.dex_id == "raydium-cpmm"
+                        else state.creator_fee_rate_numerator
+                    ),
                     fee_config_valid=previous_state.fee_config_valid,
                     pool_fee_bps=(
                         previous_state.pool_fee_bps
@@ -5511,9 +6169,8 @@ class SolanaDexMarketMonitor:
             elif pool_address in self._onchain_candidates or subscribed_pool_state:
                 self._onchain_candidates[pool_address] = state
             stage_started = time.perf_counter()
-            for market_id, market in self._market_items_snapshot():
-                if market.pool_address != pool_address:
-                    continue
+            for market in self._markets_for_pool_snapshot(pool_address):
+                market_id = market.market_id
                 if state.decimals_a is not None:
                     self._mint_decimals[state.mint_a] = state.decimals_a
                 if state.decimals_b is not None:
@@ -5531,7 +6188,7 @@ class SolanaDexMarketMonitor:
                 self._refresh_pumpswap_fee_rates({pool_address})
             if route_monitored:
                 stage_started = time.perf_counter()
-                self._refresh_route_opportunities()
+                self._refresh_route_opportunities({pool_address})
                 self._record_stage("route_refresh_schedule", stage_started)
             stage_started = time.perf_counter()
             self._publish_pool_markets(pool_address, source, received_at_ms)
@@ -5543,11 +6200,8 @@ class SolanaDexMarketMonitor:
     ) -> None:
         if self.event_callback is None:
             return
-        for market in self._market_values_snapshot():
-            if (
-                market.pool_address == pool_address
-                and market.pool_address in self._listener_selected_pool_addresses
-            ):
+        if pool_address in self._listener_selected_pool_addresses:
+            for market in self._markets_for_pool_snapshot(pool_address):
                 if source == "program":
                     self.stats.program_market_rows_published += 1
                 self.event_callback(
@@ -5627,6 +6281,14 @@ class SolanaDexMarketMonitor:
             self._account_data_addresses.update(accounts)
             self._account_empty_addresses.difference_update(accounts)
             self._account_empty_addresses.update(set(addresses) - set(accounts))
+            for address, account in accounts.items():
+                self._account_raw_data[address] = (
+                    account.data,
+                    self.onchain_discovery.last_account_slots.get(
+                        address, self.onchain_discovery.last_multiple_accounts_slot
+                    ),
+                    _utc_now(),
+                )
             for pool_address, (state, slot) in decoded_states.items():
                 self._pool_states[pool_address] = state
                 self._pool_state_updated_at[pool_address] = _utc_now()
@@ -5700,7 +6362,15 @@ class SolanaDexMarketMonitor:
         self._current_epoch_checked_at = time.monotonic()
         if changed:
             logger.info("Current Solana epoch: %d", epoch)
-            self._refresh_route_opportunities()
+            affected_pools = {
+                pool_address
+                for pool_address, state in self._pool_states_snapshot()
+                if any(
+                    self._mint_transfer_fee_configs.get(mint) is not None
+                    for mint in (state.mint_a, state.mint_b)
+                )
+            }
+            self._refresh_route_opportunities(affected_pools)
 
     def _resolve_damm_pool_fee(
         self, state: OnchainPoolState, observed_slot: int | None = None
@@ -5770,8 +6440,14 @@ class SolanaDexMarketMonitor:
         if isinstance(data, dict) and data:
             self._account_data_addresses.add(address)
             self._account_empty_addresses.discard(address)
+            raw = self._raw_account_data(data)
+            if raw is not None:
+                with self._state_lock:
+                    self._account_raw_data[address] = (raw, slot, _utc_now())
         else:
             self._account_empty_addresses.add(address)
+            with self._state_lock:
+                self._account_raw_data.pop(address, None)
         role = self._account_roles.get(address, ("unknown", ""))[0]
         started = time.perf_counter()
         try:
@@ -5820,12 +6496,12 @@ class SolanaDexMarketMonitor:
                 self._tick_arrays.pop(address, None)
                 self._tick_array_slots[address] = slot
                 self._tick_array_updated_at.pop(address, None)
-                self._refresh_route_opportunities()
+                self._refresh_route_opportunities({key})
                 return
             self._tick_arrays[address] = decoded
             self._tick_array_slots[address] = slot
             self._tick_array_updated_at[address] = _utc_now()
-            self._refresh_route_opportunities()
+            self._refresh_route_opportunities({key})
             return
         if kind == "clmm_fee_config":
             if address != key:
@@ -5847,9 +6523,12 @@ class SolanaDexMarketMonitor:
             fee_updates: dict[str, tuple[float, str]] = {}
             for pool_address, state in matching_states.items():
                 rate = None
+                creator_rate = None
                 if raw is not None and account_owner == SOLANA_DEX_PROGRAM_OWNERS.get(state.dex_id):
                     if state.dex_id == "raydium-cpmm":
-                        rate = _decode_raydium_cpmm_fee_rate(raw)
+                        fee_rates = _decode_raydium_cpmm_fee_rates(raw)
+                        if fee_rates is not None:
+                            rate, creator_rate = fee_rates
                     elif state.dex_id == "pancakeswap-clmm":
                         config = _decode_pancakeswap_clmm_amm_config(raw)
                         if config is not None and config.tick_spacing == state.tick_spacing:
@@ -5859,6 +6538,11 @@ class SolanaDexMarketMonitor:
                 updated_state = replace(
                     state,
                     fee_rate_numerator=rate,
+                    creator_fee_rate_numerator=(
+                        creator_rate
+                        if state.dex_id == "raydium-cpmm"
+                        else state.creator_fee_rate_numerator
+                    ),
                     fee_config_valid=(rate is not None)
                     if state.dex_id == "pancakeswap-clmm"
                     else None,
@@ -5883,7 +6567,7 @@ class SolanaDexMarketMonitor:
                         pool_address, ONCHAIN_POOL_FEE_SOURCES["pancakeswap-clmm"]
                     )
             self._apply_protocol_fee_updates(fee_updates)
-            self._refresh_route_opportunities()
+            self._refresh_route_opportunities(matching_states)
             return
         if kind == "dlmm_bin_array":
             raw = self._raw_account_data(data)
@@ -5898,9 +6582,10 @@ class SolanaDexMarketMonitor:
                 return
             with self._state_lock:
                 self._meteora_bin_arrays[(key, decoded.index)] = decoded
+                self._meteora_bin_array_indices_by_pool[key].add(decoded.index)
             # The account handler publishes the pool row below.
             self._refresh_pool_liquidity_observation(key, publish=False)
-            self._refresh_route_opportunities()
+            self._refresh_route_opportunities({key})
             return
         if kind == "dlmm_bitmap":
             raw = self._raw_account_data(data)
@@ -5916,7 +6601,7 @@ class SolanaDexMarketMonitor:
                 return
             with self._state_lock:
                 self._meteora_bitmap_raw[key] = (raw, slot, _utc_now())
-            self._refresh_route_opportunities()
+            self._refresh_route_opportunities({key})
             return
         if kind == "meteora_dynamic_vault":
             raw = self._raw_account_data(data)
@@ -5940,6 +6625,7 @@ class SolanaDexMarketMonitor:
                 self._liquidity_vaults_by_pool[key] = tuple(liquidity_vaults)
             self._refresh_account_descriptors()
             self._refresh_pool_liquidity_observation(key, publish=False)
+            self._refresh_route_opportunities({key})
             return
         if kind == "pool_state":
             raw = self._raw_account_data(data)
@@ -5976,7 +6662,7 @@ class SolanaDexMarketMonitor:
                             if parsed is not None:
                                 decoded.append(parsed)
                         self._byreal_tick_arrays[key] = tuple(decoded)
-                        self._refresh_route_opportunities()
+                        self._refresh_route_opportunities({key})
                         self._record_stage("byreal_tick_arrays", started)
             return
         if kind == "launchlab_config":
@@ -6000,16 +6686,20 @@ class SolanaDexMarketMonitor:
                     pool_address, state, source="account", received_at_ms=received_at_ms
                 )
                 if config is None:
-                    for market_id, market in self._market_items_snapshot():
-                        if market.pool_address == pool_address:
-                            self.markets[market_id] = DexMarketSnapshot(
+                    for market in self._markets_for_pool_snapshot(pool_address):
+                        self._set_market(
+                            market.market_id,
+                            DexMarketSnapshot(
                                 **{
                                     **market.__dict__,
                                     "pool_fee_bps": None,
                                     "pool_fee_source": None,
                                 }
-                            )
-            self._refresh_route_opportunities()
+                            ),
+                        )
+            self._refresh_route_opportunities(
+                pool_address for pool_address, _state in affected
+            )
             return
         if kind == "meteora_damm_v2_pool":
             raw = self._raw_account_data(data)
@@ -6074,7 +6764,12 @@ class SolanaDexMarketMonitor:
             else:
                 self._pumpswap_fee_config = fee_config
                 self._refresh_pumpswap_fee_rates()
-            self._refresh_route_opportunities()
+            fee_pools = {
+                pool_address
+                for pool_address, state in self._pool_states_snapshot()
+                if state.dex_id in {"pumpswap", "pump-fun"}
+            }
+            self._refresh_route_opportunities(fee_pools)
             return
         if kind == "mint":
             raw = self._raw_account_data(data)
@@ -6119,7 +6814,12 @@ class SolanaDexMarketMonitor:
                 }
                 if pump_fee_pools:
                     self._refresh_pumpswap_fee_rates(pump_fee_pools)
-                self._refresh_route_opportunities()
+                affected_pools = {
+                    pool_address
+                    for pool_address, state in states.items()
+                    if key in {state.mint_a, state.mint_b}
+                }
+                self._refresh_route_opportunities(affected_pools)
             return
         if kind != "vault":
             return
@@ -6152,7 +6852,7 @@ class SolanaDexMarketMonitor:
                     self._apply_onchain_price(market_id, price, _utc_now())
             if state.dex_id in {"pumpswap", "pump-fun"}:
                 self._refresh_pumpswap_fee_rates({key})
-            self._refresh_route_opportunities()
+            self._refresh_route_opportunities({key})
             self._publish_pool_markets(key, "account", received_at_ms)
 
     def _merge(
@@ -6164,6 +6864,58 @@ class SolanaDexMarketMonitor:
     def _market_items_snapshot(self) -> tuple[tuple[str, DexMarketSnapshot], ...]:
         with self._state_lock:
             return tuple(self.markets.items())
+
+    def _set_market(self, market_id: str, market: DexMarketSnapshot) -> None:
+        """Store a market and keep pool indexes and topology version in sync."""
+        with self._state_lock:
+            previous = self.markets.get(market_id)
+            if previous is None:
+                self._market_ids_by_pool[market.pool_address].append(market_id)
+                self._catalog_topology_version += 1
+            else:
+                previous_topology = (
+                    previous.pool_address,
+                    previous.base_mint,
+                    previous.quote_mint,
+                    previous.dex_id,
+                )
+                new_topology = (
+                    market.pool_address,
+                    market.base_mint,
+                    market.quote_mint,
+                    market.dex_id,
+                )
+                if previous_topology != new_topology:
+                    self._catalog_topology_version += 1
+                    old_ids = self._market_ids_by_pool.get(previous.pool_address, [])
+                    if market_id in old_ids and previous.pool_address != market.pool_address:
+                        old_ids.remove(market_id)
+                        if not old_ids:
+                            self._market_ids_by_pool.pop(previous.pool_address, None)
+                        self._market_ids_by_pool[market.pool_address].append(market_id)
+            self.markets[market_id] = market
+
+    def _delete_market(self, market_id: str) -> None:
+        with self._state_lock:
+            previous = self.markets.pop(market_id, None)
+            if previous is None:
+                return
+            ids = self._market_ids_by_pool.get(previous.pool_address, [])
+            if market_id in ids:
+                ids.remove(market_id)
+                if not ids:
+                    self._market_ids_by_pool.pop(previous.pool_address, None)
+            self._catalog_topology_version += 1
+
+    def _markets_for_pool_snapshot(
+        self, pool_address: str
+    ) -> tuple[DexMarketSnapshot, ...]:
+        with self._state_lock:
+            return tuple(
+                self.markets[market_id]
+                for market_id in self._market_ids_by_pool.get(pool_address, ())
+                if market_id in self.markets
+            )
 
     def _market_values_snapshot(self) -> tuple[DexMarketSnapshot, ...]:
         return tuple(market for _, market in self._market_items_snapshot())
@@ -6179,6 +6931,209 @@ class SolanaDexMarketMonitor:
     def _pool_states_snapshot(self) -> tuple[tuple[str, OnchainPoolState], ...]:
         with self._state_lock:
             return tuple(self._pool_states.items())
+
+    def transaction_context_snapshot(
+        self, pool_addresses: Iterable[str]
+    ) -> dict[str, Any]:
+        """Return quote pools and confirmed account bytes needed by swap builders."""
+        requested = set(pool_addresses)
+        with self._state_lock:
+            states = {
+                address: self._pool_states[address]
+                for address in requested
+                if address in self._pool_states
+            }
+            account_addresses = {
+                address
+                for address, (_role, pool_address) in self._account_roles.items()
+                if pool_address in requested
+            } | requested
+            if any(
+                self._pool_states.get(pool, None) is not None
+                and self._pool_states[pool].dex_id == "pumpswap"
+                for pool in requested
+            ):
+                account_addresses.update(
+                    address
+                    for address, (role, _pool) in self._account_roles.items()
+                    if role in {"fee_config", "pump_global_config"}
+                )
+            accounts = {
+                address: {
+                    "data": raw,
+                    "slot": slot,
+                    "observed_at": observed_at.isoformat(),
+                    "role": self._account_roles.get(address, ("pool_state", address))[0],
+                }
+                for address in account_addresses
+                if (account := self._account_raw_data.get(address)) is not None
+                for raw, slot, observed_at in (account,)
+            }
+            missing_accounts = sorted(
+                address
+                for address in account_addresses
+                if address not in self._account_raw_data
+            )
+            arrays = {
+                pool: tuple(
+                    {
+                        "address": address,
+                        "index": array.index,
+                        "data": array.raw_data,
+                        "slot": array.slot,
+                    }
+                    for (array_pool, _), array in self._meteora_bin_arrays.items()
+                    if array_pool == pool
+                )
+                for pool in requested
+            }
+            tick_arrays = {
+                pool: tuple(
+                    {
+                        "address": address,
+                        "start_index": start_index,
+                        "data": raw[0],
+                        "slot": raw[1],
+                    }
+                    for address, (array_pool, start_index) in self._tick_array_expected_starts.items()
+                    if array_pool == pool
+                    and (raw := self._account_raw_data.get(address)) is not None
+                )
+                for pool in requested
+            }
+            meteora_bitmaps = {
+                pool: {
+                    "address": address,
+                    "data": self._account_raw_data[address][0],
+                }
+                for address, (role, pool) in self._account_roles.items()
+                if role == "dlmm_bitmap" and pool in requested
+                and address in self._account_raw_data
+            }
+            pump_global = self._account_raw_data.get(PUMPSWAP_GLOBAL_CONFIG)
+            token_mints = {
+                mint
+                for state in states.values()
+                for mint in (state.mint_a, state.mint_b)
+                if mint
+            }
+            return {
+                "pool_states": states,
+                "accounts": accounts,
+                "meteora_bin_arrays": arrays,
+                "raydium_tick_arrays": tick_arrays,
+                "meteora_bitmap_extensions": meteora_bitmaps,
+                "pump_global_config_data": pump_global[0] if pump_global else None,
+                "token_programs_by_mint": {
+                    mint: self._mint_programs[mint]
+                    for mint in token_mints
+                    if mint in self._mint_programs
+                },
+                "missing_pool_addresses": sorted(requested - states.keys()),
+                "missing_accounts": missing_accounts,
+            }
+
+    def profitable_route_transaction_context(self, route_id: str) -> dict[str, Any]:
+        """Resolve a currently profitable dashboard route and its live accounts."""
+        with self._state_lock:
+            if route_id in self._route_stale_ids:
+                raise ValueError(f"route {route_id!r} has stale pool quotes")
+            opportunity = next(
+                (
+                    dict(row)
+                    for row in self._route_opportunities
+                    if row.get("route_id") == route_id
+                ),
+                None,
+            )
+        if opportunity is None:
+            raise ValueError(f"route {route_id!r} is not a current opportunity")
+        if opportunity.get("profit_raw") is None or int(opportunity["profit_raw"]) <= 0:
+            raise ValueError(f"route {route_id!r} is not currently profitable")
+        pool_addresses = tuple(opportunity.get("pool_addresses") or ())
+        if len(pool_addresses) < 2:
+            raise ValueError(f"route {route_id!r} has no complete pool path")
+        return {
+            "opportunity": opportunity,
+            **self.transaction_context_snapshot(pool_addresses),
+        }
+
+    def simulate_route_transaction(
+        self,
+        route_id: str,
+        *,
+        builders: Iterable[Any] | None = None,
+        payer: str | None = None,
+        slippage_bps: int = 50,
+    ) -> dict[str, Any]:
+        """Simulate one current profitable route through the configured Solana RPC."""
+        from .solana_transactions import (
+            DEFAULT_SIMULATION_PAYER,
+            PumpSwapV2Builder,
+            RaydiumCpmmBuilder,
+            RaydiumClmmBuilder,
+            MeteoraDlmmBuilder,
+            MeteoraDammV2Builder,
+            MeteoraDynamicBondingCurveBuilder,
+            RouteInstructionBuilder,
+            simulate_profitable_route,
+        )
+
+        context = self.profitable_route_transaction_context(route_id)
+        protocol_builders = (
+            tuple(builders)
+            if builders is not None
+            else (
+                PumpSwapV2Builder(),
+                RaydiumCpmmBuilder(),
+                RaydiumClmmBuilder(),
+                MeteoraDlmmBuilder(),
+                MeteoraDammV2Builder(),
+                MeteoraDynamicBondingCurveBuilder(),
+            )
+        )
+        rpc_url = getattr(self.onchain_discovery, "rpc_url", SOLANA_RPC_HTTP)
+        rpc = SolanaRpcClient(rpc_url)
+        v4_markets = {
+            pool: state.market
+            for pool, state in context["pool_states"].items()
+            if state.dex_id == "raydium-amm-v4" and state.market
+        }
+        if v4_markets:
+            market_rows = rpc.get_multiple_accounts(v4_markets.values()).accounts
+            context["raydium_v4_market_data"] = {
+                pool: {"data": account.data, "owner": account.owner}
+                for (pool, _market), account in zip(v4_markets.items(), market_rows)
+                if account is not None
+            }
+        from solders.pubkey import Pubkey
+
+        raydium_bitmap_addresses = {
+            pool: str(
+                Pubkey.find_program_address(
+                    [b"pool_tick_array_bitmap_extension", bytes(Pubkey.from_string(pool))],
+                    Pubkey.from_string("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"),
+                )[0]
+            )
+            for pool, state in context["pool_states"].items()
+            if state.dex_id == "raydium-clmm"
+        }
+        if raydium_bitmap_addresses:
+            bitmap_accounts = rpc.get_multiple_accounts(raydium_bitmap_addresses.values()).accounts
+            context["raydium_tick_array_bitmap_extensions"] = {
+                pool: address
+                for (pool, address), account in zip(raydium_bitmap_addresses.items(), bitmap_accounts)
+                if account is not None
+            }
+        result = simulate_profitable_route(
+            rpc,
+            context["opportunity"],
+            payer=payer or DEFAULT_SIMULATION_PAYER,
+            builder=RouteInstructionBuilder(protocol_builders),
+            transaction_context=context,
+            slippage_bps=slippage_bps,
+        )
+        return {"route_id": route_id, **result}
 
     def _merge_locked(
         self, snapshots: Iterable[DexMarketSnapshot], *, persist: bool = True
@@ -6216,7 +7171,7 @@ class SolanaDexMarketMonitor:
                             "onchain_last_update_at": previous.onchain_last_update_at,
                         }
                     )
-            self.markets[snapshot.market_id] = snapshot
+            self._set_market(snapshot.market_id, snapshot)
             if persist and self.catalog is not None:
                 self.catalog.save_market(
                     snapshot, self._liquidity_observations.get(snapshot.pool_address)
@@ -6231,11 +7186,18 @@ class SolanaDexMarketMonitor:
         self._sync_liquidity_stats()
         with self._state_lock:
             self._refresh_account_descriptors()
-            self._refresh_route_opportunities()
+            self._refresh_route_opportunities(
+                pool_addresses=(), topology_changed=True
+            )
 
     def _executable_pool_markets(self, now: pd.Timestamp) -> tuple[PoolMarket, ...]:
         markets: list[PoolMarket] = []
         blockers: Counter[str] = Counter()
+        pool_blockers: dict[str, str] = {}
+
+        def record_blocker(pool_address: str, reason: str) -> None:
+            blockers[reason] += 1
+            pool_blockers.setdefault(pool_address, reason)
         with self._state_lock:
             # Discovery caches state for the whole catalog. Route execution must
             # only inspect pools whose accounts were selected for live monitoring.
@@ -6254,6 +7216,7 @@ class SolanaDexMarketMonitor:
         for pool_address, state in selected_pool_states:
             if state.dex_id not in {
                 "raydium-cpmm",
+                "raydium-amm-v4",
                 "pumpswap",
                 "meteora-damm-v2",
                 "meteora-dbc",
@@ -6265,33 +7228,46 @@ class SolanaDexMarketMonitor:
                 "orca-whirlpool",
                 "pancakeswap-clmm",
             }:
-                blockers["unsupported pool type"] += 1
+                record_blocker(pool_address, f"unsupported pool type: {state.dex_id}")
                 continue
             snapshot = catalog_markets_by_pool_mints.get(
                 (pool_address, frozenset((state.mint_a, state.mint_b)))
             )
             if snapshot is None:
-                blockers["pool does not match catalog token pair"] += 1
+                record_blocker(pool_address, "pool does not match catalog token pair")
                 continue
             account_blocker = self._pool_account_data_blocker(pool_address, state)
             if account_blocker is not None:
-                blockers[account_blocker] += 1
+                record_blocker(pool_address, account_blocker)
+                continue
+            if state.dex_id == "raydium-cpmm" and (
+                state.fee_rate_numerator is None
+                or state.creator_fee_rate_numerator is None
+                or state.raydium_cpmm_accrued_fees_a is None
+                or state.raydium_cpmm_accrued_fees_b is None
+                or state.raydium_cpmm_creator_fee_mode not in (0, 1, 2)
+                or state.raydium_cpmm_creator_fee_enabled is None
+            ):
+                record_blocker(pool_address, "Raydium CP-Swap fee state unavailable")
+                continue
+            if state.dex_id == "raydium-amm-v4" and state.swaps_enabled is not True:
+                record_blocker(pool_address, "Raydium AMM v4 swaps disabled or pool not open")
                 continue
             if state.dex_id in {"raydium-clmm", "orca-whirlpool", "pancakeswap-clmm"}:
                 if state.dynamic_fee_active is True or (
                     state.dex_id in {"raydium-clmm", "pancakeswap-clmm"}
                     and state.dynamic_fee_active is not False
                 ):
-                    blockers["dynamic CLMM fee state unavailable"] += 1
+                    record_blocker(pool_address, "dynamic CLMM fee state unavailable")
                     continue
                 if state.fee_rate_numerator is None or state.pool_fee_bps is None:
-                    blockers["CLMM fee config unavailable"] += 1
+                    record_blocker(pool_address, "CLMM fee config unavailable")
                     continue
                 if state.dex_id in {"raydium-clmm", "pancakeswap-clmm"} and state.fee_mode != 0:
-                    blockers["unsupported CLMM fee mode"] += 1
+                    record_blocker(pool_address, "unsupported CLMM fee mode")
                     continue
                 if state.dex_id in {"raydium-clmm", "pancakeswap-clmm"} and state.swaps_enabled is not True:
-                    blockers["CLMM swaps disabled or status unavailable"] += 1
+                    record_blocker(pool_address, "CLMM swaps disabled or status unavailable")
                     continue
                 observed_at = self._pool_state_updated_at.get(pool_address)
                 slot = self._pool_slots.get(pool_address)
@@ -6299,12 +7275,12 @@ class SolanaDexMarketMonitor:
                     observed_at is None
                     or slot is None
                 ):
-                    blockers["pool state or slot missing"] += 1
+                    record_blocker(pool_address, "pool state or slot missing")
                     continue
                 decimals_a = state.decimals_a or self._mint_decimals.get(state.mint_a)
                 decimals_b = state.decimals_b or self._mint_decimals.get(state.mint_b)
                 if decimals_a is None or decimals_b is None:
-                    blockers["token decimals missing"] += 1
+                    record_blocker(pool_address, "token decimals missing")
                     continue
                 arrays = [
                     self._tick_arrays[address]
@@ -6312,11 +7288,11 @@ class SolanaDexMarketMonitor:
                     if array_pool == pool_address and address in self._tick_arrays
                 ]
                 if not arrays:
-                    blockers["tick array accounts have not arrived"] += 1
+                    record_blocker(pool_address, "tick array accounts have not arrived")
                     continue
                 quote_state = _concentrated_state_from_arrays(state.dex_id, state, arrays)
                 if quote_state is None:
-                    blockers["tick arrays do not cover the current price"] += 1
+                    record_blocker(pool_address, "tick arrays do not cover the current price")
                     continue
 
                 def clmm_token(mint: str, decimals: int) -> SolanaToken:
@@ -6371,16 +7347,16 @@ class SolanaDexMarketMonitor:
             if state.dex_id == "byreal":
                 arrays = self._byreal_tick_arrays.get(pool_address, ())
                 if self._pool_slots.get(pool_address, 0) <= 0:
-                    blockers["Byreal pool slot unavailable"] += 1
+                    record_blocker(pool_address, "Byreal pool slot unavailable")
                     continue
                 if state.status is None or state.status & (1 << 4):
-                    blockers["Byreal pool status unavailable or disabled"] += 1
+                    record_blocker(pool_address, "Byreal pool status unavailable or disabled")
                     continue
                 if state.decay_fee_flag is None or state.decay_fee_flag & ((1 << 0) | (1 << 4)):
-                    blockers["Byreal fee mode unsupported or unavailable"] += 1
+                    record_blocker(pool_address, "Byreal fee mode unsupported or unavailable")
                     continue
                 if state.pool_fee_bps is None or state.pool_fee_bps <= 0:
-                    blockers["Byreal pool fee unavailable"] += 1
+                    record_blocker(pool_address, "Byreal pool fee unavailable")
                     continue
                 if (
                     state.sqrt_price_x64 is None
@@ -6388,10 +7364,10 @@ class SolanaDexMarketMonitor:
                     or state.tick_spacing is None
                     or state.liquidity is None
                 ):
-                    blockers["Byreal price or liquidity state unavailable"] += 1
+                    record_blocker(pool_address, "Byreal price or liquidity state unavailable")
                     continue
                 if not arrays:
-                    blockers["Byreal tick accounts have not arrived"] += 1
+                    record_blocker(pool_address, "Byreal tick accounts have not arrived")
                     continue
                 initialized = sorted(
                     {tick: net for _, ticks in arrays for tick, net in ticks}.items()
@@ -6399,15 +7375,15 @@ class SolanaDexMarketMonitor:
                 below = [tick for tick, _ in initialized if tick <= state.tick_current]
                 above = [tick for tick, _ in initialized if tick > state.tick_current]
                 if not below or not above:
-                    blockers["Byreal has no initialized ticks around current price"] += 1
+                    record_blocker(pool_address, "Byreal has no initialized ticks around current price")
                     continue
                 lower, upper = _tick_sqrt_price_x64(max(below)), _tick_sqrt_price_x64(min(above))
                 if not lower < state.sqrt_price_x64 < upper:
-                    blockers["Byreal current price outside tick range"] += 1
+                    record_blocker(pool_address, "Byreal current price outside tick range")
                     continue
                 decimals_a, decimals_b = state.decimals_a, state.decimals_b
                 if decimals_a is None or decimals_b is None:
-                    blockers["token decimals missing"] += 1
+                    record_blocker(pool_address, "token decimals missing")
                     continue
 
                 def byreal_token(mint: str, decimals: int) -> SolanaToken:
@@ -6470,12 +7446,12 @@ class SolanaDexMarketMonitor:
                         )
                     )
                 ):
-                    blockers["bonding curve closed or fee data missing"] += 1
+                    record_blocker(pool_address, "bonding curve closed or fee data missing")
                     continue
                 if state.dex_id == "pump-fun":
                     supply = self._mint_supplies.get(state.mint_a)
                     if not supply:
-                        blockers["mint supply missing"] += 1
+                        record_blocker(pool_address, "mint supply missing")
                         continue
                     market_cap = (
                         supply * state.virtual_quote_reserves // state.virtual_token_reserves
@@ -6485,7 +7461,7 @@ class SolanaDexMarketMonitor:
                             self._pumpswap_fee_config.fees_for_bonding_curve(market_cap)
                         )
                     except SolanaRpcError:
-                        blockers["Pump fee calculation unavailable"] += 1
+                        record_blocker(pool_address, "Pump fee calculation unavailable")
                         continue
                     fee_components = {"protocol": protocol_fee, "creator": creator_fee}
                     fee_denominator, protocol, fee_source = (
@@ -6503,7 +7479,7 @@ class SolanaDexMarketMonitor:
                 decimals_a = self._mint_decimals.get(state.mint_a)
                 decimals_b = self._mint_decimals.get(state.mint_b)
                 if decimals_a is None or decimals_b is None:
-                    blockers["token decimals missing"] += 1
+                    record_blocker(pool_address, "token decimals missing")
                     continue
                 observed_at = snapshot.onchain_last_update_at or snapshot.observed_at
 
@@ -6559,8 +7535,10 @@ class SolanaDexMarketMonitor:
             fee_bps = (
                 int(round(snapshot.pool_fee_bps)) if snapshot.pool_fee_bps is not None else None
             )
+            if state.dex_id == "raydium-cpmm" and state.fee_rate_numerator is not None:
+                fee_bps = state.fee_rate_numerator / 100.0
             if fee_bps is not None and not 0 <= fee_bps < 10_000:
-                blockers["pool fee outside valid range"] += 1
+                record_blocker(pool_address, "pool fee outside valid range")
                 continue
             decimals_a = (
                 state.decimals_a
@@ -6573,30 +7551,36 @@ class SolanaDexMarketMonitor:
                 else self._mint_decimals.get(state.mint_b)
             )
             if decimals_a is None or decimals_b is None:
-                blockers["token decimals missing"] += 1
+                record_blocker(pool_address, "token decimals missing")
                 continue
             is_damm_v2 = state.dex_id == "meteora-damm-v2"
             is_dbc = state.dex_id == "meteora-dbc"
+            pool_state_slot: int | None = None
             if is_damm_v2:
                 reserve_a, reserve_b = state.reserve_a, state.reserve_b
                 observed_at = snapshot.onchain_last_update_at or snapshot.observed_at
                 slot_a = slot_b = self._pool_state_slots.get(pool_address, 0)
-                if (
-                    reserve_a is None or reserve_b is None
-                    or state.pool_fee_numerator is None
-                    or state.collect_fee_mode != 2
-                    or slot_a <= 0
-                    or (
-                        state.damm_activation_type == 0
-                        and state.damm_base_fee_mode in (0, 1, 3, 4)
-                        and (
-                            self._current_slot is None
-                            or self._current_slot_updated_at is None
-                            or (now - self._current_slot_updated_at).total_seconds() > 10.0
-                        )
-                    )
+                damm_blockers = []
+                if reserve_a is None or reserve_b is None:
+                    damm_blockers.append("pool reserves unavailable")
+                if state.pool_fee_numerator is None:
+                    damm_blockers.append("pool fee unavailable")
+                if state.collect_fee_mode not in (0, 1, 2):
+                    damm_blockers.append(f"unsupported fee collection mode ({state.collect_fee_mode})")
+                if slot_a <= 0:
+                    damm_blockers.append("pool slot unavailable")
+                needs_current_slot = (
+                    state.damm_activation_type == 0
+                    and state.damm_base_fee_mode in (0, 1, 3, 4)
+                )
+                if needs_current_slot and (
+                    self._current_slot is None
+                    or self._current_slot_updated_at is None
+                    or (now - self._current_slot_updated_at).total_seconds() > 10.0
                 ):
-                    blockers["Meteora DAMM state, fee, or current slot unavailable"] += 1
+                    damm_blockers.append("current slot unavailable or stale")
+                if damm_blockers:
+                    record_blocker(pool_address, "Meteora DAMM: " + "; ".join(damm_blockers))
                     continue
             elif is_dbc:
                 reserve_a = state.virtual_token_reserves
@@ -6607,14 +7591,24 @@ class SolanaDexMarketMonitor:
                     state.dbc_config_state is None or state.dbc_sqrt_price_x64 is None
                     or reserve_a <= 0 or reserve_b <= 0 or slot_a <= 0
                 ):
-                    blockers["Meteora DBC config or state unavailable"] += 1
+                    record_blocker(pool_address, "Meteora DBC config or state unavailable")
                     continue
             elif state.dex_id != "meteora-dlmm":
                 if state.vault_a is None or state.vault_b is None:
-                    blockers["pool vault addresses missing"] += 1
+                    record_blocker(pool_address, "pool vault addresses missing")
                     continue
                 reserve_a = self._vault_raw_amounts.get(state.vault_a)
                 reserve_b = self._vault_raw_amounts.get(state.vault_b)
+                if state.dex_id == "raydium-amm-v4":
+                    if reserve_a is not None:
+                        reserve_a -= state.need_take_pnl_a
+                    if reserve_b is not None:
+                        reserve_b -= state.need_take_pnl_b
+                elif state.dex_id == "raydium-cpmm":
+                    if reserve_a is not None:
+                        reserve_a -= state.raydium_cpmm_accrued_fees_a
+                    if reserve_b is not None:
+                        reserve_b -= state.raydium_cpmm_accrued_fees_b
                 updated_a = self._vault_updated_at.get(state.vault_a)
                 updated_b = self._vault_updated_at.get(state.vault_b)
                 slot_a = self._vault_slots.get(state.vault_a)
@@ -6623,9 +7617,17 @@ class SolanaDexMarketMonitor:
                     reserve_a is None or reserve_b is None or reserve_a <= 0 or reserve_b <= 0
                     or updated_a is None or updated_b is None or slot_a is None or slot_b is None
                 ):
-                    blockers["vault balances missing or empty"] += 1
+                    record_blocker(pool_address, "vault balances missing or empty")
                     continue
                 observed_at = min(updated_a, updated_b)
+                pool_state_slot = None
+                if state.dex_id == "raydium-cpmm":
+                    pool_state_updated_at = self._pool_state_updated_at.get(pool_address)
+                    pool_state_slot = self._pool_slots.get(pool_address)
+                    if pool_state_updated_at is None or pool_state_slot is None:
+                        record_blocker(pool_address, "Raydium CP-Swap pool state timestamp or slot missing")
+                        continue
+                    observed_at = min(observed_at, pool_state_updated_at)
             if state.dex_id == "meteora-dlmm":
                 pair_state = self._meteora_pool_raw.get(pool_address)
                 mint_x_data = self._mint_raw_data.get(state.mint_a)
@@ -6665,7 +7667,7 @@ class SolanaDexMarketMonitor:
                 elif not arrays:
                     dlmm_blocker = "Meteora DLMM bin-array snapshots unavailable"
                 if dlmm_blocker is not None:
-                    blockers[dlmm_blocker] += 1
+                    record_blocker(pool_address, dlmm_blocker)
                     continue
                 bitmap_state = self._meteora_bitmap_raw.get(pool_address)
                 bin_extension = bitmap_state[0] if bitmap_state is not None else None
@@ -6717,11 +7719,11 @@ class SolanaDexMarketMonitor:
                 continue
             age = now - observed_at
             if age < pd.Timedelta(0):
-                blockers["account timestamps are in the future"] += 1
+                record_blocker(pool_address, "account timestamps are in the future")
                 continue
             protocol = (
                 DexProtocol.METEORA if (is_damm_v2 or is_dbc) else
-                DexProtocol.RAYDIUM if state.dex_id == "raydium-cpmm" else DexProtocol.PUMPSWAP
+                DexProtocol.RAYDIUM if state.dex_id in {"raydium-cpmm", "raydium-amm-v4"} else DexProtocol.PUMPSWAP
             )
 
             def token_for(mint: str, decimals: int) -> SolanaToken:
@@ -6766,6 +7768,12 @@ class SolanaDexMarketMonitor:
                         else {}
                     ),
                 },
+                fee_rate_numerator=(
+                    state.fee_rate_numerator if state.dex_id == "raydium-cpmm" else None
+                ),
+                fee_rate_denominator=(
+                    1_000_000 if state.dex_id == "raydium-cpmm" else 10_000
+                ),
             )
             quote_state = (
                 MeteoraDammV2CompoundingState(
@@ -6789,8 +7797,19 @@ class SolanaDexMarketMonitor:
                     scheduler_expiration_duration=state.damm_scheduler_expiration_duration,
                     init_sqrt_price_x64=state.damm_init_sqrt_price_x64,
                     current_sqrt_price_x64=state.damm_current_sqrt_price_x64,
+                    liquidity=state.damm_liquidity,
+                    sqrt_min_price_x64=state.damm_sqrt_min_price_x64,
+                    sqrt_max_price_x64=state.damm_sqrt_max_price_x64,
                     current_slot=self._current_slot,
-                ) if is_damm_v2 else ConstantProductState(
+                    collect_fee_mode=state.collect_fee_mode if state.collect_fee_mode is not None else 2,
+                ) if is_damm_v2 else RaydiumCpmmQuoteState(
+                    reserve_a,
+                    reserve_b,
+                    state.fee_rate_numerator,
+                    state.creator_fee_rate_numerator,
+                    state.raydium_cpmm_creator_fee_mode,
+                    bool(state.raydium_cpmm_creator_fee_enabled),
+                ) if state.dex_id == "raydium-cpmm" else ConstantProductState(
                     reserve_a,
                     reserve_b,
                     state.virtual_quote_reserves if state.dex_id == "pumpswap" else 0,
@@ -6819,13 +7838,17 @@ class SolanaDexMarketMonitor:
                 MeteoraDammV2QuoteAdapter() if is_damm_v2 else
                 DynamicBondingCurveQuoteAdapter() if is_dbc else
                 PumpSwapQuoteAdapter() if state.dex_id == "pumpswap" else
+                RaydiumCpmmQuoteAdapter() if state.dex_id == "raydium-cpmm" else
                 ConstantProductQuoteAdapter()
             )
+            quote_slot = min(slot_a, slot_b)
+            if pool_state_slot is not None:
+                quote_slot = min(quote_slot, pool_state_slot)
             markets.append(
                 PoolMarket(
                     metadata,
                     PoolStateSnapshot(
-                        min(slot_a, slot_b),
+                        quote_slot,
                         observed_at,
                         quote_state,
                     ),
@@ -6836,6 +7859,10 @@ class SolanaDexMarketMonitor:
         blockers["selected pools without decoded state"] = max(
             0, len(monitored_addresses) - len(selected_pool_states)
         )
+        for pool_address in monitored_addresses.difference(address for address, _ in selected_pool_states):
+            pool_blockers.setdefault(pool_address, "pool state has not been decoded")
+        self._last_pool_quote_blockers = pool_blockers
+        self._last_pool_quote_ready_addresses = {market.metadata.address for market in markets}
         self._last_route_blockers = dict(blockers)
         return tuple(markets)
 
@@ -6864,12 +7891,23 @@ class SolanaDexMarketMonitor:
             required.add(PUMPSWAP_FEE_CONFIG)
         for address in required:
             role = self._account_roles.get(address, ("required account", ""))[0]
-            if not any(
-                watcher.connection_state == "connected"
-                and address in watcher.accepted_addresses
-                for watcher in self.account_watchers
-            ):
+            watcher = next((
+                candidate
+                for candidate in self.account_watchers
+                if candidate.connection_state == "connected"
+                and address in candidate.accepted_addresses
+            ), None)
+            if watcher is None:
                 return f"{role.replace('_', ' ')} feed disconnected or not acknowledged"
+            # Startup HTTP snapshots seed quiet accounts (especially mints)
+            # before the WebSocket subscription starts. A first notification
+            # is not required when we already have account bytes; subsequent
+            # WebSocket updates keep that snapshot current.
+            if (
+                address not in watcher.notified_addresses
+                and address not in self._account_data_addresses
+            ):
+                return f"{role.replace('_', ' ')} feed awaiting initial account snapshot"
             if address not in self._account_data_addresses and role not in {
                 "tick_array", "dlmm_bin_array", "dlmm_bitmap"
             }:
@@ -6880,41 +7918,201 @@ class SolanaDexMarketMonitor:
                 return f"{role.replace('_', ' ')} account returned empty data"
         return None
 
-    def _refresh_route_opportunities(self) -> None:
-        """Coalesce event bursts into a bounded, latest-state route refresh."""
+    def _route_pool_input_signature(self, pool_address: str) -> tuple[Any, ...]:
+        """Return quote-relevant inputs, excluding notification timestamps."""
+        state = self._pool_states.get(pool_address)
+        if state is None:
+            return (None,)
+        vault_signature = tuple(
+            (vault, self._vault_raw_amounts.get(vault))
+            for vault in (state.vault_a, state.vault_b)
+            if vault is not None
+        )
+        mint_signature = tuple(
+            (
+                mint,
+                self._mint_decimals.get(mint),
+                self._mint_programs.get(mint),
+                self._mint_transfer_fee_configs.get(mint),
+                self._mint_transfer_fee_known.get(mint),
+                self._mint_supplies.get(mint),
+            )
+            for mint in (state.mint_a, state.mint_b)
+        )
+        market_signature = tuple(sorted((
+            (
+                market.pool_fee_bps,
+                market.pool_fee_source,
+                market.price_native,
+                market.base_mint,
+                market.quote_mint,
+            )
+            for market in self._markets_for_pool_snapshot(pool_address)
+        ), key=repr))
+        tick_signature = tuple(sorted(
+            (address, array.start_tick_index, array.ticks)
+            for address in self._tick_array_addresses_by_pool.get(pool_address, ())
+            if (array := self._tick_arrays.get(address)) is not None
+        ))
+        bin_signature = tuple(sorted(
+            (index, array.raw_data)
+            for index in self._meteora_bin_array_indices_by_pool.get(pool_address, ())
+            if (array := self._meteora_bin_arrays.get((pool_address, index))) is not None
+        ))
+        dlmm_pair = self._meteora_pool_raw.get(pool_address)
+        bitmap = self._meteora_bitmap_raw.get(pool_address)
+        activation_signature: tuple[Any, ...] = ()
+        if state.dex_id == "meteora-damm-v2":
+            scheduled = state.damm_base_fee_mode in (0, 1)
+            market_cap_scheduled = state.damm_base_fee_mode in (3, 4)
+            if scheduled or market_cap_scheduled:
+                point = (
+                    self._current_slot if state.damm_activation_type == 0
+                    else int(time.time())
+                )
+                if scheduled and point is not None and state.damm_fee_period_frequency > 0:
+                    period = max(0, min(
+                        state.damm_fee_number_of_periods,
+                        (point - state.damm_activation_point)
+                        // state.damm_fee_period_frequency,
+                    ))
+                    activation_signature = ("fee-period", period)
+                elif market_cap_scheduled and point is not None:
+                    activation_signature = (
+                        "market-cap-window",
+                        point < state.damm_activation_point,
+                        point > state.damm_activation_point + state.damm_scheduler_expiration_duration,
+                    )
+                else:
+                    activation_signature = ("fee-point", point)
+        elif state.dex_id == "meteora-dbc":
+            config = state.dbc_config_state
+            if config is not None and config.fee_mode in (0, 1):
+                point = (
+                    self._pool_slots.get(pool_address, 0)
+                    if config.activation_type == 0
+                    else int(time.time())
+                )
+                period = (
+                    min(config.number_of_periods, max(0, point - state.dbc_activation_point)
+                        // config.period_frequency)
+                    if config.period_frequency > 0 and config.number_of_periods > 0
+                    else 0
+                )
+                activation_signature = ("dbc-fee-period", period)
+        return (
+            state,
+            vault_signature,
+            mint_signature,
+            self._current_epoch if any(
+                self._mint_transfer_fee_configs.get(mint) is not None
+                for mint in (state.mint_a, state.mint_b)
+            ) else None,
+            market_signature,
+            self._pumpswap_fee_components_by_pool.get(pool_address),
+            tick_signature,
+            bin_signature,
+            dlmm_pair[0] if dlmm_pair is not None else None,
+            bitmap[0] if bitmap is not None else None,
+            self._byreal_tick_arrays.get(pool_address, ()),
+            self._liquidity_vaults_by_pool.get(pool_address),
+            activation_signature,
+        )
+
+    def _refresh_route_opportunities(
+        self,
+        pool_addresses: Iterable[str] | None = None,
+        *,
+        fee_rescore: bool = False,
+        force_all: bool = False,
+        topology_changed: bool = False,
+    ) -> None:
+        """Queue affected route work, coalescing repeated pool changes."""
         if not self.route_calculations_enabled:
             self._route_opportunities = []
             return
-        with self._route_schedule_lock:
-            self._route_pending = True
-            if self._route_timer is not None:
-                self._route_timer.cancel()
-            delay = max(
-                self._route_debounce_seconds,
-                self._route_min_interval_seconds - (time.monotonic() - self._route_last_started),
-            )
-            self._route_timer = threading.Timer(delay, self._run_scheduled_route_refresh)
-            self._route_timer.daemon = True
-            self._route_timer.start()
+        addresses = set(pool_addresses or ())
+        if pool_addresses is None and not fee_rescore:
+            force_all = True
+        notify_stale = False
+        with self._state_lock:
+            changed_addresses: set[str] = set()
+            for address in addresses:
+                if not address:
+                    continue
+                signature = self._route_pool_input_signature(address)
+                previous = self._route_input_signatures.get(address)
+                if previous != signature or address not in self._route_input_signatures:
+                    self._route_input_signatures[address] = signature
+                    changed_addresses.add(address)
+            addresses = changed_addresses
+            if not (force_all or topology_changed or fee_rescore or addresses):
+                return
+            with self._route_schedule_lock:
+                if force_all:
+                    self._route_force_all_dirty = True
+                    self._route_dirty_ids.update(self._route_matrix)
+                    self._route_stale_ids.update(self._route_matrix)
+                    notify_stale = bool(self._route_matrix)
+                if topology_changed:
+                    self._route_topology_version += 1
+                    self._route_stale_ids.update(self._route_result_cache)
+                    notify_stale |= bool(self._route_result_cache)
+                for address in addresses:
+                    if not address:
+                        continue
+                    self._route_dirty_pool_addresses.add(address)
+                    self._route_pool_versions[address] += 1
+                    affected = self._route_pool_to_ids.get(address, set())
+                    self._route_dirty_ids.update(affected)
+                    self._route_stale_ids.update(affected)
+                    notify_stale |= bool(affected)
+                self._route_fee_rescore_pending |= fee_rescore
+                if fee_rescore:
+                    self._route_stale_ids.update(self._route_result_cache)
+                    notify_stale |= bool(self._route_result_cache)
+                self.stats.route_stale_count = len(self._route_stale_ids)
+                self._route_pending = True
+                if not self._route_calculating and self._route_timer is None:
+                    self._route_timer = threading.Timer(
+                        self._route_debounce_seconds, self._run_scheduled_route_refresh
+                    )
+                    self._route_timer.daemon = True
+                    self._route_timer.start()
+        if notify_stale and self.event_callback is not None:
+            try:
+                self.event_callback()
+            except Exception:
+                logger.exception("Could not notify dashboard about stale route results")
 
     def _run_scheduled_route_refresh(self) -> None:
         with self._route_schedule_lock:
-            if self._route_calculating or not self._route_pending:
+            self._route_timer = None
+            if not self._route_pending:
+                return
+            if self._route_calculating:
                 return
             self._route_pending = False
             self._route_calculating = True
-            self._route_last_started = time.monotonic()
-            self._route_timer = None
         wait_started = time.perf_counter()
         compute_started: float | None = None
         route_results_changed = False
         try:
             with self._state_lock:
                 compute_started = time.perf_counter()
-                self._refresh_route_opportunities_locked()
-                signature = tuple(
+                snapshot = self._prepare_route_refresh_locked()
+            computed = self._evaluate_route_opportunities(snapshot)
+            with self._state_lock:
+                route_results_changed = self._apply_route_refresh_locked(snapshot, computed)
+                # Capture the published rows while protected, then build the
+                # potentially large notification signature after releasing the
+                # state lock. Route rows are replaced or updated under this lock.
+                signature_rows = tuple(self._route_opportunities)
+                signature_stale_ids = set(self._route_stale_ids)
+            signature = tuple(
                     (
                         row.get("route_id"),
+                        row.get("route_id") in signature_stale_ids,
                         row.get("all_in_available"),
                         row.get("all_in_unavailable_reason"),
                         row.get("best_size_raw"),
@@ -6932,10 +8130,17 @@ class SolanaDexMarketMonitor:
                             for quote in row.get("sample_quotes", ())
                         ),
                     )
-                    for row in self._route_opportunities
+                    for row in signature_rows
                 )
-                route_results_changed = signature != self._last_notified_route_signature
+            with self._state_lock:
+                route_results_changed |= signature != self._last_notified_route_signature
                 self._last_notified_route_signature = signature
+        except Exception:
+            logger.exception("Route refresh failed; scheduling a full route retry")
+            with self._state_lock:
+                with self._route_schedule_lock:
+                    self._route_force_all_dirty = True
+                    self._route_pending = True
         finally:
             finished = time.perf_counter()
             lock_wait_started_at = compute_started or finished
@@ -6960,16 +8165,26 @@ class SolanaDexMarketMonitor:
                 self._record_stage("route_recompute", compute_started)
             with self._route_schedule_lock:
                 self._route_calculating = False
-                if self._route_pending:
+                if self._route_pending and self._route_timer is None:
                     self._route_timer = threading.Timer(
-                        max(self._route_debounce_seconds, self._route_min_interval_seconds - (time.monotonic() - self._route_last_started)),
+                        self._route_debounce_seconds,
                         self._run_scheduled_route_refresh,
                     )
                     self._route_timer.daemon = True
                     self._route_timer.start()
         if route_results_changed and self.event_callback is not None:
             try:
-                self.event_callback()
+                route_updates = []
+                with self._state_lock:
+                    for route_id, row in computed.items():
+                        if route_id not in self._route_result_cache or route_id in self._route_stale_ids:
+                            continue
+                        route_updates.append({
+                            key: value for key, value in row.items()
+                            if not key.startswith("_")
+                        })
+                if route_updates:
+                    self.event_callback({"type": "route_estimates", "routes": route_updates})
             except Exception:
                 logger.exception("Could not notify dashboard after route results changed")
 
@@ -6977,8 +8192,31 @@ class SolanaDexMarketMonitor:
         self, route_id: str, compute_units: int
     ) -> tuple[NetworkFeeEstimate | None, str | None]:
         now_monotonic = time.monotonic()
+        if self._network_fee_estimator_async:
+            with self._network_fee_cache_lock:
+                cached = self._network_fee_cache.get(compute_units)
+                if cached is not None and now_monotonic - cached[0] <= self._network_fee_cache_seconds:
+                    return cached[1], cached[2]
+                if compute_units not in self._network_fee_futures:
+                    assert self._network_fee_executor is not None
+                    future = self._network_fee_executor.submit(
+                        self._fetch_network_fee, compute_units
+                    )
+                    self._network_fee_futures[compute_units] = future
+                    future.add_done_callback(
+                        lambda completed, units=compute_units:
+                            self._network_fee_lookup_finished(units, completed)
+                    )
+                # Keep using the last successful estimate while a refresh runs.
+                # On startup, the route becomes all-in-ready after the first result.
+                if cached is not None and cached[1] is not None:
+                    return cached[1], None
+                if cached is not None and cached[2]:
+                    return None, cached[2]
+                return None, "network fee estimate is loading"
+
         cached = self._network_fee_cache.get(compute_units)
-        if cached is not None and now_monotonic - cached[0] <= 15.0:
+        if cached is not None and now_monotonic - cached[0] <= self._network_fee_cache_seconds:
             return cached[1], cached[2]
         if self._network_fee_estimator is not None:
             try:
@@ -6991,13 +8229,45 @@ class SolanaDexMarketMonitor:
         self._network_fee_cache[compute_units] = (now_monotonic, estimate, error)
         return estimate, error
 
+    def _fetch_network_fee(
+        self, compute_units: int
+    ) -> tuple[NetworkFeeEstimate | None, str | None]:
+        started = time.perf_counter()
+        try:
+            if self._network_fee_estimator is None:
+                return None, "network fee RPC integration is disabled"
+            estimate = self._network_fee_estimator(compute_units)
+            error = None if estimate is not None else "network fee estimator returned no result"
+            return estimate, error
+        except Exception as exc:
+            return None, str(exc)
+        finally:
+            self._record_stage("network_fee_rpc", started)
+
+    def _network_fee_lookup_finished(
+        self,
+        compute_units: int,
+        future: Future[tuple[NetworkFeeEstimate | None, str | None]],
+    ) -> None:
+        try:
+            estimate, error = future.result()
+        except Exception as exc:
+            estimate, error = None, str(exc)
+        with self._network_fee_cache_lock:
+            self._network_fee_cache[compute_units] = (
+                time.monotonic(), estimate, error
+            )
+            self._network_fee_futures.pop(compute_units, None)
+        if not self.stop_event.is_set():
+            self._refresh_route_opportunities(fee_rescore=True)
+
     def _estimate_network_fee(self, compute_units: int) -> NetworkFeeEstimate:
         """Estimate one-signature base and priority fees using free Solana RPC."""
         if self.onchain_discovery is None:
             raise DexMarketDataError("Solana HTTP RPC is unavailable for fee estimation")
         now_monotonic = time.monotonic()
         cached = self._recent_priority_fee_cache
-        if cached is None or now_monotonic - cached[0] > 15.0:
+        if cached is None or now_monotonic - cached[0] > self._network_fee_cache_seconds:
             samples = sorted(self.onchain_discovery.recent_prioritization_fees())
             # Use a conservative recent sample while avoiding a paid fee API.
             # A zero result means recent transactions needed no priority fee.
@@ -7024,10 +8294,8 @@ class SolanaDexMarketMonitor:
             source="public Solana RPC, recent fees (75th percentile)",
         )
 
-    def _mint_price_in_sol(self, mint: str) -> float | None:
-        """Find a live pool-price path from a mint into wrapped SOL."""
-        if mint == WRAPPED_SOL_MINT:
-            return 1.0
+    def _live_mint_price_graph(self) -> dict[str, list[tuple[str, float]]]:
+        """Build the live selected-pool price graph once for a route refresh."""
         selected = self._listener_selected_pool_addresses
         prices: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for market in self._market_values_snapshot():
@@ -7042,22 +8310,43 @@ class SolanaDexMarketMonitor:
                 continue
             prices[market.base_mint].append((market.quote_mint, float(price)))
             prices[market.quote_mint].append((market.base_mint, 1.0 / float(price)))
+        return prices
 
-        queue: list[tuple[str, float, int]] = [(mint, 1.0, 0)]
-        visited = {mint}
+    @staticmethod
+    def _mint_price_in_sol_from_graph(
+        mint: str, prices: Mapping[str, list[tuple[str, float]]]
+    ) -> float | None:
+        """Use the median of all shortest live price paths into wrapped SOL."""
+        if mint == WRAPPED_SOL_MINT:
+            return 1.0
+        queue = deque([(mint, 1.0, frozenset({mint}))])
+        shortest_sol_hops: int | None = None
+        candidates: list[float] = []
         while queue:
-            current, current_to_sol, hops = queue.pop(0)
-            if hops >= 8:
+            current, current_to_sol, path = queue.popleft()
+            hops = len(path) - 1
+            if hops >= 8 or (shortest_sol_hops is not None and hops >= shortest_sol_hops):
                 continue
             for next_mint, current_to_next in prices.get(current, ()):
-                if next_mint in visited:
+                if next_mint in path:
                     continue
                 next_to_sol = current_to_sol * current_to_next
+                next_hops = hops + 1
                 if next_mint == WRAPPED_SOL_MINT:
-                    return next_to_sol
-                visited.add(next_mint)
-                queue.append((next_mint, next_to_sol, hops + 1))
-        return None
+                    if shortest_sol_hops is None:
+                        shortest_sol_hops = next_hops
+                    if next_hops == shortest_sol_hops and math.isfinite(next_to_sol) and next_to_sol > 0:
+                        candidates.append(next_to_sol)
+                    continue
+                if shortest_sol_hops is None or next_hops < shortest_sol_hops:
+                    queue.append((next_mint, next_to_sol, path | {next_mint}))
+        if not candidates:
+            return None
+        candidates.sort()
+        middle = len(candidates) // 2
+        if len(candidates) % 2:
+            return candidates[middle]
+        return (candidates[middle - 1] + candidates[middle]) / 2
 
     @staticmethod
     def _serialize_route_quote(
@@ -7073,6 +8362,8 @@ class SolanaDexMarketMonitor:
             decimals_out = market.metadata.token(leg.token_out).decimals
             pool_fee_mint = leg.pool_fee_mint or leg.token_in
             pool_fee_decimals = market.metadata.token(pool_fee_mint).decimals
+            creator_fee_mint = leg.creator_fee_mint or leg.token_in
+            creator_fee_decimals = market.metadata.token(creator_fee_mint).decimals
             age = max(0.0, (now - market.state.observed_at).total_seconds())
             max_age = max(max_age, age)
             legs.append(
@@ -7089,6 +8380,9 @@ class SolanaDexMarketMonitor:
                     "pool_fee_raw": leg.pool_fee_amount,
                     "pool_protocol_fee_raw": leg.protocol_fee_amount,
                     "pool_protocol_fee": leg.protocol_fee_amount / 10**pool_fee_decimals,
+                    "pool_creator_fee_raw": leg.creator_fee_amount,
+                    "pool_creator_fee": leg.creator_fee_amount / 10**creator_fee_decimals,
+                    "pool_creator_fee_mint": creator_fee_mint,
                     "pool_fee": leg.pool_fee_amount / 10**pool_fee_decimals,
                     "pool_fee_mint": pool_fee_mint,
                     "pool_fee_bps": leg.pool_fee_bps,
@@ -7115,7 +8409,8 @@ class SolanaDexMarketMonitor:
             )
         return legs, max_age
 
-    def _refresh_route_opportunities_locked(self) -> None:
+    def _prepare_route_refresh_locked(self) -> _RouteRefreshSnapshot:
+        """Snapshot executable pool state and prepare only dirty route work."""
         readiness_started = time.perf_counter()
         now = _utc_now()
         registry = DexPoolRegistry()
@@ -7136,30 +8431,126 @@ class SolanaDexMarketMonitor:
         if self.route_base_mints is not None:
             eligible_mints = [mint for mint in eligible_mints if mint in self.route_base_mints]
         self.stats.route_quote_ready_mint_count_last = len(eligible_mints)
+        listener_routes = self._listener_graph_plan()[1]
+        listener_route_keys = tuple(sorted(tuple(sorted(route)) for route in listener_routes))
+        matrix_rebuilt = False
         self._record_stage("route_quote_readiness", readiness_started)
-        if not eligible_mints:
-            self._route_opportunities = []
-            self.stats.route_calculation_count_last = 0
-            self.stats.route_opportunity_count_last = 0
-            return
-        cycle_search_started = time.perf_counter()
-        try:
-            routes = [
-                route
-                for mint in eligible_mints
-                for route in find_cycles(
-                    registry, mint, max_hops=self.route_graph_max_depth
+        graph_signature = (
+            tuple(sorted(
+                (
+                    market.metadata.address,
+                    market.metadata.token_a.mint,
+                    market.metadata.token_b.mint,
+                    market.metadata.protocol.value,
+                    market.metadata.kind.value,
                 )
-            ]
-        except ValueError:
+                for market in registry.markets()
+            )),
+            tuple(sorted(self.route_base_mints)) if self.route_base_mints is not None else None,
+            self.route_graph_max_depth,
+            listener_route_keys,
+        )
+        if graph_signature != self._route_matrix_signature:
+            matrix_rebuilt = True
+            cycle_search_started = time.perf_counter()
+            routes: dict[str, Any] = {}
+            market_by_pool = {
+                market.metadata.address: market for market in registry.markets()
+            }
+            for pool_set in listener_routes:
+                if len(pool_set) < 2 or any(pool not in market_by_pool for pool in pool_set):
+                    continue
+                pool_set_members = frozenset(pool_set)
+                for start_mint in eligible_mints:
+                    def order_route(
+                        current_mint: str,
+                        remaining: frozenset[str],
+                        path: tuple[str, ...],
+                    ) -> None:
+                        if not remaining:
+                            if current_mint == start_mint:
+                                route_id = f"{start_mint}:" + ">".join(path)
+                                routes[route_id] = SwapRoute(start_mint, start_mint, path)
+                            return
+                        for pool_address in sorted(remaining):
+                            market = market_by_pool[pool_address]
+                            if current_mint not in market.metadata.mints:
+                                continue
+                            next_mint = market.metadata.other_token(current_mint).mint
+                            pools_after = remaining - {pool_address}
+                            # The selected base mint closes a route; it cannot
+                            # be used as a transitional mint before all pools
+                            # in this route have been consumed.
+                            if next_mint == start_mint and pools_after:
+                                continue
+                            order_route(
+                                next_mint,
+                                pools_after,
+                                (*path, pool_address),
+                            )
+
+                    order_route(start_mint, pool_set_members, ())
             self._record_stage("route_cycle_search", cycle_search_started)
-            self._route_opportunities = []
-            self.stats.route_calculation_count_last = 0
-            self.stats.route_opportunity_count_last = 0
-            return
-        self._record_stage("route_cycle_search", cycle_search_started)
-        self.stats.route_calculation_count_last = len(routes)
-        self.stats.route_calculation_count_total += len(routes)
+            self._route_matrix = routes
+            self._route_pool_to_ids = defaultdict(set)
+            for route_id, route in routes.items():
+                for pool_address in route.pool_addresses:
+                    self._route_pool_to_ids[pool_address].add(route_id)
+            removed_ids = set(self._route_result_cache) - set(routes)
+            for route_id in removed_ids:
+                self._route_result_cache.pop(route_id, None)
+                self._route_stale_ids.discard(route_id)
+                self._route_dirty_ids.discard(route_id)
+            self._route_dirty_ids.update(set(routes) - set(self._route_result_cache))
+            self._route_matrix_signature = graph_signature
+            self.stats.route_matrix_rebuild_count += 1
+        self.stats.route_calculation_count_last = len(self._route_matrix)
+
+        with self._route_schedule_lock:
+            force_all = self._route_force_all_dirty
+            dirty_pools = set(self._route_dirty_pool_addresses)
+            dirty_ids = set(self._route_dirty_ids)
+            fee_rescore = self._route_fee_rescore_pending
+            versions = dict(self._route_pool_versions)
+            topology_version = self._route_topology_version
+            self._route_force_all_dirty = False
+            self._route_dirty_pool_addresses.clear()
+            self._route_dirty_ids.clear()
+            self._route_fee_rescore_pending = False
+        for pool_address in dirty_pools:
+            dirty_ids.update(self._route_pool_to_ids.get(pool_address, ()))
+        if force_all:
+            dirty_ids.update(self._route_matrix)
+        dirty_ids.intersection_update(self._route_matrix)
+        if fee_rescore:
+            self._route_stale_ids.update(self._route_result_cache)
+        self._route_stale_ids.update(dirty_ids)
+        if matrix_rebuilt:
+            self._route_stale_ids.difference_update(
+                (set(self._route_result_cache) & set(self._route_matrix)) - dirty_ids
+            )
+        self.stats.route_dirty_count_last = len(dirty_ids)
+        self.stats.route_stale_count = len(self._route_stale_ids)
+        routes_to_evaluate = tuple(
+            (route_id, self._route_matrix[route_id])
+            for route_id in sorted(dirty_ids)
+        )
+        return _RouteRefreshSnapshot(
+            registry,
+            routes_to_evaluate,
+            versions,
+            topology_version,
+            fee_rescore,
+            matrix_rebuilt,
+        )
+
+    def _evaluate_route_opportunities(
+        self, snapshot: _RouteRefreshSnapshot
+    ) -> dict[str, dict[str, Any]]:
+        """Evaluate dirty routes against an immutable registry snapshot."""
+        registry = snapshot.registry
+        routes = snapshot.routes
+        now = _utc_now()
         evaluation_started = time.perf_counter()
         evaluator = RouteEvaluator(
             registry,
@@ -7168,9 +8559,30 @@ class SolanaDexMarketMonitor:
             max_state_age=pd.Timedelta(days=3650),
             max_slot_skew=None,
         )
-        opportunities: list[dict[str, Any]] = []
+        opportunities: dict[str, dict[str, Any]] = {}
+        mint_price_graph = self._live_mint_price_graph()
+        mint_price_cache: dict[str, float | None] = {}
+
+        def start_mint_price_in_sol(mint: str) -> float | None:
+            if mint not in mint_price_cache:
+                mint_price_cache[mint] = self._mint_price_in_sol_from_graph(
+                    mint, mint_price_graph
+                )
+            return mint_price_cache[mint]
+
         dlmm_depth_cache: dict[tuple[str, str], tuple[int, str | None]] = {}
-        for route in routes:
+        for route_id, route in routes:
+            route_started = time.perf_counter()
+            route_cpu_started = time.thread_time()
+            route_quote_calls_before = evaluator.quote_call_count
+            route_leg_cache_hits_before = evaluator.quote_leg_cache_hits
+            route_leg_cache_misses_before = evaluator.quote_leg_cache_misses
+            route_adapter_ms_before = {
+                address: evaluator.quote_adapter_ms.get(address, 0.0)
+                for address in route.pool_addresses
+            }
+            quote_depth_ms = network_fee_ms = sample_quote_ms = optimizer_ms = 0.0
+            networked_sample_quote_ms = 0.0
             start_market = registry.markets_for_mint(route.start_mint)[0]
             decimals = (
                 start_market.metadata.token_a.decimals
@@ -7178,7 +8590,99 @@ class SolanaDexMarketMonitor:
                 else start_market.metadata.token_b.decimals
             )
             unit = 10**decimals
-            sample_inputs = tuple(max(1, amount * unit // 1_000_000) for amount in USDC_INPUT_AMOUNTS)
+            sample_inputs = tuple(
+                max(1, amount * unit // 1_000_000)
+                for amount in ROUTE_SAMPLE_INPUT_MICRO_UNITS
+            )
+            marginal_product = 1.0
+            marginal_rates: list[float] = []
+            marginal_mint = route.start_mint
+            for pool_address in route.pool_addresses:
+                marginal_rate = evaluator.marginal_exchange_rate(
+                    pool_address, marginal_mint, now=now
+                )
+                if marginal_rate is None:
+                    marginal_product = math.nan
+                    break
+                marginal_rates.append(marginal_rate)
+                marginal_product *= marginal_rate
+                marginal_mint = registry.get(pool_address).metadata.other_token(
+                    marginal_mint
+                ).mint
+            skip_reason: str | None = None
+            max_possible_profit_raw: float | None = None
+            cached_network_cost_raw: int | None = None
+            if math.isfinite(marginal_product) and marginal_product <= 1.0:
+                skip_reason = (
+                    "marginal pool exchange-rate product "
+                    f"{marginal_product:.12g} is ≤ 1"
+                )
+            elif math.isfinite(marginal_product):
+                compute_units = 50_000 + 120_000 * len(route.pool_addresses)
+                with self._network_fee_cache_lock:
+                    cached_fee = self._network_fee_cache.get(compute_units)
+                if (
+                    cached_fee is not None
+                    and time.monotonic() - cached_fee[0] <= self._network_fee_cache_seconds
+                    and cached_fee[1] is not None
+                ):
+                    route_start_mint_price_in_sol = start_mint_price_in_sol(route.start_mint)
+                    if route_start_mint_price_in_sol is not None and route_start_mint_price_in_sol > 0:
+                        network_fee_sol = cached_fee[1].lamports / 1_000_000_000
+                        cached_network_cost_raw = math.ceil(
+                            network_fee_sol / route_start_mint_price_in_sol * unit
+                        )
+                        max_possible_profit_raw = max(sample_inputs) * (
+                            marginal_product - 1.0
+                        )
+                        if max_possible_profit_raw <= cached_network_cost_raw:
+                            skip_reason = (
+                                "maximum marginal profit does not cover the cached "
+                                "network transaction cost"
+                            )
+            if skip_reason is not None:
+                opportunities[route_id] = {
+                    "route_id": route_id,
+                    "pool_addresses": list(route.pool_addresses),
+                    "start_mint": route.start_mint,
+                    "end_mint": route.end_mint,
+                    "all_in_available": False,
+                    "all_in_unavailable_reason": f"{skip_reason}; quote search skipped",
+                    "quote_search_skipped": True,
+                    "marginally_unprofitable": marginal_product <= 1.0,
+                    "marginal_rate_product": marginal_product,
+                    "marginal_rates": marginal_rates,
+                    "maximum_marginal_profit_raw": max_possible_profit_raw,
+                    "cached_network_cost_raw": cached_network_cost_raw,
+                    "sample_quotes": [],
+                    "maximum_input_raw": 0,
+                    "maximum_input": 0.0,
+                    "best_size_raw": None,
+                    "best_size": None,
+                    "amount_in_raw": None,
+                    "amount_out_raw": None,
+                    "profit_raw": None,
+                    "amount_in": None,
+                    "amount_out": None,
+                    "profit": None,
+                    "profit_mint": route.start_mint,
+                    "profit_decimals": decimals,
+                    "return_bps": None,
+                    "total_price_impact_bps": None,
+                    "freshness_seconds": 0.0,
+                    "legs": [],
+                    "network_fee_sol": None,
+                    "net_profit_sol": None,
+                    "network_costs_excluded": True,
+                    "_gross_candidate_quotes": (),
+                    "_start_mint_price_in_sol": None,
+                    "_pool_versions": {
+                        address: snapshot.pool_versions.get(address, 0)
+                        for address in route.pool_addresses
+                    },
+                    "_computed_monotonic": time.monotonic(),
+                }
+                continue
             depth_error: str | None = None
             first_market = registry.get(route.pool_addresses[0])
             first_state = first_market.state.state
@@ -7204,6 +8708,12 @@ class SolanaDexMarketMonitor:
                     if route.start_mint == first_market.metadata.token_a.mint
                     else first_state.maximum_quote_input
                 )
+            elif isinstance(first_state, RaydiumCpmmQuoteState):
+                maximum_input = (
+                    first_state.reserve_a
+                    if route.start_mint == first_market.metadata.token_a.mint
+                    else first_state.reserve_b
+                )
             elif isinstance(first_state, ConstantProductState):
                 if route.start_mint == first_market.metadata.token_a.mint:
                     maximum_input = first_state.reserve_a
@@ -7225,10 +8735,8 @@ class SolanaDexMarketMonitor:
                     dlmm_depth_cache[depth_key] = cached_depth
                 maximum_input, depth_error = cached_depth
             elif isinstance(first_state, MeteoraDammV2CompoundingState):
-                maximum_input = (
-                    first_state.reserve_a
-                    if route.start_mint == first_market.metadata.token_a.mint
-                    else first_state.reserve_b
+                maximum_input = first_market.adapter.maximum_input(
+                    first_market.metadata, first_market.state, route.start_mint
                 )
             elif isinstance(first_state, ConcentratedLiquidityState):
                 maximum_input = first_market.adapter.maximum_input(
@@ -7237,13 +8745,22 @@ class SolanaDexMarketMonitor:
             else:
                 continue
             if maximum_input <= 0 and not isinstance(first_state, MeteoraSdkQuoteState):
-                continue
+                # Keep an unavailable row for this route. Omitting it would
+                # leave an older cached result marked stale forever after a
+                # pool update shrinks its quoteable depth to zero.
+                maximum_input = 0
             first_pool_maximum_input = maximum_input
+            # We only quote and optimize up to the largest configured trade
+            # sample. Searching the route's full reserve depth here wastes
+            # route quotes on sizes the optimizer will never consider.
+            route_trade_maximum_input = max(sample_inputs)
+            quote_depth_started = time.perf_counter()
+            depth_quote_calls_before = evaluator.quote_call_count
             maximum_input = maximum_quoteable_input(
                 evaluator,
                 route,
                 minimum_input=1,
-                maximum_input=first_pool_maximum_input,
+                maximum_input=min(first_pool_maximum_input, route_trade_maximum_input),
                 sample_inputs=sample_inputs,
                 now=now,
             )
@@ -7252,17 +8769,19 @@ class SolanaDexMarketMonitor:
                     evaluator.quote(route, min(sample_inputs), now=now)
                 except (KeyError, ValueError) as exc:
                     depth_error = str(exc)
+            quote_depth_ms = (time.perf_counter() - quote_depth_started) * 1000.0
+            depth_quote_calls = evaluator.quote_call_count - depth_quote_calls_before
             route_depth_error = (
                 None
                 if maximum_input >= min(sample_inputs)
                 else depth_error or "no quoteable input within the complete route's current depth"
             )
-            route_id = f"{route.start_mint}:" + ">".join(route.pool_addresses)
+            network_fee_started = time.perf_counter()
             route_network_fee = self._network_fee_for_route(
                 route_id, 50_000 + 120_000 * len(route.pool_addresses)
             )
             network_estimate, network_error = route_network_fee
-            start_mint_price_in_sol = self._mint_price_in_sol(route.start_mint)
+            route_start_mint_price_in_sol = start_mint_price_in_sol(route.start_mint)
             network_fee_sol = (
                 network_estimate.lamports / 1_000_000_000
                 if network_estimate is not None
@@ -7272,16 +8791,18 @@ class SolanaDexMarketMonitor:
             if (
                 network_estimate is not None
                 and network_fee_sol is not None
-                and start_mint_price_in_sol is not None
-                and start_mint_price_in_sol > 0
+                and route_start_mint_price_in_sol is not None
+                and route_start_mint_price_in_sol > 0
             ):
                 network_cost_raw = math.ceil(
-                    network_fee_sol / start_mint_price_in_sol * unit
+                    network_fee_sol / route_start_mint_price_in_sol * unit
                 )
             if network_estimate is not None and network_cost_raw is None:
                 network_error = "starting asset cannot be priced in SOL from live pools"
+            network_fee_ms = (time.perf_counter() - network_fee_started) * 1000.0
             sample_rows: list[dict[str, Any]] = []
             quote_failure_reason = depth_error
+            sample_quote_started = time.perf_counter()
             for amount_in in sample_inputs:
                 if amount_in > maximum_input:
                     sample_rows.append(
@@ -7313,68 +8834,57 @@ class SolanaDexMarketMonitor:
                         "amount_in_raw": amount_in,
                         "available": True,
                         "amount_out_before_network": quote.amount_out / unit,
+                        "amount_out_before_network_raw": quote.amount_out,
                         "profit_before_network": quote.net_profit / unit,
                         "return_before_network_bps": quote.net_return_bps,
                         "total_price_impact_bps": quote.total_price_impact_bps,
                         "legs": self._serialize_route_quote(quote, registry, now)[0],
                     }
                 )
+            sample_quote_ms = (time.perf_counter() - sample_quote_started) * 1000.0
 
             optimized = None
             all_in_reason = network_error or quote_failure_reason or route_depth_error
-            if (
-                network_cost_raw is not None
-                and maximum_input >= min(sample_inputs)
-            ):
+            optimizer_started = time.perf_counter()
+            optimization_minimum_input = max(1, min(sample_inputs) // 10)
+            if maximum_input >= optimization_minimum_input:
                 fee_boundaries = [tier.minimum_input for tier in first_market.metadata.fee_tiers]
+                # Route sizing targets the configured dashboard trade samples,
+                # not the pool's full reserve depth. This avoids spending quote
+                # work optimizing sizes far beyond the small trades we use.
+                optimization_maximum_input = min(maximum_input, max(sample_inputs))
                 try:
                     optimized = optimize_route(
                         evaluator,
                         route,
-                        minimum_input=min(sample_inputs),
-                        maximum_input=maximum_input,
+                        minimum_input=optimization_minimum_input,
+                        maximum_input=optimization_maximum_input,
                         sample_inputs=sample_inputs,
                         fee_tier_boundaries=fee_boundaries,
-                        costs=RouteCostModel(network_fee=network_cost_raw),
+                        costs=RouteCostModel(),
                         now=now,
                     )
                     if optimized.best_quote is None:
                         all_in_reason = quote_failure_reason or optimized.unavailable_reason
                 except (ValueError, KeyError) as exc:
                     all_in_reason = str(exc)
-            if network_cost_raw is not None:
-                for sample_row in sample_rows:
-                    amount_raw = sample_row["amount_in_raw"]
-                    if not sample_row["available"]:
-                        continue
-                    try:
-                        quote = evaluator.quote(
-                            route,
-                            amount_raw,
-                            now=now,
-                            costs=RouteCostModel(network_fee=network_cost_raw),
-                        )
-                    except (KeyError, ValueError) as exc:
-                        sample_row["available"] = False
-                        sample_row["reason"] = str(exc)
-                        continue
-                    sample_row["estimated_net_profit"] = quote.net_profit / unit
-                    sample_row["estimated_net_profit_sol"] = (
-                        quote.net_profit / unit * start_mint_price_in_sol
-                        if start_mint_price_in_sol is not None
-                        else None
-                    )
-                    sample_row["estimated_net_return_bps"] = quote.net_return_bps
-                    sample_row["network_fee_sol"] = network_fee_sol
-                    sample_row["legs"] = self._serialize_route_quote(quote, registry, now)[0]
-
+            optimizer_ms = (time.perf_counter() - optimizer_started) * 1000.0
             best_quote = optimized.best_quote if optimized is not None else None
-            if best_quote is not None:
-                all_in_reason = None
             best_legs: list[dict[str, Any]] = []
             max_age = 0.0
             if best_quote is not None:
                 best_legs, max_age = self._serialize_route_quote(best_quote, registry, now)
+                logger.debug(
+                    "Route quote estimate found: route=%s pools=%s input=%s output=%s "
+                    "profit=%s return_bps=%.2f all_in=%s",
+                    route_id,
+                    ",".join(route.pool_addresses),
+                    best_quote.amount_in / unit,
+                    best_quote.amount_out / unit,
+                    best_quote.gross_profit / unit,
+                    best_quote.net_return_bps,
+                    network_cost_raw is not None and network_estimate is not None,
+                )
             quote_age = max(
                 (
                     (now - registry.get(address).state.observed_at).total_seconds()
@@ -7384,7 +8894,7 @@ class SolanaDexMarketMonitor:
             )
             best_input_raw = best_quote.amount_in if best_quote is not None else None
             best_output_raw = best_quote.amount_out if best_quote is not None else None
-            best_profit_raw = best_quote.net_profit if best_quote is not None else None
+            best_profit_raw = best_quote.gross_profit if best_quote is not None else None
             network_base_fee = network_estimate.base_fee_lamports if network_estimate else None
             network_priority_fee = (
                 network_estimate.priority_fee_lamports if network_estimate else None
@@ -7392,13 +8902,65 @@ class SolanaDexMarketMonitor:
             network_observed_at = (
                 network_estimate.observed_at.isoformat() if network_estimate else None
             )
-            opportunities.append(
-                {
+            route_total_ms = (time.perf_counter() - route_started) * 1000.0
+            timed_phase_ms = (
+                quote_depth_ms
+                + network_fee_ms
+                + sample_quote_ms
+                + optimizer_ms
+            )
+            with self._route_evaluation_samples_lock:
+                self._route_evaluation_samples.append(
+                    {
+                        "at": time.monotonic(),
+                        "route_id": route_id,
+                        "start_mint": route.start_mint,
+                        "pool_addresses": list(route.pool_addresses),
+                        "pool_protocols": [
+                            registry.get(address).metadata.protocol.value
+                            for address in route.pool_addresses
+                        ],
+                        "hop_count": len(route.pool_addresses),
+                        "total_ms": route_total_ms,
+                        "cpu_ms": (time.thread_time() - route_cpu_started) * 1000.0,
+                        "quote_depth_ms": quote_depth_ms,
+                        "network_fee_ms": network_fee_ms,
+                        "sample_quote_ms": sample_quote_ms,
+                        "optimizer_ms": optimizer_ms,
+                        "networked_sample_quote_ms": 0.0,
+                        "other_ms": max(0.0, route_total_ms - timed_phase_ms),
+                        "quote_calls": evaluator.quote_call_count - route_quote_calls_before,
+                        "depth_quote_calls": depth_quote_calls,
+                        "leg_quote_cache_hits": (
+                            evaluator.quote_leg_cache_hits - route_leg_cache_hits_before
+                        ),
+                        "leg_quote_cache_misses": (
+                            evaluator.quote_leg_cache_misses - route_leg_cache_misses_before
+                        ),
+                        "optimizer_method": optimized.method if optimized is not None else "skipped",
+                        "optimizer_fallback_reason": (
+                            optimized.fallback_reason if optimized is not None else None
+                        ),
+                        "pool_adapter_timings": [
+                            {
+                                "pool_address": address,
+                                "adapter": type(registry.get(address).adapter).__name__,
+                                "ms": max(
+                                    0.0,
+                                    evaluator.quote_adapter_ms.get(address, 0.0)
+                                    - route_adapter_ms_before.get(address, 0.0),
+                                ),
+                            }
+                            for address in route.pool_addresses
+                        ],
+                    }
+                )
+            opportunities[route_id] = {
                     "route_id": route_id,
                     "pool_addresses": list(route.pool_addresses),
                     "start_mint": route.start_mint,
                     "end_mint": route.end_mint,
-                    "all_in_available": best_quote is not None,
+                    "all_in_available": False,
                     "all_in_unavailable_reason": all_in_reason,
                     "sample_quotes": sample_rows,
                     "maximum_input_raw": maximum_input,
@@ -7424,8 +8986,8 @@ class SolanaDexMarketMonitor:
                     "network_fee_usd": network_estimate.usd if network_estimate else None,
                     "network_fee_sol": network_fee_sol,
                     "net_profit_sol": (
-                        best_quote.net_profit / unit * start_mint_price_in_sol
-                        if best_quote is not None and start_mint_price_in_sol is not None
+                        best_quote.net_profit / unit * route_start_mint_price_in_sol
+                        if best_quote is not None and route_start_mint_price_in_sol is not None
                         else None
                     ),
                     "network_fee_lamports": (
@@ -7436,10 +8998,231 @@ class SolanaDexMarketMonitor:
                     "network_fee_source": network_estimate.source if network_estimate else None,
                     "network_fee_observed_at": network_observed_at,
                     "network_costs_excluded": network_cost_raw is None,
+                    "_gross_candidate_quotes": (
+                        optimized.candidate_quotes if optimized is not None else ()
+                    ),
+                    "_start_mint_price_in_sol": route_start_mint_price_in_sol,
+                    "_pool_versions": {
+                        pool_address: snapshot.pool_versions.get(pool_address, 0)
+                        for pool_address in route.pool_addresses
+                    },
                     "_computed_monotonic": time.monotonic(),
-                }
+            }
+        self._record_stage("route_opportunity_evaluation", evaluation_started)
+        estimate_count = sum(
+            row.get("amount_in_raw") is not None for row in opportunities.values()
+        )
+        logger.debug(
+            "Route evaluation complete: evaluated=%d with_quote_estimate=%d",
+            len(opportunities),
+            estimate_count,
+        )
+        return opportunities
+
+    def _apply_route_fee_score(
+        self,
+        row: dict[str, Any],
+        registry: DexPoolRegistry,
+        now: pd.Timestamp,
+        estimate: NetworkFeeEstimate | None,
+        error: str | None,
+    ) -> None:
+        """Re-score cached gross quotes with a fixed network fee, no pool calls."""
+        route: Any = self._route_matrix.get(row["route_id"])
+        candidates = row.get("_gross_candidate_quotes", ())
+        if row.get("quote_search_skipped"):
+            return
+
+        def unavailable(reason: str) -> None:
+            row.update({
+                "all_in_available": False,
+                "all_in_unavailable_reason": reason,
+                "best_size_raw": None,
+                "best_size": None,
+                "amount_in_raw": None,
+                "amount_out_raw": None,
+                "profit_raw": None,
+                "amount_in": None,
+                "amount_out": None,
+                "profit": None,
+                "return_bps": None,
+                "net_profit_sol": None,
+                "network_costs_excluded": True,
+            })
+            for sample in row["sample_quotes"]:
+                sample.pop("estimated_net_profit", None)
+                sample.pop("estimated_net_profit_sol", None)
+                sample.pop("estimated_net_return_bps", None)
+                sample.pop("network_fee_sol", None)
+
+        if route is None or estimate is None or not candidates:
+            unavailable(
+                error
+                or row.get("all_in_unavailable_reason")
+                or "route has no quoteable size"
             )
-        opportunities.sort(
+            row["network_fee_usd"] = estimate.usd if estimate else None
+            row["network_fee_sol"] = estimate.lamports / 1_000_000_000 if estimate else None
+            row["network_fee_lamports"] = estimate.lamports if estimate else None
+            row["network_base_fee_lamports"] = estimate.base_fee_lamports if estimate else None
+            row["network_priority_fee_lamports"] = estimate.priority_fee_lamports if estimate else None
+            row["network_fee_source"] = estimate.source if estimate else None
+            row["network_fee_observed_at"] = estimate.observed_at.isoformat() if estimate else None
+            return
+        unit = 10 ** int(row["profit_decimals"])
+        start_mint_price_in_sol = row.get("_start_mint_price_in_sol")
+        if start_mint_price_in_sol is None or start_mint_price_in_sol <= 0:
+            unavailable("starting asset cannot be priced in SOL from live pools")
+            return
+        network_fee_sol = estimate.lamports / 1_000_000_000
+        network_cost_raw = math.ceil(network_fee_sol / start_mint_price_in_sol * unit)
+        scored = max(
+            candidates,
+            key=lambda quote: (
+                max(0, quote.amount_out - network_cost_raw) - quote.amount_in,
+                quote.amount_in,
+            ),
+        )
+        net_output_raw = max(0, scored.amount_out - network_cost_raw)
+        net_profit_raw = net_output_raw - scored.amount_in
+        if net_profit_raw <= 0:
+            # Zero input is the no-trade candidate: it always dominates a
+            # route that loses after network costs.
+            row.update({
+                "all_in_available": True,
+                "all_in_unavailable_reason": None,
+                "no_trade": True,
+                "best_size_raw": 0,
+                "best_size": 0.0,
+                "amount_in_raw": 0,
+                "amount_out_raw": 0,
+                "profit_raw": 0,
+                "amount_in": 0.0,
+                "amount_out": 0.0,
+                "profit": 0.0,
+                "return_bps": 0.0,
+                "total_price_impact_bps": 0.0,
+                "legs": [],
+                "net_profit_sol": 0.0,
+                "network_fee_usd": 0.0,
+                "network_fee_sol": 0.0,
+                "network_fee_lamports": 0,
+                "network_base_fee_lamports": 0,
+                "network_priority_fee_lamports": 0,
+                "network_fee_source": estimate.source,
+                "network_fee_observed_at": estimate.observed_at.isoformat(),
+                "network_costs_excluded": False,
+            })
+            return
+        row.update({
+            "all_in_available": True,
+            "all_in_unavailable_reason": None,
+            "no_trade": False,
+            "best_size_raw": scored.amount_in,
+            "best_size": scored.amount_in / unit,
+            "amount_in_raw": scored.amount_in,
+            "amount_out_raw": scored.amount_out,
+            "profit_raw": net_profit_raw,
+            "amount_in": scored.amount_in / unit,
+            "amount_out": scored.amount_out / unit,
+            "profit": net_profit_raw / unit,
+            "return_bps": net_profit_raw / scored.amount_in * 10_000,
+            "total_price_impact_bps": scored.total_price_impact_bps,
+            "legs": self._serialize_route_quote(scored, registry, now)[0],
+            "net_profit_sol": net_profit_raw / unit * start_mint_price_in_sol,
+            "network_fee_usd": estimate.usd,
+            "network_fee_sol": network_fee_sol,
+            "network_fee_lamports": estimate.lamports,
+            "network_base_fee_lamports": estimate.base_fee_lamports,
+            "network_priority_fee_lamports": estimate.priority_fee_lamports,
+            "network_fee_source": estimate.source,
+            "network_fee_observed_at": estimate.observed_at.isoformat(),
+            "network_costs_excluded": False,
+        })
+        for sample in row["sample_quotes"]:
+            if not sample.get("available"):
+                continue
+            amount_in = int(sample["amount_in_raw"])
+            amount_out = int(sample["amount_out_before_network_raw"])
+            net_profit = max(0, amount_out - network_cost_raw) - amount_in
+            sample["estimated_net_profit"] = net_profit / unit
+            sample["estimated_net_profit_sol"] = net_profit / unit * start_mint_price_in_sol
+            sample["estimated_net_return_bps"] = net_profit / amount_in * 10_000
+            sample["network_fee_sol"] = network_fee_sol
+
+    def _apply_route_refresh_locked(
+        self,
+        snapshot: _RouteRefreshSnapshot,
+        computed: Mapping[str, dict[str, Any]],
+    ) -> bool:
+        """Publish current results, re-queueing routes changed mid-evaluation."""
+        stale_versions: set[str] = set()
+        with self._route_schedule_lock:
+            for route_id, row in computed.items():
+                route = self._route_matrix.get(route_id)
+                if snapshot.topology_version != self._route_topology_version or route is None or any(
+                    snapshot.pool_versions.get(pool_address, 0)
+                    != self._route_pool_versions.get(pool_address, 0)
+                    for pool_address in route.pool_addresses
+                ):
+                    stale_versions.add(route_id)
+                    continue
+                self._route_result_cache[route_id] = row
+                self._route_stale_ids.discard(route_id)
+            self._route_dirty_ids.update(stale_versions)
+            self._route_stale_ids.update(stale_versions)
+            if stale_versions:
+                self._route_pending = True
+
+        now = _utc_now()
+        if snapshot.fee_rescore:
+            computed_ids = set(computed)
+            for route_id, row in self._route_result_cache.items():
+                if route_id in computed_ids or route_id in stale_versions:
+                    continue
+                if any(
+                    snapshot.pool_versions.get(pool_address, 0)
+                    != row.get("_pool_versions", {}).get(pool_address, 0)
+                    for pool_address in row["pool_addresses"]
+                ):
+                    continue
+                hop_count = len(row["pool_addresses"])
+                compute_units = 50_000 + 120_000 * hop_count
+                cached = self._network_fee_cache.get(compute_units)
+                estimate, error = (cached[1], cached[2]) if cached else (None, "network fee estimate is loading")
+                self._apply_route_fee_score(row, snapshot.registry, now, estimate, error)
+                self._route_stale_ids.discard(route_id)
+
+        for route_id, row in computed.items():
+            if route_id not in self._route_result_cache or route_id in self._route_stale_ids:
+                continue
+            hop_count = len(row["pool_addresses"])
+            compute_units = 50_000 + 120_000 * hop_count
+            cached = self._network_fee_cache.get(compute_units)
+            estimate, error = (cached[1], cached[2]) if cached else (None, "network fee estimate is loading")
+            self._apply_route_fee_score(row, snapshot.registry, now, estimate, error)
+            if (
+                row.get("all_in_available")
+                and not row.get("no_trade")
+                and int(row.get("profit_raw") or 0) > 0
+            ):
+                logger.info(
+                    "Profitable arbitrage route calculated: route_id=%s pools=%s "
+                    "input=%s %s net_profit=%s %s net_profit_sol=%.9f "
+                    "return_bps=%.2f network_fee_lamports=%s",
+                    route_id,
+                    ",".join(row.get("pool_addresses") or ()),
+                    row.get("amount_in"),
+                    row.get("profit_mint"),
+                    row.get("profit"),
+                    row.get("profit_mint"),
+                    float(row.get("net_profit_sol") or 0.0),
+                    float(row.get("return_bps") or 0.0),
+                    row.get("network_fee_lamports"),
+                )
+
+        sorted_rows = sorted(
+            self._route_result_cache.values(),
             key=lambda row: (
                 row["start_mint"],
                 row["return_bps"] if row["return_bps"] is not None else float("-inf"),
@@ -7447,50 +9230,66 @@ class SolanaDexMarketMonitor:
             ),
             reverse=True,
         )
-        retained_by_mint: Counter[str] = Counter()
-        self._route_opportunities = []
-        for opportunity in opportunities:
-            mint = opportunity["start_mint"]
-            if retained_by_mint[mint] >= 100:
-                continue
-            self._route_opportunities.append(opportunity)
-            retained_by_mint[mint] += 1
+        self._route_opportunities = sorted_rows
         self.stats.route_opportunity_count_last = len(self._route_opportunities)
-        self._record_stage("route_opportunity_evaluation", evaluation_started)
+        self.stats.route_evaluated_count_last = len(computed)
+        self.stats.route_evaluated_count_total += len(computed)
+        self.stats.route_calculation_count_total += len(computed)
+        self.stats.route_stale_count = len(self._route_stale_ids)
+        return bool(
+            computed or snapshot.fee_rescore or stale_versions or snapshot.matrix_rebuilt
+        )
 
     def route_opportunities_snapshot(self) -> list[dict[str, Any]]:
         """Return cached routes only while their required subscriptions stay live."""
         with self._state_lock:
-            return [
-                {key: value for key, value in row.items() if not key.startswith("_")}
-                for row in self._route_opportunities
-                if all(
-                    (state := self._pool_states.get(address)) is not None
-                    and self._pool_account_data_live(address, state)
-                    for address in row.get("pool_addresses", ())
-                )
-            ]
+            rows = tuple(self._route_opportunities)
+            stale_ids = set(self._route_stale_ids)
+            route_pools = {
+                address for row in rows for address in row.get("pool_addresses", ())
+            }
+            live_pools = {
+                address for address in route_pools
+                if (state := self._pool_states.get(address)) is not None
+                and self._pool_account_data_live(address, state)
+            }
+        result = []
+        for row in rows:
+            if all(address in live_pools for address in row.get("pool_addresses", ())):
+                public_row = {
+                    key: value for key, value in row.items()
+                    if not key.startswith("_")
+                }
+                public_row["stale"] = row["route_id"] in stale_ids
+                result.append(public_row)
+        return result
 
-    def set_route_base_mints(self, mints: Iterable[str] | None) -> None:
+    def set_route_base_mints(self, mints: Iterable[str] | None) -> bool:
         """Restrict route starts to the configured mint set; None means all mints."""
         normalized = None if mints is None else {str(mint).strip() for mint in mints if str(mint).strip()}
         with self._state_lock:
+            if normalized == self.route_base_mints:
+                return False
             self.route_base_mints = normalized
-            self._route_opportunities = []
             self._listener_plan_cache_at = 0.0
             self._listener_allocation_cache_at = 0.0
         logger.info("Route tracking base mints changed: %s", ",".join(sorted(normalized)) if normalized else "all mints")
         self._refresh_account_descriptors()
-        self._refresh_route_opportunities()
+        self._refresh_route_opportunities(pool_addresses=(), topology_changed=True)
+        return True
 
-    def set_route_graph_max_depth(self, max_depth: int) -> None:
+    def set_route_graph_max_depth(self, max_depth: int) -> bool:
+        normalized = max(2, min(8, int(max_depth)))
         with self._state_lock:
-            self.route_graph_max_depth = max(2, min(8, int(max_depth)))
+            if normalized == self.route_graph_max_depth:
+                return False
+            self.route_graph_max_depth = normalized
             self._listener_plan_cache_at = 0.0
             self._listener_allocation_cache_at = 0.0
-        logger.info("Route tracking maximum cycle depth changed: %d hops", self.route_graph_max_depth)
+        logger.info("Route tracking maximum cycle depth changed: %d hops", normalized)
         self._refresh_account_descriptors()
-        self._refresh_route_opportunities()
+        self._refresh_route_opportunities(pool_addresses=(), topology_changed=True)
+        return True
 
     def onchain_update(
         self,
@@ -7521,11 +9320,13 @@ class SolanaDexMarketMonitor:
             )
             self.stats.program_apply_ms_total += (time.perf_counter() - started) * 1000.0
             self.stats.program_apply_count += 1
-        for market_id, market in self._market_items_snapshot():
-            if market.pool_address != pool_address:
-                continue
-            self.markets[market_id] = DexMarketSnapshot(
-                **{**self.markets[market_id].__dict__, "onchain_last_update_at": now}
+        for market in self._markets_for_pool_snapshot(pool_address):
+            market_id = market.market_id
+            self._set_market(
+                market_id,
+                DexMarketSnapshot(
+                    **{**self.markets[market_id].__dict__, "onchain_last_update_at": now}
+                ),
             )
         if dex_id != "unknown":
             self.stats.last_update_at = now
@@ -7565,8 +9366,19 @@ class SolanaDexMarketMonitor:
             )
             self.account_watchers = []
             self.account_watcher_tasks = []
+            subscription_gates: dict[str, _AccountSubscriptionGate] = {}
             shard_id = 0
             for url, connections, subscriptions_per_connection, subscribe_delay in provider_specs:
+                provider_host = (urlsplit(url).hostname or url).lower()
+                subscription_gate = subscription_gates.get(provider_host)
+                if subscription_gate is None:
+                    subscription_gate = _AccountSubscriptionGate(subscribe_delay)
+                    subscription_gates[provider_host] = subscription_gate
+                else:
+                    subscription_gate.minimum_interval = max(
+                        subscription_gate.minimum_interval,
+                        subscribe_delay,
+                    )
                 for _ in range(connections):
                     watcher = SolanaAccountWatcher(
                         url,
@@ -7576,7 +9388,13 @@ class SolanaDexMarketMonitor:
                         shard_count=shard_count,
                         stats=self.stats,
                         event_callback=self.event_callback,
-                        subscription_callback=self._refresh_route_opportunities,
+                        subscription_callback=lambda: self._refresh_route_opportunities(
+                            pool_addresses=(), topology_changed=True
+                        ),
+                        role_callback=lambda address: self._account_roles.get(
+                            address, ("unclassified", "")
+                        )[0],
+                        subscription_gate=subscription_gate,
                     )
                     watcher_shard_id = shard_id
                     shard_id += 1
@@ -7651,129 +9469,6 @@ class SolanaDexMarketMonitor:
             except Exception:
                 logger.exception("Failed to refresh pools from shared catalog")
 
-    def _discover(self) -> None:
-        # Discovery is RPC-only when rpc_discovery_enabled is true. The market
-        # APIs remain available as clients but are intentionally not queried.
-        rpc_error = None
-        if self.rpc_discovery_enabled and self.onchain_discovery is not None:
-            scan_started = time.monotonic()
-            print("[solana-rpc] starting getProgramAccounts discovery", flush=True)
-
-            def persist_batch(batch: tuple[OnchainPoolDiscovery, ...]) -> None:
-                snapshots: list[DexMarketSnapshot] = []
-                vault_addresses = tuple(dict.fromkeys(
-                    vault
-                    for discovery in batch
-                    for vault in (discovery.state.vault_a, discovery.state.vault_b)
-                    if vault
-                ))
-                vault_accounts = self.onchain_discovery.get_multiple_accounts(vault_addresses)
-                validated = empty = pending = unsupported = 0
-                for discovery in batch:
-                    state = self._attach_curve_market_identity(
-                        discovery.pool_address, discovery.state
-                    )
-                    if state is None:
-                        continue
-                    with self._state_lock:
-                        self._pool_states[discovery.pool_address] = state
-                        self._pool_state_updated_at[discovery.pool_address] = _utc_now()
-                        self._pool_program_owners[discovery.pool_address] = (
-                            SOLANA_DEX_PROGRAMS[discovery.dex_id][0]
-                        )
-                        self._onchain_candidates[discovery.pool_address] = state
-                    reserve_a: int | None = None
-                    reserve_b: int | None = None
-                    active_liquidity: int | None = None
-                    reason: str | None = None
-                    if state.swaps_enabled is False:
-                        status, reason = "unsupported", "DEX state marks swaps disabled"
-                    elif not state.vault_a or not state.vault_b:
-                        status, reason = "unsupported", "pool has no decoded vault pair"
-                    elif state.vault_a not in vault_accounts or state.vault_b not in vault_accounts:
-                        status, reason = "pending", "one or both vault account reads failed"
-                    else:
-                        try:
-                            reserve_a = token_account_amount(vault_accounts[state.vault_a])
-                            reserve_b = token_account_amount(vault_accounts[state.vault_b])
-                        except Exception as exc:
-                            status, reason = "unsupported", f"vault account decode failed: {exc}"
-                        else:
-                            if reserve_a <= 0 or reserve_b <= 0:
-                                status, reason = "empty", "one or both token reserves are zero"
-                            elif state.dex_id == "meteora-dlmm":
-                                status, reason = "pending", "active-bin liquidity not checked"
-                            elif state.dex_id in CONCENTRATED_LIQUIDITY_DEX_IDS:
-                                active_liquidity = state.liquidity
-                                if active_liquidity is None:
-                                    status, reason = "pending", "active liquidity unavailable"
-                                elif active_liquidity <= 0:
-                                    status, reason = "empty", "no active liquidity at current price"
-                                else:
-                                    status = "valid"
-                            else:
-                                status = "valid"
-                    observation = PoolLiquidityObservation(
-                        reserve_a, reserve_b, active_liquidity, _utc_now(), status, reason
-                    )
-                    self._liquidity_observations[discovery.pool_address] = observation
-                    if status == "valid":
-                        validated += 1
-                    elif status == "empty":
-                        empty += 1
-                    elif status == "pending":
-                        pending += 1
-                    else:
-                        unsupported += 1
-                    if state.mint_a and state.mint_b:
-                        snapshots.append(
-                            self._snapshot_from_onchain_state(discovery.pool_address, state)
-                        )
-                if snapshots:
-                    self._merge(snapshots)
-                print(
-                    f"[solana-rpc] vault validation: {validated} funded, {empty} empty, "
-                    f"{pending} pending, {unsupported} unsupported",
-                    flush=True,
-                )
-
-            try:
-                self.onchain_discovery.discover(
-                    on_batch=persist_batch,
-                    checkpoint_load=(self.catalog.get_checkpoint if self.catalog else None),
-                    checkpoint_save=(self.catalog.checkpoint if self.catalog else None),
-                    collect=False,
-                )
-            except Exception as exc:
-                rpc_error = f"RPC pool discovery failed: {exc}"
-                logger.exception("Solana RPC pool discovery failed")
-                print(f"[solana-rpc] discovery failed: {exc!r}", flush=True)
-            if self.onchain_discovery.last_error:
-                logger.error("Solana RPC pool discovery errors: %s", self.onchain_discovery.last_error)
-                print(f"[solana-rpc] discovery errors: {self.onchain_discovery.last_error}", flush=True)
-            else:
-                logger.info(
-                    "Solana RPC pool discovery completed: %d pools decoded across %d programs",
-                    self.onchain_discovery.discovered_pools, len(SOLANA_DEX_PROGRAMS),
-                )
-                print(
-                    f"[solana-rpc] discovery complete: {self.onchain_discovery.discovered_pools} pools decoded across "
-                    f"{len(SOLANA_DEX_PROGRAMS)} programs in {time.monotonic() - scan_started:.1f}s",
-                    flush=True,
-                )
-        if not self.rpc_discovery_enabled or not self.onchain_discovery or not self.onchain_discovery.discovered_pools:
-            self._refresh_account_descriptors()
-        errors: list[str] = []
-        if self.rpc_discovery_enabled and self.onchain_discovery is not None and self.onchain_discovery.last_error:
-            errors.append(self.onchain_discovery.last_error)
-        if rpc_error:
-            errors.append(rpc_error)
-        if errors:
-            self.stats.last_error = " | ".join(errors)
-        self._sync_api_stats()
-        self.stats.onchain_catalog_pools = self.onchain_discovery.discovered_pools
-        self._last_discovery = time.monotonic()
-
     def _refresh(self) -> None:
         # Market state comes from live Solana WebSocket notifications. RPC
         # calls are reserved for the periodic discovery pass.
@@ -7800,6 +9495,8 @@ class SolanaDexMarketMonitor:
             self.account_watcher_task = None
         self.account_watcher_tasks.clear()
         self.account_watchers.clear()
+        if self._network_fee_executor is not None:
+            self._network_fee_executor.shutdown(wait=False, cancel_futures=True)
         if self.catalog is not None:
             self.catalog.close()
 
@@ -7811,10 +9508,3 @@ class SolanaDexMarketMonitor:
             for market in self._market_values_snapshot()
             if market.pool_address in selected_pool_addresses
         ], self.stats.as_dict()
-
-
-def _completed(value: object) -> Awaitable[None]:
-    async def done() -> None:
-        return None
-
-    return done()

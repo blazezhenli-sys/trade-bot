@@ -8,19 +8,19 @@ import logging
 import math
 import os
 import resource
-import sys
+import threading
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
 from threading import Lock
-from time import monotonic, process_time, time
+from time import monotonic, time
 from typing import Any
 from urllib.parse import urlsplit
 
 import pandas as pd
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 from .crypto_data import (
@@ -33,6 +33,7 @@ from .crypto_data import (
 from .dex_market_data import (
     SOLANA_DEX_PROGRAM_OWNERS,
     SOLANA_DEX_PROGRAMS,
+    WRAPPED_SOL_MINT,
     DexMarketSnapshot,
     SolanaDexCatalog,
     SolanaDexMarketMonitor,
@@ -85,42 +86,53 @@ def _env_flag(name: str, default: bool) -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _cycle_pools_for_mints(
-    markets: list[DexMarketSnapshot], target_mints: set[str], max_depth: int
-) -> set[str]:
-    """Return pool edges on simple cycles within max_depth of a selected mint."""
-    adjacency: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for market in markets:
-        left, right = market.base_mint, market.quote_mint
-        if not left or not right or left == right:
+def _cached_rooted_routes(
+    routes: Iterable[Iterable[str]], markets: Iterable[DexMarketSnapshot], root: str, max_depth: int
+) -> list[dict[str, Any]]:
+    """Order cached route pool sets into display paths rooted at one mint."""
+    endpoints = {
+        market.pool_address: (market.base_mint, market.quote_mint)
+        for market in markets
+        if market.base_mint and market.quote_mint and market.base_mint != market.quote_mint
+    }
+    result: list[dict[str, Any]] = []
+    for route in routes:
+        pools = tuple(route)
+        if not 2 <= len(pools) <= max_depth or any(pool not in endpoints for pool in pools):
             continue
-        adjacency[left].append((right, market.pool_address))
-        adjacency[right].append((left, market.pool_address))
-    included: set[str] = set()
-    roots = target_mints or set(adjacency)
-    for exact_depth in range(2, max_depth + 1):
-        # Give each depth its own work budget so a deeper search can add matches
-        # without starving cycles already found at shorter depths.
-        for root in roots:
-            if root not in adjacency:
+        ordered: tuple[str, ...] | None = None
+        mint_path: tuple[str, ...] | None = None
+        # Cached route candidates contain pool identities, not traversal order.
+        # Reconstruct only their display order; do not search the catalog graph.
+        for first in pools:
+            left, right = endpoints[first]
+            if root not in (left, right):
                 continue
-            expansions = 0
-            budget = 100_000
+            next_mint = right if left == root else left
 
-            def walk(node: str, seen: set[str], path: list[str]) -> None:
-                nonlocal expansions
-                if expansions >= budget:
-                    return
-                for neighbor, edge in adjacency[node]:
-                    expansions += 1
-                    edge_count = len(path) + 1
-                    if edge_count == exact_depth and neighbor == root:
-                        included.update((*path, edge))
-                    elif edge_count < exact_depth and neighbor not in seen:
-                        walk(neighbor, seen | {neighbor}, [*path, edge])
+            def follow(current: str, remaining: tuple[str, ...], path: tuple[str, ...], mints: tuple[str, ...]):
+                if not remaining:
+                    return (path, mints) if current == root else None
+                for pool in remaining:
+                    a, b = endpoints[pool]
+                    if current not in (a, b):
+                        continue
+                    following = b if current == a else a
+                    found = follow(following, tuple(item for item in remaining if item != pool), (*path, pool), (*mints, following))
+                    if found:
+                        return found
+                return None
 
-            walk(root, {root}, [])
-    return included
+            found = follow(next_mint, tuple(pool for pool in pools if pool != first), (first,), (root, next_mint))
+            if found:
+                ordered, mint_path = found
+                break
+        if ordered and mint_path:
+            result.append({"pools": list(ordered), "mints": list(mint_path)})
+    result.sort(key=lambda cycle: tuple(cycle["pools"]))
+    for index, cycle in enumerate(result, 1):
+        cycle["id"] = f"cycle-{index}"
+    return result
 
 
 def _env_float(name: str, default: float) -> float:
@@ -271,7 +283,12 @@ class _DashboardState:
         self._websocket_loop: asyncio.AbstractEventLoop | None = None
         self._websocket_clients: set[asyncio.Queue[Any]] = set()
         self._websocket_pending_markets: dict[asyncio.Queue[Any], dict[str, dict[str, Any]]] = {}
+        self._websocket_pending_routes: dict[asyncio.Queue[Any], dict[str, dict[str, Any]]] = {}
         self._websocket_pending_snapshots: set[asyncio.Queue[Any]] = set()
+        self._auto_simulation_queue: asyncio.Queue[tuple[str, tuple[Any, ...]]] | None = None
+        self._auto_simulation_task: asyncio.Task[None] | None = None
+        self._auto_simulation_signatures: dict[str, tuple[Any, ...]] = {}
+        self._auto_simulation_queued: set[str] = set()
         self._ws_pool_rows_received = 0
         self._ws_pool_rows_coalesced = 0
         self._ws_pool_rows_sent = 0
@@ -298,8 +315,8 @@ class _DashboardState:
             route_calculations_enabled=True,
             event_callback=self.notify_websocket_clients,
         )
+        self.dex_monitor.route_base_mints = {WRAPPED_SOL_MINT}
         self.dex_task: asyncio.Task[None] | None = None
-        self.resource_log_task: asyncio.Task[None] | None = None
 
     def notify_websocket_clients(self, event: dict[str, Any] | None = None) -> None:
         """Wake browser feeds from socket or quote events, including worker threads."""
@@ -316,10 +333,19 @@ class _DashboardState:
             self._visible_cache_payload = None
         elif event.get("market", {}).get("market_id"):
             self._ws_pool_rows_received += 1
+        elif event.get("type") == "route_estimates":
+            self._queue_profitable_route_simulations(event.get("routes", ()))
         for queue in tuple(self._websocket_clients):
             if event is None:
                 self._websocket_pending_snapshots.add(queue)
                 self._websocket_pending_markets[queue].clear()
+                self._websocket_pending_routes[queue].clear()
+            elif event.get("type") == "route_estimates":
+                pending_routes = self._websocket_pending_routes[queue]
+                for route in event.get("routes", ()):
+                    route_id = route.get("route_id")
+                    if route_id:
+                        pending_routes[route_id] = route
             else:
                 market = event.get("market") or {}
                 market_id = market.get("market_id")
@@ -337,16 +363,110 @@ class _DashboardState:
             if queue.empty():
                 queue.put_nowait(None)
 
+    def _queue_profitable_route_simulations(self, routes: Any) -> None:
+        queue = self._auto_simulation_queue
+        if queue is None:
+            return
+        supported_kinds = {
+            "pumpswap:cpmm",
+            "raydium:cpmm",
+            "raydium:clmm",
+            "meteora:dlmm",
+            "meteora:dynamic_amm",
+            "meteora:dynamic_bonding_curve",
+        }
+        for route in routes:
+            route_id = route.get("route_id")
+            if not route_id:
+                continue
+            if (
+                not route.get("all_in_available")
+                or route.get("stale")
+                or route.get("no_trade")
+                or int(route.get("profit_raw") or 0) <= 0
+            ):
+                self._auto_simulation_signatures.pop(route_id, None)
+                continue
+            legs = route.get("legs") or ()
+            if not legs or any(
+                f"{str(leg.get('dex_id') or '').lower()}:{str(leg.get('kind') or '').lower()}"
+                not in supported_kinds
+                for leg in legs
+            ):
+                continue
+            signature = (
+                tuple(route.get("pool_addresses") or ()),
+                route.get("amount_in_raw"),
+                route.get("amount_out_raw"),
+                route.get("profit_raw"),
+                route.get("network_fee_lamports"),
+                tuple((leg.get("pool_address"), leg.get("slot")) for leg in legs),
+            )
+            if (
+                self._auto_simulation_signatures.get(route_id) == signature
+                or route_id in self._auto_simulation_queued
+            ):
+                continue
+            try:
+                queue.put_nowait((route_id, signature))
+            except asyncio.QueueFull:
+                logger.warning("Automatic route simulation queue is full; skipped route %s", route_id)
+                continue
+            self._auto_simulation_queued.add(route_id)
+            self._auto_simulation_signatures[route_id] = signature
+
+    async def auto_simulation_loop(self) -> None:
+        queue = self._auto_simulation_queue
+        if queue is None:
+            return
+        while True:
+            route_id, _signature = await queue.get()
+            try:
+                result = await asyncio.to_thread(
+                    self.dex_monitor.simulate_route_transaction,
+                    route_id,
+                )
+                if result.get("err") is None:
+                    logger.info(
+                        "Automatic route transaction simulation succeeded: route=%s units=%s",
+                        route_id,
+                        result.get("unitsConsumed"),
+                    )
+                else:
+                    logger.warning(
+                        "Automatic route transaction simulation failed: route=%s err=%s logs=%s",
+                        route_id,
+                        result.get("err"),
+                        result.get("logs"),
+                    )
+            except Exception as exc:
+                # The route can become stale after it is queued but before the
+                # worker resolves its live transaction context. Allow the next
+                # route estimate to enqueue it again, even when its economics
+                # are unchanged.
+                if "stale pool quotes" in str(exc):
+                    self._auto_simulation_signatures.pop(route_id, None)
+                logger.warning(
+                    "Automatic route transaction simulation could not run: route=%s error=%s",
+                    route_id,
+                    exc,
+                )
+            finally:
+                self._auto_simulation_queued.discard(route_id)
+                queue.task_done()
+
     def _register_websocket_client(self) -> asyncio.Queue[Any]:
         self._websocket_loop = asyncio.get_running_loop()
         queue: asyncio.Queue[None] = asyncio.Queue()
         self._websocket_clients.add(queue)
         self._websocket_pending_markets[queue] = {}
+        self._websocket_pending_routes[queue] = {}
         return queue
 
     def _remove_websocket_client(self, queue: asyncio.Queue[None]) -> None:
         self._websocket_clients.discard(queue)
         self._websocket_pending_markets.pop(queue, None)
+        self._websocket_pending_routes.pop(queue, None)
         self._websocket_pending_snapshots.discard(queue)
 
     def initialize(self) -> None:
@@ -399,22 +519,31 @@ class _DashboardState:
         # observations are annotations, not filters on graph membership.
         cycle_pool_addresses = _catalog_cycle_pool_addresses(catalog_markets)
         selected_addresses = set(getattr(self.dex_monitor, "_listener_selected_pool_addresses", ()))
-        live_addresses = {
-            market.pool_address for market in markets
-            if market.source == "solana-account-notification"
+        acknowledged_accounts = {
+            address
+            for watcher in getattr(self.dex_monitor, "account_watchers", ())
+            for address in watcher.accepted_addresses
         }
-        quote_ready_addresses = {
+        # The map's intermediate "live" stage means the RPC accepted the
+        # pool-state subscription. Quote readiness remains a separate, stricter
+        # stage that requires the account snapshot and all other quote inputs.
+        live_addresses = selected_addresses & acknowledged_accounts
+        route_estimate_addresses = {
             address for route in executable_opportunities
             if route.get("all_in_available")
             for address in route.get("pool_addresses", ())
         }
+        quote_ready_addresses = getattr(
+            self.dex_monitor, "_last_pool_quote_ready_addresses", set()
+        )
         all_graph_pools = [market for market in catalog_markets if market.pool_address in cycle_pool_addresses]
         all_graph_mints = sorted({mint for market in all_graph_pools for mint in (market.base_mint, market.quote_mint)})
-        selected_base_mints = self.dex_monitor.route_base_mints
+        selected_base_mints = {WRAPPED_SOL_MINT}
         cycle_depth = int(getattr(self.dex_monitor, "route_graph_max_depth", 4))
-        visible_cycle_pools = _cycle_pools_for_mints(
-            all_graph_pools, selected_base_mints or set(), cycle_depth
-        )
+        listener_eligible_markets = self.dex_monitor._listener_eligible_markets()
+        visible_cycle_pools = {
+            market.pool_address for market in listener_eligible_markets
+        }
         graph_pools = [market for market in all_graph_pools if market.pool_address in visible_cycle_pools]
         graph_mints = sorted({mint for market in graph_pools for mint in (market.base_mint, market.quote_mint)})
         mint_symbols = {}
@@ -425,6 +554,13 @@ class _DashboardState:
         catalog = getattr(self.dex_monitor, "catalog", None)
         load_token_metadata = getattr(catalog, "load_token_metadata", None)
         token_metadata = load_token_metadata() if callable(load_token_metadata) else {}
+
+        def ticker_for(mint: str | None, fallback: str | None = None) -> str:
+            if not mint:
+                return fallback or "unknown"
+            mapped = token_metadata.get(mint, {}).get("symbol")
+            return str(mapped or SOLANA_MINTS.get(mint) or fallback or mint[:8])
+
         for mint in all_graph_mints:
             metadata = token_metadata.get(mint, {})
             if metadata.get("symbol"):
@@ -437,10 +573,20 @@ class _DashboardState:
                              for mint in all_graph_mints],
             "edges": [{"pool": market.pool_address, "dex": market.dex_id,
                        "source": market.base_mint, "target": market.quote_mint,
+                       "pool_fee_bps": market.pool_fee_bps if market.pool_fee_source else None,
+                       "pool_fee_source": market.pool_fee_source,
                        "selected": market.pool_address in selected_addresses,
                        "live": market.pool_address in live_addresses,
-                       "quote_ready": market.pool_address in quote_ready_addresses}
+                       "quote_ready": market.pool_address in quote_ready_addresses,
+                       "route_estimate_available": market.pool_address in route_estimate_addresses,
+                       "quote_blocker": getattr(self.dex_monitor, "_last_pool_quote_blockers", {}).get(market.pool_address)}
                       for market in graph_pools],
+            "cycles": _cached_rooted_routes(
+                getattr(self.dex_monitor, "_listener_route_candidates", ()),
+                all_graph_pools,
+                WRAPPED_SOL_MINT,
+                cycle_depth,
+            ),
         }
         fee_known_count = sum(market.pool_fee_bps is not None for market in markets)
         fee_reported_count = sum(market.pool_fee_source == "geckoterminal" for market in markets)
@@ -500,8 +646,8 @@ class _DashboardState:
         ages = [max(0.0, (now - market.observed_at).total_seconds()) for market in markets]
         health.update(
             {
-                "route_base_mints": sorted(self.dex_monitor.route_base_mints or ()),
-                "route_base_mints_restricted": self.dex_monitor.route_base_mints is not None,
+                "route_base_mints": [WRAPPED_SOL_MINT],
+                "route_base_mints_restricted": True,
                 "route_graph_max_depth": cycle_depth,
                 "configured": True,
                 "discovered_pools": len(catalog_markets),
@@ -529,6 +675,24 @@ class _DashboardState:
                 "route_quote_ready_mint_count": self.dex_monitor.stats.route_quote_ready_mint_count_last,
                 "route_cycles_checked": self.dex_monitor.stats.route_calculation_count_last,
                 "route_estimates_found": self.dex_monitor.stats.route_opportunity_count_last,
+                "route_calculation_count_total": self.dex_monitor.stats.route_calculation_count_total,
+                "route_calculation_count_last": self.dex_monitor.stats.route_calculation_count_last,
+                "route_matrix_rebuild_count": self.dex_monitor.stats.route_matrix_rebuild_count,
+                "route_dirty_count_last": self.dex_monitor.stats.route_dirty_count_last,
+                "route_evaluated_count_total": self.dex_monitor.stats.route_evaluated_count_total,
+                "route_evaluated_count_last": self.dex_monitor.stats.route_evaluated_count_last,
+                "route_stale_count": self.dex_monitor.stats.route_stale_count,
+                "route_opportunity_count_last": self.dex_monitor.stats.route_opportunity_count_last,
+                "route_quote_ready_pool_count_last": self.dex_monitor.stats.route_quote_ready_pool_count_last,
+                "route_quote_ready_mint_count_last": self.dex_monitor.stats.route_quote_ready_mint_count_last,
+                "route_recompute_count": self.dex_monitor.stats.route_recompute_count,
+                "stage_ms_total": dict(self.dex_monitor.stats.stage_ms_total),
+                "stage_ms_max": dict(self.dex_monitor.stats.stage_ms_max),
+                "stage_call_count": dict(self.dex_monitor.stats.stage_call_count),
+                "account_handler_ms_total": self.dex_monitor.stats.account_handler_ms_total,
+                "account_handler_count": self.dex_monitor.stats.account_handler_count,
+                "recent_handler": self.dex_monitor.stats.recent_handler_summary(),
+                "slow_route_evaluations": self.dex_monitor.slow_route_evaluations(),
                 "liquidity_validated_pools": self.dex_monitor.stats.liquidity_validated_pools,
                 "liquidity_pending_pools": self.dex_monitor.stats.liquidity_pending_pools,
                 "liquidity_unsupported_pools": self.dex_monitor.stats.liquidity_unsupported_pools,
@@ -595,6 +759,27 @@ class _DashboardState:
             },
         }
         serialized = [self.dex_monitor._market_payload(market) for market in markets]
+        for row in serialized:
+            row["base_symbol"] = ticker_for(row.get("base_mint"), row.get("base_symbol"))
+            row["quote_symbol"] = ticker_for(row.get("quote_mint"), row.get("quote_symbol"))
+            native_unit_mint = (
+                WRAPPED_SOL_MINT
+                if row.get("source") == "geckoterminal"
+                else row.get("quote_mint")
+            )
+            row["price_native_unit_mint"] = native_unit_mint
+            row["price_native_unit_symbol"] = ticker_for(
+                native_unit_mint,
+                "SOL" if native_unit_mint == WRAPPED_SOL_MINT else row.get("quote_symbol"),
+            )
+            validation = row.get("liquidity_validation") or {}
+            validation["reserve_a_symbol"] = ticker_for(
+                validation.get("reserve_a_mint"), validation.get("reserve_a_symbol")
+            )
+            validation["reserve_b_symbol"] = ticker_for(
+                validation.get("reserve_b_mint"), validation.get("reserve_b_symbol")
+            )
+            row["liquidity_validation"] = validation
         serialized.sort(key=lambda row: row.get("onchain_last_update_at") or "", reverse=True)
         max_display = max(100, int(os.getenv("SOLANA_DEX_MAX_DISPLAY_POOLS", "1000")))
         return {
@@ -788,10 +973,10 @@ class _DashboardState:
         return payload
 
     async def shutdown(self) -> None:
-        if self.resource_log_task is not None:
-            self.resource_log_task.cancel()
-            await asyncio.gather(self.resource_log_task, return_exceptions=True)
-            self.resource_log_task = None
+        if self._auto_simulation_task is not None:
+            self._auto_simulation_task.cancel()
+            await asyncio.gather(self._auto_simulation_task, return_exceptions=True)
+            self._auto_simulation_task = None
         if self.dex_task is not None:
             self.dex_task.cancel()
             await asyncio.gather(self.dex_task, return_exceptions=True)
@@ -805,23 +990,6 @@ class _DashboardState:
         if self.centralized_enabled:
             await asyncio.to_thread(self.manager.stop)
         await self.redis_store.close()
-
-    async def resource_log_loop(self) -> None:
-        """Log CPU usage only at a low frequency."""
-        interval = max(1.0, float(os.getenv("PROCESS_METRICS_LOG_SECONDS", "60")))
-        logger.info("CPU logging started (interval=%.1fs)", interval)
-        previous_wall = monotonic()
-        previous_cpu = process_time()
-        while True:
-            await asyncio.sleep(interval)
-            now_wall = monotonic()
-            now_cpu = process_time()
-            wall_elapsed = max(0.001, now_wall - previous_wall)
-            cpu_one_core_pct = max(0.0, (now_cpu - previous_cpu) / wall_elapsed * 100.0)
-            logger.info("Process CPU: %.1f%% of one core", cpu_one_core_pct)
-            previous_wall = now_wall
-            previous_cpu = now_cpu
-
 
 state = _DashboardState(centralized_enabled=False)
 app = FastAPI(title="Crypto Market Explorer", docs_url="/api/docs")
@@ -839,7 +1007,8 @@ async def shutdown() -> None:
 @app.on_event("startup")
 async def startup() -> None:
     state._websocket_loop = asyncio.get_running_loop()
-    state.resource_log_task = asyncio.create_task(state.resource_log_loop())
+    state._auto_simulation_queue = asyncio.Queue(maxsize=256)
+    state._auto_simulation_task = asyncio.create_task(state.auto_simulation_loop())
     if state.centralized_enabled:
         state.publisher_task = asyncio.create_task(state.publish_loop())
     else:
@@ -889,6 +1058,33 @@ async def config() -> dict[str, Any]:
     }
 
 
+@app.post("/api/dex/routes/simulate")
+async def simulate_dex_route(payload: dict[str, Any]) -> dict[str, Any]:
+    """Simulate a current profitable DEX route without signing or submitting it."""
+    await _ensure_initialized()
+    route_id = payload.get("route_id")
+    if not isinstance(route_id, str) or not route_id:
+        raise HTTPException(status_code=422, detail="route_id is required")
+    if state.dex_monitor is None:
+        raise HTTPException(status_code=409, detail="Solana DEX monitor is unavailable")
+    try:
+        result = await asyncio.to_thread(
+            state.dex_monitor.simulate_route_transaction,
+            route_id,
+            payer=payload.get("payer"),
+            slippage_bps=int(payload.get("slippage_bps", 50)),
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"route simulation failed: {exc}") from exc
+    return {
+        "route_id": route_id,
+        "success": result.get("err") is None,
+        "simulation": result,
+    }
+
+
 @app.websocket("/ws/quotes")
 async def quotes(websocket: WebSocket) -> None:
     await websocket.accept()
@@ -900,15 +1096,17 @@ async def quotes(websocket: WebSocket) -> None:
         while True:
             message = await websocket.receive_json()
             if message.get("type") == "route_base_mints":
-                raw_mints = message.get("mints")
-                state.dex_monitor.set_route_base_mints(
-                    None if raw_mints is None else raw_mints
+                changed = state.dex_monitor.set_route_base_mints(
+                    {WRAPPED_SOL_MINT}
                 )
-                state.notify_websocket_clients()
+                if changed:
+                    state.notify_websocket_clients()
                 continue
             if message.get("type") == "route_cycle_depth":
-                state.dex_monitor.set_route_graph_max_depth(int(message.get("depth", 4)))
-                state.notify_websocket_clients()
+                depth = max(2, min(4, int(message.get("depth", 4))))
+                changed = state.dex_monitor.set_route_graph_max_depth(depth)
+                if changed:
+                    state.notify_websocket_clients()
                 continue
             if message.get("type") != "visible_symbols":
                 continue
@@ -928,25 +1126,14 @@ async def quotes(websocket: WebSocket) -> None:
         )
         previous_send_ms: float | None = None
         while True:
-            update_task = asyncio.create_task(updates.get())
-            done, _ = await asyncio.wait(
-                (receiver, update_task),
-                timeout=5.0,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if receiver in done:
-                update_task.cancel()
-                await asyncio.gather(update_task, return_exceptions=True)
+            # Coalesce incoming updates and flush at a fixed 4 Hz cadence.
+            # The per-client pending maps retain only the latest value per market/route.
+            await asyncio.sleep(0.25)
+            if receiver.done():
                 await receiver
                 break
-            if update_task not in done:
-                update_task.cancel()
-                await asyncio.gather(update_task, return_exceptions=True)
-                await websocket.send_json(
-                    await state.snapshot(visible_symbols, prefer_memory_quotes=True)
-                )
-                continue
-            await update_task
+            while not updates.empty():
+                updates.get_nowait()
             pending = state._websocket_pending_markets.get(updates, {})
             queued_markets = list(pending.values())
             pending.clear()
@@ -956,6 +1143,7 @@ async def quotes(websocket: WebSocket) -> None:
                 await websocket.send_json(
                     await state.snapshot(visible_symbols, prefer_memory_quotes=True)
                 )
+                state._websocket_pending_routes[updates].clear()
             if queued_markets:
                 send_started = monotonic()
                 oldest = min(item["queued_at"] for item in queued_markets)
@@ -1035,6 +1223,7 @@ async def quotes(websocket: WebSocket) -> None:
                         "account_feed_unclassified_count": unclassified,
                         "account_provider_status": state.dex_monitor.account_provider_status(),
                         "account_data_coverage": state.dex_monitor.account_data_coverage(),
+                        "state_lock": state.dex_monitor.state_lock_diagnostics(),
                         "route_blocker_counts": state.dex_monitor.route_blocker_counts(),
                         "program_messages_per_second": 0,
                         "healthy_subscriptions": dex_stats.healthy_subscriptions,
@@ -1078,7 +1267,7 @@ async def quotes(websocket: WebSocket) -> None:
                         "liquidity_stale_pools": dex_stats.liquidity_stale_pools,
                         "liquidity_oldest_validation_age_seconds": dex_stats.liquidity_oldest_validation_age_seconds,
                         "route_calculations_enabled": state.dex_monitor.route_calculations_enabled,
-                        "route_base_mints": sorted(state.dex_monitor.route_base_mints or ()),
+                        "route_base_mints": [WRAPPED_SOL_MINT],
                         "route_graph_max_depth": state.dex_monitor.route_graph_max_depth,
                         "program_apply_ms_total": dex_stats.program_apply_ms_total,
                         "program_apply_count": dex_stats.program_apply_count,
@@ -1088,6 +1277,11 @@ async def quotes(websocket: WebSocket) -> None:
                         "route_recompute_count": dex_stats.route_recompute_count,
                         "route_calculation_count_total": dex_stats.route_calculation_count_total,
                         "route_calculation_count_last": dex_stats.route_calculation_count_last,
+                        "route_matrix_rebuild_count": dex_stats.route_matrix_rebuild_count,
+                        "route_dirty_count_last": dex_stats.route_dirty_count_last,
+                        "route_evaluated_count_total": dex_stats.route_evaluated_count_total,
+                        "route_evaluated_count_last": dex_stats.route_evaluated_count_last,
+                        "route_stale_count": dex_stats.route_stale_count,
                         "route_opportunity_count_last": dex_stats.route_opportunity_count_last,
                         "route_quote_ready_pool_count_last": dex_stats.route_quote_ready_pool_count_last,
                         "route_quote_ready_mint_count_last": dex_stats.route_quote_ready_mint_count_last,
@@ -1095,9 +1289,16 @@ async def quotes(websocket: WebSocket) -> None:
                         "stage_ms_total": dex_stats.stage_ms_total,
                         "stage_ms_max": dex_stats.stage_ms_max,
                         "stage_call_count": dex_stats.stage_call_count,
+                        "slow_route_evaluations": state.dex_monitor.slow_route_evaluations(),
                         "recent_handler": recent_handler,
                     },
                 })
+            pending_routes = state._websocket_pending_routes.get(updates, {})
+            if pending_routes:
+                route_rows = list(pending_routes.values())
+                pending_routes.clear()
+                send_started = monotonic()
+                await websocket.send_json({"type": "route_estimates", "routes": route_rows})
                 previous_send_ms = (monotonic() - send_started) * 1000
                 continue
     except WebSocketDisconnect:
@@ -1201,4 +1402,8 @@ def main() -> None:
         port=8501,
         reload=False,
         access_log=False,
+        # Route snapshots can contain thousands of estimates. The Activity
+        # Monitor sample showed zlib deflate dominating the event-loop CPU;
+        # this dashboard is localhost-only, so avoid per-message compression.
+        ws_per_message_deflate=False,
     )
