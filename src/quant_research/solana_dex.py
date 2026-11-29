@@ -255,6 +255,59 @@ class SolanaRpcClient:
         self.last_latency_ms = (time.perf_counter() - started) * 1000.0
         return body["result"]
 
+    def simulate_transaction(
+        self,
+        transaction_base64: str,
+        *,
+        sig_verify: bool = False,
+        replace_recent_blockhash: bool = True,
+        commitment: str = "processed",
+    ) -> dict[str, Any]:
+        """Ask the RPC node to execute a serialized transaction without submitting it."""
+        if not transaction_base64:
+            raise ValueError("serialized transaction is required")
+        result = self.call(
+            "simulateTransaction",
+            [
+                transaction_base64,
+                {
+                    "encoding": "base64",
+                    "sigVerify": sig_verify,
+                    "replaceRecentBlockhash": replace_recent_blockhash,
+                    "commitment": commitment,
+                    "innerInstructions": True,
+                },
+            ],
+        )
+        value = result.get("value")
+        if not isinstance(value, dict):
+            raise SolanaRpcError("simulateTransaction returned no value")
+        return value
+
+    def simulate_instructions(
+        self,
+        payer: str,
+        instructions: Iterable[Any],
+        *,
+        recent_blockhash: str | None = None,
+        commitment: str = "processed",
+    ) -> dict[str, Any]:
+        """Compile unsigned instructions and simulate them at the configured RPC."""
+        if recent_blockhash is None:
+            blockhash_result = self.call(
+                "getLatestBlockhash", [{"commitment": commitment}]
+            )
+            try:
+                recent_blockhash = blockhash_result["value"]["blockhash"]
+            except (KeyError, TypeError) as exc:
+                raise SolanaRpcError("getLatestBlockhash returned no blockhash") from exc
+        from .solana_transactions import compile_unsigned_transaction
+
+        encoded = compile_unsigned_transaction(payer, recent_blockhash, instructions)
+        return self.simulate_transaction(
+            encoded, sig_verify=False, replace_recent_blockhash=True, commitment=commitment
+        )
+
     def get_multiple_accounts(self, addresses: Iterable[str]) -> MultipleAccountsResult:
         address_list = tuple(addresses)
         result = self.call(

@@ -1,43 +1,364 @@
-"""Discover supported Solana DEX pools from program account notifications."""
+"""Discover and validate Solana DEX pools in a one-shot catalog pass."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import logging
 import os
+from collections import Counter
 from threading import Lock
 
 import pandas as pd
+import time
+import urllib.request
+from urllib.parse import urlencode
+from pathlib import Path
+from dotenv import load_dotenv
 
 from .dex_market_data import (
     ONCHAIN_POOL_FEE_SOURCES,
     SOLANA_DEX_PROGRAMS,
-    SOLANA_RPC_WEBSOCKET,
+    SOLANA_DEX_OWNER_TO_ID,
     DexMarketSnapshot,
     DexMonitorStats,
+    GeckoTerminalClient,
+    SolanaAccount,
     SolanaDexCatalog,
-    SolanaProgramWatcher,
+    OnchainPoolDiscovery,
     _decode_onchain_pool,
+    _prune_discovery_graph,
+    _spl_mint_rejection,
+    SPL_TOKEN_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID,
+    WRAPPED_SOL_MINT,
+    STABLECOIN_MINTS,
+    SolanaProgramPoolDiscovery,
 )
 
 logger = logging.getLogger(__name__)
+
+load_dotenv()
+
+GECKOTERMINAL_SOLANA_DEX_SLUGS = {
+    # GeckoTerminal's raydium endpoint covers both configured Raydium
+    # programs; on-chain account owners distinguish AMM v4 from CPMM.
+    "raydium-cpmm": "raydium",
+    "raydium-amm-v4": "raydium",
+    "pumpswap": "pumpswap",
+    "meteora-damm-v2": "meteora-damm-v2",
+    "raydium-launchlab": "raydium-launchlab",
+}
+
+RAYDIUM_V4_PROGRAM = SOLANA_DEX_PROGRAMS["raydium-amm-v4"][0]
+RAYDIUM_CPMM_PROGRAM = SOLANA_DEX_PROGRAMS["raydium-cpmm"][0]
+
+
+class SolanaPoolIndexDiscovery:
+    """Paged discovery from the native Solana DEX indexes."""
+
+    def __init__(self, timeout: float = 20.0) -> None:
+        self.timeout = timeout
+
+    def _json(self, url: str, headers: dict[str, str] | None = None) -> dict:
+        error = None
+        for attempt in range(4):
+            try:
+                request_headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+                request_headers.update(headers or {})
+                request = urllib.request.Request(url, headers=request_headers)
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    payload = json.loads(response.read())
+                if not isinstance(payload, dict):
+                    raise ValueError("response is not an object")
+                return payload
+            except Exception as exc:
+                error = exc
+                if attempt == 3:
+                    break
+                time.sleep(min(30.0, 2.0 ** attempt))
+        raise RuntimeError(f"Discovery request failed: {url}: {error}")
+
+    def discover_provider(self, provider: str) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {dex: [] for dex in SOLANA_DEX_PROGRAMS}
+        if provider == "raydium":
+            # One endpoint covers both Raydium AMM programs.
+            for page in range(1, int(os.getenv("SOLANA_RAYDIUM_MAX_PAGES", "40")) + 1):
+                query = urlencode({"poolType": "standard", "poolSortField": "liquidity", "sortType": "desc", "pageSize": 1000, "page": page})
+                payload = self._json(f"https://api-v3.raydium.io/pools/info/list?{query}")
+                if payload.get("success") is False: raise RuntimeError(f"Raydium rejected page {page}: {payload}")
+                data = payload.get("data") or {}
+                rows = data.get("data") if isinstance(data, dict) else None
+                if not isinstance(rows, list): raise ValueError("Raydium response missing data.data list")
+                pools_before_page = len(found["raydium-amm-v4"]) + len(found["raydium-cpmm"])
+                for row in rows:
+                    if not isinstance(row, dict): continue
+                    dex = {RAYDIUM_V4_PROGRAM: "raydium-amm-v4", RAYDIUM_CPMM_PROGRAM: "raydium-cpmm"}.get(row.get("programId"))
+                    if dex and row.get("id"): found[dex].append(row["id"])
+                logger.info(
+                    "Pool discovery progress: dex=raydium page=%d page_pools=%d cumulative_pools=%d",
+                    page, len(found["raydium-amm-v4"]) + len(found["raydium-cpmm"]) - pools_before_page,
+                    len(found["raydium-amm-v4"]) + len(found["raydium-cpmm"]),
+                )
+                if not data.get("hasNextPage") or not rows: break
+        elif provider == "meteora":
+            min_tvl = os.getenv("SOLANA_METEORA_MIN_TVL_USD", "100")
+            for page in range(1, int(os.getenv("SOLANA_METEORA_MAX_PAGES", "40")) + 1):
+                query = urlencode({"page": page, "page_size": 1000, "sort_by": "tvl:desc", "filter_by": f"tvl>{min_tvl}"})
+                payload = self._json(f"https://damm-v2.datapi.meteora.ag/pools?{query}")
+                rows = payload.get("data")
+                if not isinstance(rows, list): raise ValueError("Meteora response missing data list")
+                pools_before_page = len(found["meteora-damm-v2"])
+                found["meteora-damm-v2"].extend(row["address"] for row in rows if isinstance(row, dict) and row.get("address") and not row.get("is_blacklisted"))
+                logger.info(
+                    "Pool discovery progress: dex=meteora-damm-v2 page=%d page_pools=%d cumulative_pools=%d",
+                    page, len(found["meteora-damm-v2"]) - pools_before_page, len(found["meteora-damm-v2"]),
+                )
+                if page >= int(payload.get("pages", page)) or not rows: break
+        elif provider == "pumpswap":
+            key = os.getenv("DEXPAPRIKA_API_KEY")
+            if not key: raise RuntimeError("DEXPAPRIKA_API_KEY is required for PumpSwap discovery")
+            cursor = None
+            max_pages = int(os.getenv("SOLANA_PUMPSWAP_MAX_PAGES", "400"))
+            for page in range(1, max_pages + 1):
+                params = {"dex_name": "pumpswap", "order_by": "liquidity_usd", "sort": "desc", "limit": 100}
+                if cursor: params["cursor"] = cursor
+                payload = self._json("https://api.dexpaprika.com/networks/solana/pools/search?" + urlencode(params), {"Authorization": key, "Accept": "application/json"})
+                rows = payload.get("results")
+                if not isinstance(rows, list): raise ValueError("DexPaprika response missing results list")
+                found["pumpswap"].extend(row["id"] for row in rows if isinstance(row, dict) and row.get("id"))
+                cursor = payload.get("next_cursor")
+                has_next = bool(payload.get("has_next_page") and cursor)
+                logger.info(
+                    "Pool discovery progress: dex=pumpswap page=%d page_pools=%d "
+                    "cumulative_pools=%d has_next_page=%s",
+                    page,
+                    len(rows),
+                    len(found["pumpswap"]),
+                    has_next,
+                )
+                if not has_next: break
+        elif provider == "launchlab":
+            cursor = None
+            for page in range(1, int(os.getenv("SOLANA_LAUNCHLAB_MAX_PAGES", "100")) + 1):
+                params = {"sort": "marketCap", "size": 100, "includeNsfw": "false", "platformId": "PlatformWhiteList"}
+                if cursor: params["nextPageId"] = cursor
+                payload = self._json("https://launch-mint-v1.raydium.io/get/list?" + urlencode(params))
+                data = payload.get("data") or {}
+                rows = data.get("rows")
+                if not isinstance(rows, list): raise ValueError("LaunchLab response missing data.rows list")
+                found["raydium-launchlab"].extend(row["poolId"] for row in rows if isinstance(row, dict) and row.get("poolId"))
+                cursor = data.get("nextPageId")
+                logger.info(
+                    "Pool discovery progress: dex=raydium-launchlab page=%d page_pools=%d cumulative_pools=%d",
+                    page, len(rows), len(found["raydium-launchlab"]),
+                )
+                if not cursor or not rows: break
+        return {dex: list(dict.fromkeys(ids)) for dex, ids in found.items()}
+
+    def discover(self, completed=None, on_provider_complete=None) -> dict[str, list[str]]:
+        providers = ("raydium", "meteora", "pumpswap", "launchlab")
+        provider_results = dict(completed or {})
+        with ThreadPoolExecutor(max_workers=len(providers), thread_name_prefix="pool-index") as executor:
+            futures = {
+                executor.submit(self.discover_provider, provider): provider
+                for provider in providers if provider not in provider_results
+            }
+            for future in as_completed(futures):
+                provider = futures[future]
+                result = {dex: ids for dex, ids in future.result().items() if ids}
+                provider_results[provider] = result
+                if on_provider_complete:
+                    on_provider_complete(provider, result)
+                logger.info("Pool discovery provider complete: provider=%s pools=%d",
+                            provider, sum(map(len, result.values())))
+        results: dict[str, list[str]] = {}
+        for result in provider_results.values():
+            for dex_id, addresses in result.items():
+                results.setdefault(dex_id, []).extend(addresses)
+        for dex_id, addresses in results.items():
+            results[dex_id] = list(dict.fromkeys(addresses))
+        return results
 
 
 class SolanaPoolFinder:
     """Write newly decoded pool identities to the shared catalog."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, full_rpc_scan: bool = False, refresh_discovery: bool = False) -> None:
         self.catalog = SolanaDexCatalog()
         markets, _observations, _checkpoints = self.catalog.load()
+        pending_markets = self.catalog.load_pending_markets()
         self.known_pools = {market.pool_address for market in markets}
+        self.rpc = SolanaProgramPoolDiscovery()
+        self.discovery = SolanaPoolIndexDiscovery(float(os.getenv("SOLANA_DISCOVERY_TIMEOUT_SECONDS", "20")))
+        self._discovery_checkpoint = Path(str(self.catalog.path) + ".finder-checkpoint.jsonl")
+        self.min_quote_reserve_sol = max(
+            0.0, float(os.getenv("SOLANA_POOL_MIN_QUOTE_RESERVE_SOL", "20"))
+        )
+        self.full_rpc_scan = full_rpc_scan
+        self.refresh_discovery = refresh_discovery
+        self._markets = {market.pool_address: market for market in markets}
+        self._candidates = {market.pool_address: market for market in (*markets, *pending_markets)}
+        self._mint_account_cache = {}
+        self._vault_account_cache = {}
+        self._mint_accounts_checked: set[str] = set()
+        self._vault_accounts_checked: set[str] = set()
+        self._current_slot: int | None = None
+        self._sol_usd_cache: tuple[float, float] | None = None
+        self._update_queue: asyncio.Queue[tuple[str, str, int, bytes, int, object | None]] = asyncio.Queue()
+        self._rejected: Counter[str] = Counter()
+        self._rejected_by_dex: Counter[tuple[str, str]] = Counter()
+        self._stage_counts: Counter[str] = Counter()
+        self._stages_by_dex: Counter[tuple[str, str]] = Counter()
+        self._mint_rejection_samples: dict[str, dict[str, tuple[str, int | None, int | None, int]]] = {}
+        self._accepted = 0
+        self._graph_runs = 0
+        self._graph_last_ms = 0.0
+        self._seen_pools: set[str] = set()
         self._lock = Lock()
         self._pending_activity: dict[str, tuple[int, int]] = {}
         self.stats = DexMonitorStats()
-        self.watcher = SolanaProgramWatcher(
-            os.getenv("SOLANA_WS_URL", SOLANA_RPC_WEBSOCKET),
-            stats_interval_seconds=float(os.getenv("SOLANA_FINDER_LOG_INTERVAL_SECONDS", "60")),
-            stats=self.stats,
+
+    def _discover_indexed_pool_candidates(self) -> list[OnchainPoolDiscovery]:
+        cached_accounts = {}
+        cached_mint_accounts = {}
+        cached_vault_accounts = {}
+        completed_addresses: set[str] = set()
+        checked_mints: set[str] = set()
+        checked_vaults: set[str] = set()
+        completed_providers: dict[str, dict[str, list[str]]] = {}
+        if self._discovery_checkpoint.exists():
+            with self._discovery_checkpoint.open() as checkpoint:
+                header = json.loads(next(checkpoint))
+                if "provider_results" in header:
+                    completed_providers.update(header["provider_results"])
+                elif "addresses_by_dex" in header:
+                    # Read checkpoints written by the earlier combined-provider format.
+                    old = header["addresses_by_dex"]
+                    for provider, dexes in {
+                        "raydium": ("raydium-amm-v4", "raydium-cpmm"),
+                        "meteora": ("meteora-damm-v2",),
+                        "pumpswap": ("pumpswap",),
+                        "launchlab": ("raydium-launchlab",),
+                    }.items():
+                        provider_result = {
+                            dex: old.get(dex, []) for dex in dexes if old.get(dex)
+                        }
+                        if provider_result:
+                            completed_providers[provider] = provider_result
+                for line in checkpoint:
+                    row = json.loads(line)
+                    if row.get("type") == "provider":
+                        completed_providers[row["provider"]] = row["results"]
+                        continue
+                    cache_kind = row.get("cache_kind", "pool")
+                    completed = set(row.get("completed", ()))
+                    if cache_kind == "pool":
+                        completed_addresses.update(completed)
+                    elif cache_kind == "mint":
+                        checked_mints.update(completed)
+                    elif cache_kind == "vault":
+                        checked_vaults.update(completed)
+                    for account in row.get("accounts", ()):
+                        target_cache = {
+                            "pool": cached_accounts,
+                            "mint": cached_mint_accounts,
+                            "vault": cached_vault_accounts,
+                        }.get(cache_kind)
+                        if target_cache is None:
+                            continue
+                        target_cache[account["address"]] = SolanaAccount(
+                            account["address"], account["owner"],
+                            base64.b64decode(account["data"]), int(account["lamports"]),
+                        )
+            logger.info(
+                "Resuming pool discovery checkpoint: providers=%d/4 addresses=%d account_batches_completed=%d accounts_cached=%d",
+                len(completed_providers), sum(sum(map(len, result.values())) for result in completed_providers.values()),
+                len(completed_addresses) // self.rpc.max_account_batch,
+                len(cached_accounts),
+            )
+        else:
+            self._discovery_checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            self._discovery_checkpoint.write_text(json.dumps({"version": 2, "provider_results": {}}) + "\n")
+
+        def save_provider_results(provider: str, results: dict[str, list[str]]) -> None:
+            row = {"type": "provider", "provider": provider, "results": results}
+            with self._discovery_checkpoint.open("a") as checkpoint:
+                checkpoint.write(json.dumps(row, separators=(",", ":")) + "\n")
+                checkpoint.flush()
+                os.fsync(checkpoint.fileno())
+
+        by_dex = self.discovery.discover(completed_providers, save_provider_results)
+        for dex_id, addresses in sorted(by_dex.items()):
+            logger.info("Native DEX index results: dex=%s pools=%d", dex_id, len(addresses))
+        pool_addresses = list(dict.fromkeys(address for addresses in by_dex.values() for address in addresses))
+        source_by_address = {
+            address: dex_id for dex_id, addresses in by_dex.items() for address in addresses
+        }
+        logger.info(
+            "Native DEX indexes returned %d pool addresses across %d programs",
+            len(pool_addresses),
+            len(by_dex),
         )
+        missing_addresses = [address for address in pool_addresses if address not in completed_addresses]
+
+        self._mint_account_cache.update(cached_mint_accounts)
+        self._mint_accounts_checked.update(checked_mints)
+        self._vault_account_cache.update(cached_vault_accounts)
+        self._vault_accounts_checked.update(checked_vaults)
+
+        fetched_accounts = self.rpc.get_multiple_accounts(
+            missing_addresses,
+            progress_label="pool accounts",
+            on_batch=lambda batch, accounts: self._save_account_checkpoint_batch("pool", batch, accounts),
+        )
+        pool_accounts = {**cached_accounts, **fetched_accounts}
+        discoveries: list[OnchainPoolDiscovery] = []
+        configured_dexes = set(SOLANA_DEX_PROGRAMS)
+        source_counts: Counter[tuple[str, str]] = Counter()
+        for address in pool_addresses:
+            source_dex = source_by_address.get(address, "unknown")
+            source_counts[(source_dex, "requested")] += 1
+            account = pool_accounts.get(address)
+            if account is None:
+                source_counts[(source_dex, "account_missing")] += 1
+                continue
+            source_counts[(source_dex, "account_returned")] += 1
+            dex_id = SOLANA_DEX_OWNER_TO_ID.get(account.owner)
+            if dex_id not in configured_dexes:
+                source_counts[(source_dex, "unsupported_owner")] += 1
+                continue
+            source_counts[(source_dex, "owner_matched")] += 1
+            state = _decode_onchain_pool(dex_id, account.data)
+            if state is not None:
+                discoveries.append(OnchainPoolDiscovery(dex_id, address, state))
+                source_counts[(source_dex, "decoded")] += 1
+            else:
+                source_counts[(source_dex, "decode_failed")] += 1
+        for dex_id in sorted(by_dex):
+            logger.info(
+                "Pool source results: dex=%s requested=%d account_returned=%d account_missing=%d "
+                "owner_matched=%d unsupported_owner=%d decoded=%d decode_failed=%d",
+                dex_id,
+                source_counts[(dex_id, "requested")],
+                source_counts[(dex_id, "account_returned")],
+                source_counts[(dex_id, "account_missing")],
+                source_counts[(dex_id, "owner_matched")],
+                source_counts[(dex_id, "unsupported_owner")],
+                source_counts[(dex_id, "decoded")],
+                source_counts[(dex_id, "decode_failed")],
+            )
+        logger.info(
+            "On-chain pool-account validation decoded %d of %d indexed candidates "
+            "(%d accounts returned)",
+            len(discoveries),
+            len(pool_addresses),
+            len(pool_accounts),
+        )
+        return discoveries
 
     def note_pool_notification(self, pool_address: str, received_at_ms: int) -> None:
         with self._lock:
@@ -46,6 +367,156 @@ class SolanaPoolFinder:
                 count + 1,
                 max(last_update_ms, received_at_ms),
             )
+
+    def _reject(self, reason: str, dex_id: str) -> None:
+        self._rejected[reason] += 1
+        self._rejected_by_dex[(dex_id, reason)] += 1
+
+    def _save_account_checkpoint_batch(self, cache_kind, batch, accounts) -> None:
+        if not self._discovery_checkpoint.exists():
+            self._discovery_checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            self._discovery_checkpoint.write_text(json.dumps({"version": 2, "provider_results": {}}) + "\n")
+        row = {
+            "cache_kind": cache_kind,
+            "completed": batch,
+            "accounts": [
+                {"address": account.address, "owner": account.owner,
+                 "data": base64.b64encode(account.data).decode("ascii"),
+                 "lamports": account.lamports}
+                for account in accounts.values()
+            ],
+        }
+        with self._discovery_checkpoint.open("a") as checkpoint:
+            checkpoint.write(json.dumps(row, separators=(",", ":")) + "\n")
+            checkpoint.flush()
+            os.fsync(checkpoint.fileno())
+
+    def _damm_v2_activation_ready(self, state) -> bool:
+        if state.dex_id != "meteora-damm-v2":
+            return True
+        if state.swaps_enabled is not True:
+            return False
+        if state.damm_activation_point <= 0:
+            return True
+        if state.damm_activation_type == 0:
+            return (
+                self._current_slot is not None
+                and self._current_slot >= state.damm_activation_point
+            )
+        if state.damm_activation_type == 1:
+            return int(time.time()) >= state.damm_activation_point
+        return False
+
+    def _log_filter_summary(self, *, detailed: bool = False) -> None:
+        pending = len(set(self._candidates) - self.known_pools)
+        rejected = ", ".join(
+            f"{reason}={count}" for reason, count in sorted(self._rejected.items())
+        ) or "none"
+        logger.info(
+            "Pool filter totals: seen=%d decoded=%d pool_state_valid=%d mints_valid=%d vaults_valid=%d accepted=%d rejected=%d (%s) validated-awaiting-wSOL-cycle=%d cataloged=%d queue=%d graph_last_ms=%.1f graph_runs=%d",
+            len(self._seen_pools),
+            self._stage_counts["decoded"],
+            self._stage_counts["pool_state_valid"],
+            self._stage_counts["mints_valid"],
+            self._stage_counts["vaults_valid"],
+            self._accepted,
+            sum(self._rejected.values()),
+            rejected,
+            pending,
+            len(self.known_pools),
+            self.stats.program_update_queue_size + self.stats.finder_update_queue_size,
+            self._graph_last_ms,
+            self._graph_runs,
+        )
+        dex_ids = {dex for dex, _reason in self._rejected_by_dex}
+        dex_ids.update(dex for dex, _stage in self._stages_by_dex)
+        for dex_id in sorted(dex_ids):
+            stages = ", ".join(
+                f"{stage}={count}" for (dex, stage), count in sorted(self._stages_by_dex.items())
+                if dex == dex_id
+            ) or "no stage passes"
+            reasons = ", ".join(
+                f"{reason}={count}" for (dex, reason), count in sorted(self._rejected_by_dex.items())
+                if dex == dex_id
+            ) or "none"
+            logger.info("Pool filter by DEX: dex=%s stages={%s} rejected={%s}", dex_id, stages, reasons)
+        if detailed:
+            for reason, samples in sorted(self._mint_rejection_samples.items()):
+                rendered = "; ".join(
+                    f"{mint} owner={owner} supply={supply} freeze_option={freeze} bytes={length}"
+                    for mint, (owner, supply, freeze, length) in list(sorted(samples.items()))[:3]
+                )
+                logger.info("Mint rejection samples (%s): %s", reason, rendered)
+
+    def _fetch_sol_usd(self) -> float | None:
+        now = time.monotonic()
+        if self._sol_usd_cache is not None and now - self._sol_usd_cache[1] < 60.0:
+            return self._sol_usd_cache[0]
+        url = (
+            "https://api.dexscreener.com/token-pairs/v1/solana/"
+            f"{WRAPPED_SOL_MINT}"
+        )
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"Accept": "application/json", "User-Agent": "quant-research/0.1"},
+            )
+            with urllib.request.urlopen(request, timeout=8.0) as response:
+                rows = json.loads(response.read())
+        except Exception as exc:
+            logger.debug("Could not fetch SOL/USD reference price: %s", exc)
+            return None
+        if not isinstance(rows, list):
+            return None
+        candidates: list[tuple[float, float]] = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("chainId") != "solana":
+                continue
+            try:
+                liquidity = float((row.get("liquidity") or {}).get("usd") or 0)
+                price_usd = float(row.get("priceUsd") or 0)
+                if (row.get("baseToken") or {}).get("address") == WRAPPED_SOL_MINT:
+                    sol_usd = price_usd
+                elif (row.get("quoteToken") or {}).get("address") == WRAPPED_SOL_MINT:
+                    price_native = float(row.get("priceNative") or 0)
+                    sol_usd = price_usd / price_native if price_native > 0 else 0
+                else:
+                    continue
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+            if liquidity > 0 and sol_usd > 0:
+                candidates.append((liquidity, sol_usd))
+        if not candidates:
+            return None
+        # Median of the five deepest wSOL markets reduces reliance on one pool.
+        candidates.sort(reverse=True)
+        prices = sorted(price for _liquidity, price in candidates[:5])
+        sol_usd = prices[len(prices) // 2]
+        self._sol_usd_cache = (sol_usd, now)
+        return sol_usd
+
+    async def _summary_loop(self, stop_event: asyncio.Event) -> None:
+        last_signature = None
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                with self._lock:
+                    signature = (
+                        len(self._seen_pools),
+                        tuple(sorted(self._stage_counts.items())),
+                        tuple(sorted(self._rejected.items())),
+                        self._accepted,
+                        self._update_queue.qsize(),
+                    )
+                    # These counters describe pool decode/validation work. Avoid
+                    # repeating stale filter totals while discovery is doing
+                    # unrelated graph or provider work.
+                    if signature != last_signature and (
+                        any(signature[:4]) or signature[4] > 0
+                    ):
+                        self._log_filter_summary()
+                    last_signature = signature
 
     async def _flush_activity(self) -> None:
         with self._lock:
@@ -95,12 +566,151 @@ class SolanaPoolFinder:
         data: bytes,
         received_at_ms: int,
     ) -> None:
-        with self._lock:
-            if pool_address in self.known_pools:
-                return
-        state = _decode_onchain_pool(dex_id, data)
-        if state is None or not state.mint_a or not state.mint_b:
+        """Queue updates quickly so the WebSocket reader can keep receiving."""
+        if pool_address in self.known_pools or pool_address in self._seen_pools:
             return
+        self._update_queue.put_nowait((dex_id, pool_address, slot, data, received_at_ms, None))
+        self.stats.finder_update_queue_size = self._update_queue.qsize()
+
+    async def _process_update(
+        self,
+        dex_id: str,
+        pool_address: str,
+        slot: int,
+        data: bytes,
+        received_at_ms: int,
+        state_override=None,
+    ) -> None:
+        with self._lock:
+            if pool_address in self.known_pools or pool_address in self._seen_pools:
+                return
+            self._seen_pools.add(pool_address)
+        state = state_override or _decode_onchain_pool(dex_id, data)
+        if state is None or not state.mint_a or not state.mint_b:
+            with self._lock:
+                self._reject("pool state decode failed or missing mints", dex_id)
+            return
+        with self._lock:
+            self._stage_counts["decoded"] += 1
+            self._stages_by_dex[(dex_id, "decoded")] += 1
+        supported_cpmm = {
+            "raydium-cpmm", "pumpswap", "meteora-damm-v2",
+            "raydium-amm-v4", "raydium-launchlab",
+        }
+        if dex_id not in supported_cpmm or state.mint_a == state.mint_b or state.swaps_enabled is False:
+            reason = ("unsupported AMM" if dex_id not in supported_cpmm else
+                      "identical mints" if state.mint_a == state.mint_b else "swaps disabled")
+            with self._lock:
+                self._reject(reason, dex_id)
+            return
+        if not self._damm_v2_activation_ready(state):
+            with self._lock:
+                self._reject("Meteora DAMM v2 pool is disabled or not activated", dex_id)
+            return
+        with self._lock:
+            self._stage_counts["pool_state_valid"] += 1
+            self._stages_by_dex[(dex_id, "pool_state_valid")] += 1
+        requested_mints = (state.mint_a, state.mint_b)
+        missing_mints = tuple(mint for mint in requested_mints if mint not in self._mint_accounts_checked)
+        if missing_mints:
+            fetched_mints = await asyncio.to_thread(
+                self.rpc.get_multiple_accounts,
+                missing_mints,
+                on_batch=lambda batch, accounts: self._save_account_checkpoint_batch("mint", batch, accounts),
+            )
+            self._mint_account_cache.update(fetched_mints)
+            self._mint_accounts_checked.update(missing_mints)
+        mint_accounts = {mint: self._mint_account_cache[mint] for mint in requested_mints
+                         if mint in self._mint_account_cache}
+        rejection_item = next(((mint, reason) for mint in (state.mint_a, state.mint_b)
+                               if (reason := _spl_mint_rejection(mint_accounts.get(mint))) is not None), None)
+        if rejection_item:
+            rejected_mint, rejection = rejection_item
+            with self._lock:
+                self._reject(rejection, dex_id)
+                account = mint_accounts.get(rejected_mint)
+                raw = account.data if account is not None else b""
+                supply = int.from_bytes(raw[36:44], "little") if len(raw) >= 44 else None
+                freeze = int.from_bytes(raw[46:50], "little") if len(raw) >= 50 else None
+                examples = self._mint_rejection_samples.setdefault(rejection, {})
+                examples.setdefault(
+                    rejected_mint,
+                    (account.owner if account is not None else "<missing>", supply, freeze, len(raw)),
+                )
+            return
+        with self._lock:
+            self._stage_counts["mints_valid"] += 1
+            self._stages_by_dex[(dex_id, "mints_valid")] += 1
+        if not state.vault_a or not state.vault_b:
+            with self._lock:
+                self._reject("missing vault", dex_id)
+            return
+        requested_vaults = (state.vault_a, state.vault_b)
+        missing_vaults = tuple(vault for vault in requested_vaults if vault not in self._vault_accounts_checked)
+        if missing_vaults:
+            fetched_vaults = await asyncio.to_thread(
+                self.rpc.get_multiple_accounts,
+                missing_vaults,
+                data_slice=(64, 8),
+                on_batch=lambda batch, accounts: self._save_account_checkpoint_batch("vault", batch, accounts),
+            )
+            self._vault_account_cache.update(fetched_vaults)
+            self._vault_accounts_checked.update(missing_vaults)
+        vaults = {vault: self._vault_account_cache[vault] for vault in requested_vaults
+                  if vault in self._vault_account_cache}
+        if state.vault_a not in vaults or state.vault_b not in vaults:
+            with self._lock:
+                self._reject("vault account unavailable", dex_id)
+            return
+        try:
+            reserve_a = self._sliced_vault_amount(vaults[state.vault_a])
+            reserve_b = self._sliced_vault_amount(vaults[state.vault_b])
+        except Exception as exc:
+            with self._lock:
+                self._reject("invalid vault account", dex_id)
+            return
+        if reserve_a <= 0 or reserve_b <= 0:
+            with self._lock:
+                self._reject("empty reserve", dex_id)
+            return
+        decimals = {mint: account.data[44] for mint, account in mint_accounts.items() if len(account.data) >= 45}
+        quote_mint, quote_reserve = state.mint_b, reserve_b
+        if state.mint_a == WRAPPED_SOL_MINT or state.mint_a in STABLECOIN_MINTS:
+            quote_mint, quote_reserve = state.mint_a, reserve_a
+        quote_decimals = decimals.get(quote_mint)
+        if quote_decimals is None:
+            with self._lock:
+                self._reject("quote mint decimals unavailable", dex_id)
+            return
+        minimum_quote = int(self.min_quote_reserve_sol * 10**quote_decimals)
+        if quote_mint == WRAPPED_SOL_MINT:
+            minimum_quote = int(self.min_quote_reserve_sol * 10**quote_decimals)
+        elif quote_mint in STABLECOIN_MINTS:
+            # Stablecoins are treated as USD quotes; use the latest known SOL/USD
+            # catalog quote price when available, otherwise fail closed.
+            sol_usd = next((m.quote_price_usd for m in self._markets.values()
+                            if m.quote_mint == WRAPPED_SOL_MINT and m.quote_price_usd), None)
+            if not sol_usd:
+                sol_usd = await asyncio.to_thread(self._fetch_sol_usd)
+            if not sol_usd:
+                with self._lock:
+                    self._reject("SOL/USD unavailable for stablecoin reserve floor", dex_id)
+                return
+            minimum_quote = int(self.min_quote_reserve_sol * sol_usd * 10**quote_decimals)
+        else:
+            with self._lock:
+                self._reject("unsupported or unpriced quote mint", dex_id)
+            return
+        if quote_reserve < minimum_quote:
+            with self._lock:
+                self._reject(
+                    f"quote reserve below {self.min_quote_reserve_sol:g} SOL equivalent",
+                    dex_id,
+                )
+            return
+        with self._lock:
+            self._stage_counts["vaults_valid"] += 1
+            self._stages_by_dex[(dex_id, "vaults_valid")] += 1
         observed_at = pd.Timestamp.now(tz="UTC")
         fee_bps = (
             state.curve_fee_rate / 100.0
@@ -137,30 +747,199 @@ class SolanaPoolFinder:
         with self._lock:
             if pool_address in self.known_pools:
                 return
-            self.catalog.save_market(market)
-            self.known_pools.add(pool_address)
+            self._candidates[pool_address] = market
+            self.catalog.save_pending_market(market)
+
+    @staticmethod
+    def _sliced_vault_amount(account) -> int:
+        if account.owner not in {SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}:
+            raise ValueError("vault is not owned by a supported token program")
+        if len(account.data) != 8:
+            raise ValueError("sliced vault amount must contain exactly 8 bytes")
+        return int.from_bytes(account.data, "little")
+
+    def _reconcile_candidate_graph(self, *, log_by_dex: bool = False) -> None:
+        started = time.perf_counter()
+        with self._lock:
+            candidates = dict(self._candidates)
+            retained = _prune_discovery_graph(candidates.values())
+            dropped = set(candidates) - retained
+            newly_accepted = retained - self.known_pools
+            self.catalog.delete_pools(dropped)
+            for dropped_address in dropped:
+                self._markets.pop(dropped_address, None)
+                self.known_pools.discard(dropped_address)
+            for retained_address in newly_accepted:
+                retained_market = candidates[retained_address]
+                self.catalog.save_market(retained_market)
+                self._markets[retained_address] = retained_market
+                self.known_pools.add(retained_address)
+            self._accepted += len(newly_accepted)
+        self._graph_last_ms = (time.perf_counter() - started) * 1000.0
+        self._graph_runs += 1
+        if log_by_dex:
+            logger.info(
+                "Pool graph filtering complete: candidates=%d cycle_eligible=%d removed=%d",
+                len(candidates), len(retained), len(dropped),
+            )
+            for dex_id in sorted({market.dex_id for market in candidates.values()}):
+                dex_candidates = sum(market.dex_id == dex_id for market in candidates.values())
+                dex_retained = sum(
+                    address in retained for address, market in candidates.items()
+                    if market.dex_id == dex_id
+                )
+                logger.info(
+                    "Pool graph filter by DEX: dex=%s candidates=%d cycle_eligible=%d removed=%d",
+                    dex_id, dex_candidates, dex_retained, dex_candidates - dex_retained,
+                )
+
+    async def _batch_worker(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set() or not self._update_queue.empty():
+            try:
+                first = await asyncio.wait_for(self._update_queue.get(), timeout=0.25)
+            except asyncio.TimeoutError:
+                continue
+            batch = [first]
+            deadline = asyncio.get_running_loop().time() + 0.05
+            while len(batch) < 100:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    batch.append(await asyncio.wait_for(self._update_queue.get(), timeout=remaining))
+                except asyncio.TimeoutError:
+                    break
+            # Keep the newest account state for each address in this batch.
+            updates = {item[1]: item for item in batch}
+            candidates = []
+            for item in updates.values():
+                dex_id, address, _slot, data, _received, state_override = item
+                if address in self.known_pools or address in self._seen_pools:
+                    continue
+                state = state_override or _decode_onchain_pool(dex_id, data)
+                if (state is not None and state.mint_a and state.mint_b
+                        and state.mint_a != state.mint_b
+                        and dex_id in {
+                            "raydium-cpmm", "pumpswap", "meteora-damm-v2",
+                            "raydium-amm-v4", "raydium-launchlab",
+                        }
+                        and state.swaps_enabled is not False):
+                    candidates.append((item, state))
+            mint_addresses = tuple(dict.fromkeys(
+                mint for _item, state in candidates for mint in (state.mint_a, state.mint_b)
+                if mint and mint not in self._mint_accounts_checked
+            ))
+            if mint_addresses:
+                self._mint_account_cache.update(
+                    await asyncio.to_thread(
+                        self.rpc.get_multiple_accounts,
+                        mint_addresses,
+                        on_batch=lambda batch, accounts: self._save_account_checkpoint_batch("mint", batch, accounts),
+                    )
+                )
+                self._mint_accounts_checked.update(mint_addresses)
+            mint_valid = [
+                (item, state) for item, state in candidates
+                if all(mint in self._mint_account_cache and
+                       _spl_mint_rejection(self._mint_account_cache[mint]) is None
+                       for mint in (state.mint_a, state.mint_b))
+            ]
+            vault_addresses = tuple(dict.fromkeys(
+                vault for _item, state in mint_valid for vault in (state.vault_a, state.vault_b)
+                if vault and vault not in self._vault_accounts_checked
+            ))
+            if vault_addresses:
+                self._vault_account_cache.update(
+                    await asyncio.to_thread(
+                        self.rpc.get_multiple_accounts,
+                        vault_addresses,
+                        data_slice=(64, 8),
+                        on_batch=lambda batch, accounts: self._save_account_checkpoint_batch("vault", batch, accounts),
+                    )
+                )
+                self._vault_accounts_checked.update(vault_addresses)
+            for item in batch:
+                try:
+                    await self._process_update(*item)
+                finally:
+                    self._update_queue.task_done()
+            self.stats.finder_update_queue_size = self._update_queue.qsize()
 
     async def run(self) -> None:
         stop_event = asyncio.Event()
-        activity_flush_task: asyncio.Task[None] | None = None
+        batch_task: asyncio.Task[None] | None = None
+        summary_task: asyncio.Task[None] | None = None
         try:
+            if self.refresh_discovery:
+                self._discovery_checkpoint.unlink(missing_ok=True)
+                logger.info("Refreshing provider and RPC account snapshots")
             logger.info(
                 "Starting pool finder for %d DEX programs; known pools=%d; catalog=%s",
                 len(SOLANA_DEX_PROGRAMS),
                 len(self.known_pools),
                 self.catalog.path,
             )
-            activity_flush_task = asyncio.create_task(self._flush_activity_loop(stop_event))
-            await self.watcher.run(
-                SOLANA_DEX_PROGRAMS,
-                self.handle_update,
-                stop_event,
-                on_pool_notification=self.note_pool_notification,
-            )
+            batch_task = asyncio.create_task(self._batch_worker(stop_event))
+            summary_task = asyncio.create_task(self._summary_loop(stop_event))
+            if self.full_rpc_scan:
+                discoveries: list[OnchainPoolDiscovery] = []
+                logger.info(
+                    "Starting optional full getProgramAccounts scan across configured DEXes"
+                )
+                await asyncio.to_thread(
+                    self.rpc.discover,
+                    on_batch=discoveries.extend,
+                    collect=False,
+                )
+                logger.info("Full RPC scan decoded %d pool candidates", len(discoveries))
+            else:
+                logger.info(
+                    "Starting native DEX index discovery "
+                    "(Raydium, Meteora DAMM v2, PumpSwap via DexPaprika, LaunchLab)"
+                )
+                discoveries = await asyncio.to_thread(
+                    self._discover_indexed_pool_candidates
+                )
+            if any(discovery.dex_id == "meteora-damm-v2" for discovery in discoveries):
+                try:
+                    self._current_slot = await asyncio.to_thread(self.rpc.current_slot)
+                except Exception as exc:
+                    self._current_slot = None
+                    logger.warning(
+                        "Could not read current slot for DAMM v2 activation checks: %s",
+                        exc,
+                    )
+            # Validate and catalog newly indexed pools before pruning graph edges.
+            # A first run has no cross-DEX graph yet, so pruning here would prevent
+            # the catalog from ever acquiring the pools needed to form one.
+            for discovery in discoveries:
+                if (discovery.pool_address in self.known_pools
+                        or (not self.refresh_discovery
+                            and discovery.pool_address in self._candidates)):
+                    continue
+                self._update_queue.put_nowait((
+                    discovery.dex_id,
+                    discovery.pool_address,
+                    0,
+                    b"",
+                    int(time.time() * 1000),
+                    discovery.state,
+                ))
+            self.stats.finder_update_queue_size = self._update_queue.qsize()
+            await self._update_queue.join()
+            with self._lock:
+                self._log_filter_summary(detailed=True)
+            # Candidate updates are saved as pending rows during validation.
+            # Prune the complete graph once, after all discoveries are processed.
+            await asyncio.to_thread(self._reconcile_candidate_graph, log_by_dex=True)
+            logger.info("Pool discovery checkpoint retained: %s", self._discovery_checkpoint)
+            stop_event.set()
         finally:
             stop_event.set()
-            if activity_flush_task is not None:
-                await activity_flush_task
+            if batch_task is not None:
+                await batch_task
+            if summary_task is not None:
+                await summary_task
             self.catalog.close()
 
 
@@ -169,8 +948,36 @@ def main() -> None:
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    parser = argparse.ArgumentParser(description="Discover and validate Solana DEX pools")
+    parser.add_argument(
+        "--full-rpc-scan",
+        action="store_true",
+        help="Use the exhaustive partitioned getProgramAccounts scanner instead of provider indexes",
+    )
+    parser.add_argument(
+        "--refresh-discovery",
+        action="store_true",
+        help="Ignore saved provider/account snapshots and revalidate discovered pending pools",
+    )
+    args = parser.parse_args()
+    if args.refresh_discovery:
+        print(
+            "WARNING: --refresh-discovery deletes the saved finder checkpoint and "
+            "restarts provider discovery and account validation.",
+            flush=True,
+        )
+        try:
+            answer = input("Continue and discard saved discovery progress? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print("Discovery refresh cancelled; saved progress was not changed.", flush=True)
+            return
     try:
-        asyncio.run(SolanaPoolFinder().run())
+        asyncio.run(SolanaPoolFinder(
+            full_rpc_scan=args.full_rpc_scan,
+            refresh_discovery=args.refresh_discovery,
+        ).run())
     except KeyboardInterrupt:
         logger.info("Pool finder stopped")
 

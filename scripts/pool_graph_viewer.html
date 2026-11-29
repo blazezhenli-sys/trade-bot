@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pool Graph Navigator</title>
+<style>
+:root{color-scheme:dark;--bg:#10151c;--panel:#19212b;--line:#303b49;--text:#e6edf5;--muted:#9eacbb;--accent:#69b7ff;--green:#62d6a4;--orange:#f3b86a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:center;flex-wrap:wrap}h1{font-size:19px;margin:0}button,input,select{background:#111923;color:var(--text);border:1px solid var(--line);border-radius:7px;padding:9px 11px;font:inherit}button{cursor:pointer}button:hover{border-color:var(--accent)}input[type=file]{max-width:330px}.layout{display:grid;grid-template-columns:minmax(280px,360px) 1fr;min-height:calc(100vh - 72px)}aside{padding:16px;border-right:1px solid var(--line);background:var(--panel)}main{padding:22px;min-width:0}.row{display:flex;gap:8px;margin:10px 0}.row>*{min-width:0;flex:1}.muted{color:var(--muted)}.small{font-size:12px}.status{margin-left:auto;color:var(--muted)}.focus{font-size:18px;overflow-wrap:anywhere}.stats{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}.pill{border:1px solid var(--line);background:#131a23;border-radius:20px;padding:5px 10px;color:var(--muted)}.section{margin-top:18px}.section h2{font-size:14px;color:var(--muted);font-weight:600;margin:0 0 8px}.list{display:flex;flex-direction:column;gap:7px}.item{background:#131a23;border:1px solid var(--line);border-radius:8px;padding:10px;text-align:left;width:100%;overflow-wrap:anywhere}.item:hover{border-color:var(--accent)}.itemhead{display:flex;justify-content:space-between;gap:10px}.badge{font-size:11px;color:var(--green)}.badge.out{color:var(--orange)}.dex{color:var(--muted);font-size:12px;margin-top:3px}.empty{padding:24px;border:1px dashed var(--line);border-radius:10px;color:var(--muted);max-width:760px}#matches{position:absolute;z-index:2;background:var(--panel);border:1px solid var(--line);border-radius:8px;max-height:55vh;overflow:auto;display:none;width:min(500px,90vw)}#matches button{display:block;width:100%;text-align:left;border:0;border-radius:0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.toolbar{position:relative;display:flex;gap:8px;flex-wrap:wrap}.toolbar input{width:min(460px,60vw)}
+@media(max-width:760px){.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line)}.status{width:100%;margin:0}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Pool Graph Navigator</h1>
+  <label class="small">Load graph JSON <input id="file" type="file" accept=".json,application/json"></label>
+  <span id="status" class="status">Choose the pool_graph.json export to begin.</span>
+</header>
+<div class="layout">
+<aside>
+  <div class="toolbar"><input id="search" placeholder="Find mint or pool address" autocomplete="off"><div id="matches"></div></div>
+  <div class="row"><button id="back" disabled>← Back</button><button id="forward" disabled>Forward →</button></div>
+  <div class="row"><button id="root">Focus wSOL</button><select id="eligibility"><option value="all">All pools</option><option value="eligible">Eligible only</option><option value="excluded">Excluded only</option></select></div>
+  <div class="muted small">Select a connected mint to move through the graph. Pools are shown as edges between mints.</div>
+</aside>
+<main>
+  <div id="welcome" class="empty">Load the JSON graph export. The viewer keeps the full graph in memory but displays only the current mint and its directly connected pools.</div>
+  <div id="view" hidden>
+    <div class="muted small">CURRENT MINT</div><div id="mint" class="focus"></div>
+    <div id="stats" class="stats"></div>
+    <section class="section"><h2>Connected pools and neighboring mints</h2><div id="edges" class="list"></div></section>
+  </div>
+</main>
+</div>
+<script>
+(()=>{
+ const SOL='So11111111111111111111111111111111111111112';
+ const $=id=>document.getElementById(id);
+ let graph=null, adjacency=new Map(), poolIndex=new Map(), history=[], cursor=-1;
+ const short=s=>s.length>32?s.slice(0,12)+'…'+s.slice(-8):s;
+ function setStatus(s){$('status').textContent=s}
+ function focusMint(mint,push=true){if(!graph||!adjacency.has(mint))return;if(push){history=history.slice(0,cursor+1);history.push(mint);cursor++}render();$('back').disabled=cursor<=0;$('forward').disabled=cursor>=history.length-1}
+ function render(){const mint=history[cursor], filter=$('eligibility').value; $('welcome').hidden=true;$('view').hidden=false;$('mint').textContent=mint;$('mint').title=mint;
+   const edges=(adjacency.get(mint)||[]).filter(e=>filter==='all'||(filter==='eligible'?e.eligible:!e.eligible));
+   $('stats').innerHTML=`<span class="pill">${edges.length.toLocaleString()} connected pools shown</span><span class="pill">${(adjacency.get(mint)||[]).length.toLocaleString()} total degree</span>`;
+   const list=$('edges');list.replaceChildren(); if(!edges.length){list.innerHTML='<div class="empty">No connected pools match this filter.</div>';return}
+   edges.sort((a,b)=>Number(b.eligible)-Number(a.eligible)||a.dex_id.localeCompare(b.dex_id)||a.pool_address.localeCompare(b.pool_address));
+   for(const e of edges){const other=e.source===mint?e.target:e.source;const card=document.createElement('div');card.className='item';
+     const head=document.createElement('div');head.className='itemhead';const pool=document.createElement('strong');pool.textContent=short(e.pool_address);pool.title=e.pool_address;const badge=document.createElement('span');badge.className='badge '+(e.eligible?'':'out');badge.textContent=e.eligible?'Eligible':'Excluded';head.append(pool,badge);
+     const dex=document.createElement('div');dex.className='dex';dex.textContent=e.dex_id+' · pool endpoints';const btn=document.createElement('button');btn.className='item';btn.style.marginTop='8px';btn.textContent=short(other)+'  →';btn.title='Navigate to '+other;btn.onclick=()=>focusMint(other);card.append(head,dex,btn);
+     const countBtn=document.createElement('button');countBtn.className='item';countBtn.style.marginTop='6px';countBtn.textContent='Count adjacent mints';
+     const countResult=document.createElement('div');countResult.className='dex';
+     countBtn.onclick=()=>{const left=e.source,right=e.target;const leftEdges=(adjacency.get(left)||[]).filter(x=>x.pool_address!==e.pool_address);const rightEdges=(adjacency.get(right)||[]).filter(x=>x.pool_address!==e.pool_address);const leftNeighbors=new Set(leftEdges.map(x=>x.source===left?x.target:x.source));const rightNeighbors=new Set(rightEdges.map(x=>x.source===right?x.target:x.source));const combined=new Set([...leftNeighbors,...rightNeighbors]);const combinedPools=new Set([...leftEdges,...rightEdges].map(x=>x.pool_address));countResult.textContent=`${leftNeighbors.size} other mint(s) / ${leftEdges.length} pool(s) at this endpoint · ${rightNeighbors.size} other mint(s) / ${rightEdges.length} pool(s) at the other · ${combined.size} distinct mints / ${combinedPools.size} pools total`};
+     card.append(countBtn,countResult);list.append(card)
+   }
+ }
+ $('file').onchange=async ev=>{const f=ev.target.files[0];if(!f)return;setStatus(`Loading ${f.name} (${(f.size/1048576).toFixed(1)} MB)…`);try{graph=JSON.parse(await f.text());adjacency=new Map();poolIndex=new Map();for(const e of graph.edges||[]){if(!e.source||!e.target)continue;for(const m of [e.source,e.target]){if(!adjacency.has(m))adjacency.set(m,[]);adjacency.get(m).push(e)}poolIndex.set(e.pool_address,e)}history=[];cursor=-1;setStatus(`${graph.edges.length.toLocaleString()} pools · ${graph.nodes.length.toLocaleString()} mints loaded`);focusMint(adjacency.has(SOL)?SOL:graph.nodes[0]);}catch(err){setStatus('Could not read graph JSON: '+err.message)}};
+ $('root').onclick=()=>focusMint(SOL);$('eligibility').onchange=()=>{if(cursor>=0)render()};$('back').onclick=()=>{if(cursor>0){cursor--;render();$('back').disabled=cursor<=0;$('forward').disabled=false}};$('forward').onclick=()=>{if(cursor<history.length-1){cursor++;render();$('back').disabled=false;$('forward').disabled=cursor>=history.length-1}};
+ $('search').oninput=()=>{const q=$('search').value.trim().toLowerCase(),box=$('matches');box.replaceChildren();if(!q||!graph){box.style.display='none';return}const found=[];for(const m of graph.nodes){if(m.toLowerCase().includes(q)){found.push({type:'Mint',value:m});if(found.length>=12)break}}if(found.length<12)for(const [p,e] of poolIndex){if(p.toLowerCase().includes(q)){found.push({type:'Pool',value:p,edge:e});if(found.length>=12)break}}for(const x of found){const b=document.createElement('button');b.textContent=x.type+': '+x.value;b.onclick=()=>{box.style.display='none';$('search').value=x.value;if(x.type==='Mint')focusMint(x.value);else focusMint(x.edge.source)};box.append(b)}box.style.display=found.length?'block':'none'};
+ document.addEventListener('click',e=>{if(!e.target.closest('.toolbar'))$('matches').style.display='none'});
+})();
+</script>
+</body>
+</html>

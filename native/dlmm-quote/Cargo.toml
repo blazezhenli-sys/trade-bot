@@ -3,11 +3,21 @@ name = "dlmm-quote-bridge"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "pump-swap-builder"
+path = "src/pump_swap_builder.rs"
+
+[[bin]]
+name = "meteora-dlmm-builder"
+path = "src/meteora_dlmm_builder.rs"
+
 [dependencies]
 anyhow = "1"
+anchor-lang = "0.31"
 base64 = "0.22"
 commons = { git = "https://github.com/MeteoraAg/dlmm-sdk.git", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1", package = "commons" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+pump-rust-client = { version = "0.5.0", default-features = false }
 solana-sdk = "2.1"
 spl-token = { version = "7", features = ["no-entrypoint"] }
