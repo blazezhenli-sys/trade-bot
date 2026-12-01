@@ -15,7 +15,7 @@ def test_base_registry_and_chain_neutral_market_discovery(tmp_path) -> None:
             "0x" + "00" * 12 + "22" * 20,
             "0x" + format(3000, "064x"),
         ],
-        "data": "0x" + format(int("33" * 20, 16), "064x") + format(60, "064x"),
+        "data": "0x" + format(60, "064x") + format(int("33" * 20, 16), "064x"),
     }
 
     class Rpc:
@@ -44,6 +44,8 @@ def test_base_registry_and_chain_neutral_market_discovery(tmp_path) -> None:
     assert health["ready"] is True
     assert markets[0]["protocol"] == "uniswap_v3"
     assert markets[0]["fee"] == 3000
+    assert markets[0]["address"] == "0x" + "33" * 20
+    assert markets[0]["metadata"]["tick_spacing"] == 60
     assert markets[0]["token0"] == "0x" + "11" * 20
     assert provider.get_routes() == []
     assert "base" in list_providers()
@@ -120,6 +122,22 @@ def test_uniswap_v4_quote_uses_v4_quoter_tuple_encoding() -> None:
     result = adapter.quote(pool, pool["token0"], 1000, Rpc())
     assert result["amount_out"] == 123
     assert result["token_out"] == pool["token1"]
+
+
+def test_uniswap_v4_validation_uses_pool_manager_liquidity() -> None:
+    pool = {
+        "protocol": "uniswap_v4",
+        "address": "0x" + "11" * 20,
+        "tokens": [
+            {"address": "0x" + "22" * 20, "decimals": 18, "balance_raw": None},
+            {"address": "0x" + "33" * 20, "decimals": 6, "balance_raw": None},
+        ],
+        "active_liquidity": 1,
+        "price_token1_per_token0": 1.0,
+    }
+    assert EvmProvider._pool_validation(pool)["valid"] is True
+    pool["active_liquidity"] = 0
+    assert EvmProvider._pool_validation(pool)["valid"] is False
 
 
 def test_evm_pool_catalog_survives_provider_restart(tmp_path) -> None:

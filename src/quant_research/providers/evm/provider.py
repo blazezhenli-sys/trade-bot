@@ -85,7 +85,12 @@ class UniswapV3Adapter:
         if len(topics) < 4:
             return None
         token0, token1 = "0x" + topics[1][-40:], "0x" + topics[2][-40:]
-        fee, pool = int(topics[3], 16), _address(_word(data, 0))
+        fee = int(topics[3], 16)
+        # PoolCreated data is (int24 tickSpacing, address pool).
+        tick_spacing = _word(data, 0)
+        if tick_spacing & (1 << 23):
+            tick_spacing -= 1 << 24
+        pool = _address(_word(data, 1))
         return {
             "id": f"{chain_id}:{self.protocol_id}:{pool.lower()}",
             "chain_id": chain_id,
@@ -95,7 +100,7 @@ class UniswapV3Adapter:
             "token1": token1.lower(),
             "fee": fee,
             "liquidity": None,
-            "metadata": {"tick_spacing": _word(data, 1)},
+            "metadata": {"tick_spacing": tick_spacing},
         }
 
     def quote(self, pool: dict[str, Any], token_in: str, amount_in: int, rpc: JsonRpcClient) -> dict[str, Any]:
@@ -479,7 +484,11 @@ class EvmProvider:
                 pool.setdefault("observed_at", None)
             self._routes = self._calculate_routes()
             self._quote_samples_cache = (0.0, [])
-            self._last_success_at = observed_at
+            # Freshness describes completion of this refresh, not its start.
+            # A one-shot block scan may take longer than the dashboard polling
+            # interval while still returning a fresh catalog.
+            completed_at = time.time()
+            self._last_success_at = completed_at
             self._last_head_block = head
             valid_count = sum(pool["validation"]["valid"] for pool in self._markets)
             self._health = {
@@ -492,7 +501,7 @@ class EvmProvider:
                 "from_block": start,
                 "last_scanned_block": head,
                 "catalog_path": str(self.catalog_path),
-                "observed_at": observed_at,
+                "observed_at": completed_at,
                 "freshness_seconds": 0.0,
                 "last_success_at": observed_at,
                 "validated_market_count": valid_count,
@@ -604,8 +613,14 @@ class EvmProvider:
                 decimals, balance = token.get("decimals"), token.get("balance_raw")
                 if not isinstance(decimals, int) or not 0 <= decimals <= 36:
                     reasons.append(f"token{index} decimals unavailable or out of range")
-                if not isinstance(balance, int) or balance < 0:
+                if pool.get("protocol") != "uniswap_v4" and (
+                    not isinstance(balance, int) or balance < 0
+                ):
                     reasons.append(f"token{index} balance unavailable")
+        if pool.get("protocol") == "uniswap_v4":
+            liquidity = pool.get("active_liquidity")
+            if not isinstance(liquidity, int) or liquidity <= 0:
+                reasons.append("active liquidity unavailable or empty")
         price = pool.get("price_token1_per_token0")
         if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
             reasons.append(pool.pop("price_validation_error", "pool price unavailable or invalid"))
