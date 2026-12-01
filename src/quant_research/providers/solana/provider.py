@@ -9,8 +9,10 @@ from ...dex_market_data import SolanaDexMarketMonitor
 
 class SolanaProvider:
     chain_id = "solana"
+    family_id = "solana"
 
-    def __init__(self, monitor: SolanaDexMarketMonitor | None = None) -> None:
+    def __init__(self, *, chain_id: str = "solana", monitor: SolanaDexMarketMonitor | None = None) -> None:
+        self.chain_id = chain_id
         self.monitor = monitor or SolanaDexMarketMonitor()
 
     async def start(self, *, onchain: bool = True) -> None:

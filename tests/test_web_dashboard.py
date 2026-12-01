@@ -12,7 +12,7 @@ from quant_research.web_dashboard import (
     _opportunity_rows,
 )
 from quant_research.chain_adapters import SOLANA_ADAPTER
-from quant_research.providers import get_provider, list_providers
+from quant_research.providers import get_provider, list_families, list_providers, register_chain, register_family
 
 
 def _quote(timestamp: pd.Timestamp, received_at: pd.Timestamp) -> CryptoQuoteSnapshot:
@@ -33,6 +33,8 @@ def test_solana_adapter_advertises_chain_contract() -> None:
     metadata = SOLANA_ADAPTER.metadata()
 
     assert metadata["id"] == "solana"
+    assert metadata["family"] == "solana"
+    assert metadata["interfaces"] == ["lifecycle", "market_data", "discovery"]
     assert metadata["base_asset"]["symbol"] == "SOL"
     assert metadata["capabilities"] == {
         "markets": True,
@@ -52,9 +54,38 @@ def test_solana_provider_uses_standard_market_and_route_methods() -> None:
 
     provider = get_provider("solana", monitor=Monitor())
 
-    assert list_providers() == ("solana",)
+    assert "solana" in list_providers()
     assert provider.get_markets() == ([], {"ready": True})
     assert provider.get_routes() == [{"id": "route-1"}]
+    assert provider.chain_id == "solana"
+    assert provider.family_id == "solana"
+
+
+def test_family_factory_can_serve_multiple_network_ids() -> None:
+    class FakeEvmProvider:
+        def __init__(self, *, chain_id: str, rpc_url: str) -> None:
+            self.chain_id = chain_id
+            self.rpc_url = rpc_url
+
+    register_family("test-evm", FakeEvmProvider)
+    register_chain("test-ethereum", "test-evm")
+    register_chain("test-base", "test-evm")
+
+    ethereum = get_provider("test-ethereum", rpc_url="https://ethereum.invalid")
+    base = get_provider("test-base", rpc_url="https://base.invalid")
+
+    assert ethereum.chain_id == "test-ethereum"
+    assert base.chain_id == "test-base"
+    assert type(ethereum) is type(base)
+    assert ethereum.rpc_url != base.rpc_url
+    assert "evm" in list_families()
+
+
+def test_unimplemented_family_reports_clear_error() -> None:
+    register_chain("test-future-network", "evm")
+
+    with pytest.raises(ValueError, match="No provider implementation registered for family: evm"):
+        get_provider("test-future-network")
 
 
 def test_opportunity_uses_connected_quiet_quote() -> None:

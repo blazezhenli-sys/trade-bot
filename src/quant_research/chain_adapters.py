@@ -26,6 +26,7 @@ class SolanaAdapter:
     """Metadata boundary for the existing Solana market monitor and execution."""
 
     chain_id = "solana"
+    family_id = "solana"
     label = "Solana"
     capabilities = ChainCapabilities(wallet=True, execution=True)
 
@@ -35,6 +36,8 @@ class SolanaAdapter:
 
         return {
             "id": self.chain_id,
+            "family": self.family_id,
+            "interfaces": ["lifecycle", "market_data", "discovery"],
             "label": self.label,
             "network": solana_cluster(),
             "base_asset": {"id": WRAPPED_SOL_MINT, "symbol": "SOL", "label": "wSOL"},
