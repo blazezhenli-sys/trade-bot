@@ -33,6 +33,7 @@ dev = [
 [project.scripts]
 crypto-dashboard = "quant_research.web_dashboard:main"
 solana-pool-finder = "quant_research.solana_pool_finder:main"
+pool-finder = "quant_research.solana_pool_finder:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/quant_research"]

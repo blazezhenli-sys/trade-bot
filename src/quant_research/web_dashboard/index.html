@@ -783,7 +783,9 @@
                 : estimate.all_in_available
                   ? `Quoted: ${amount(estimate.best_size)} ${symbols.get(cycle.mints[0]) || 'SOL'} in → ${amount(estimate.amount_out)} ${symbols.get(cycle.mints[cycle.mints.length - 1]) || 'SOL'} out · net profit ${solAmount(profit)} (${netBps(estimate.return_bps)}) · network fee ${solAmount(estimate.network_fee_sol)}`
                   : unavailableQuote(estimate);
-              return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...cycle.pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(cycle.id)}"><strong>${escapeHtml(path)} · ${cycle.pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${quote}</small><small>${escapeHtml(priorityFeeDetails(estimate))}</small></button>${simulateButton(estimate)}</div>`;
+              const monitoring = cycle.readiness ? `Monitoring · ${cycle.live_pool_count || 0}/${cycle.pools.length} live · ${cycle.quote_ready_pool_count || 0}/${cycle.pools.length} quote-ready · ${escapeHtml(cycle.confidence || 'low')} confidence` : '';
+              const blockers = (cycle.blockers || []).join(' · ');
+              return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...cycle.pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(cycle.id)}"><strong>${escapeHtml(path)} · ${cycle.pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${escapeHtml(monitoring)}</small>${blockers ? `<small>Blockers: ${escapeHtml(blockers)}</small>` : ''}<small>${quote}</small><small>${escapeHtml(priorityFeeDetails(estimate))}</small></button>${simulateButton(estimate)}</div>`;
             }};
         });
         const estimateCards = estimates.filter(row => !matched.has((row.pool_addresses || []).join('|'))).map((row, index) => {

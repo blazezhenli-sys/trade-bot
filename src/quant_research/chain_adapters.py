@@ -51,3 +51,23 @@ class SolanaAdapter:
 
 
 SOLANA_ADAPTER = SolanaAdapter()
+
+
+class EvmAdapter:
+    """Chain metadata for an EVM network without implying wallet support."""
+
+    chain_id = "base"
+    family_id = "evm"
+    label = "Base"
+    capabilities = ChainCapabilities(wallet=False, execution=False)
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "id": self.chain_id, "family": self.family_id, "interfaces": ["lifecycle", "market_data", "discovery"],
+            "label": self.label, "network": {"chain_id": 8453, "name": "Base", "native_symbol": "ETH"},
+            "base_asset": {"id": "native:8453", "symbol": "ETH", "label": "Ether"},
+            "capabilities": {"markets": True, "route_quotes": True, "wallet": False, "execution": False},
+        }
+
+
+BASE_ADAPTER = EvmAdapter()

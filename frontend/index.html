@@ -317,7 +317,11 @@
       const providers = new Map();
       let activeProviderId = null;
       const providerConnections = new Map();
-      const apiUrl = (path, provider = providers.get(activeProviderId)) => `${provider?.apiBase || configuredApiBase}${path}`;
+      const apiUrl = (path, provider = providers.get(activeProviderId)) => {
+        const url = `${provider?.apiBase || configuredApiBase}${path}`;
+        if (!provider?.metadata?.id) return url;
+        return `${url}${url.includes('?') ? '&' : '?'}chain_id=${encodeURIComponent(provider.metadata.id)}`;
+      };
       const socketUrl = (path, provider) => {
         if (provider?.wsUrl) return provider.wsUrl.replace(/\/$/, '') + path;
         const apiBase = provider?.apiBase || configuredApiBase;
@@ -805,6 +809,7 @@
               const poolList = cycle.pools.map(pool => pool.slice(0, 8) + '…').join(' · ');
               const colorClass = !estimate || !estimate.all_in_available ? 'unquoted' : profit > 0 ? 'profitable' : 'unprofitable';
               const quote = !estimate ? 'No quote estimate for this cycle'
+                : estimate.evm_quote ? `Indicative quote: ${Number(estimate.amount_in).toLocaleString()} ${escapeHtml(estimate.token_symbol)} in → ${Number(estimate.amount_out).toLocaleString()} ${escapeHtml(estimate.token_symbol)} out · ${Number(estimate.profit_pct) >= 0 ? '+' : ''}${Number(estimate.profit_pct).toFixed(4)}% before gas`
                 : estimate.all_in_available
                   ? `Quoted: ${amount(estimate.best_size)} ${symbols.get(cycle.mints[0]) || 'SOL'} in → ${amount(estimate.amount_out)} ${symbols.get(cycle.mints[cycle.mints.length - 1]) || 'SOL'} out · net profit ${solAmount(profit)} (${netBps(estimate.return_bps)}) · network fee ${solAmount(estimate.network_fee_sol)}`
                   : unavailableQuote(estimate);
@@ -1376,7 +1381,8 @@
           clearTimeout(quoteReconnectTimer);
           quoteReconnectTimer = null;
         }
-        const socket = new WebSocket(socketUrl('/ws/quotes', provider));
+        const wsBase = socketUrl('/ws/quotes', provider);
+        const socket = new WebSocket(`${wsBase}${wsBase.includes('?') ? '&' : '?'}chain_id=${encodeURIComponent(provider.id)}`);
         const connection = providerConnections.get(provider.id) || {provider};
         connection.socket = socket;
         providerConnections.set(provider.id, connection);

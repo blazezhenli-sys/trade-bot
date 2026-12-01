@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .evm import FAMILY_ID as EVM_FAMILY_ID
+from .evm import EvmProvider, FAMILY_ID as EVM_FAMILY_ID
 from .solana import SolanaProvider
 
 ProviderFactory = Callable[..., Any]
@@ -71,4 +71,5 @@ register_family("solana", SolanaProvider)
 register_chain("solana", "solana")
 # Reserved family boundary: network IDs can be registered here when an EVM
 # adapter is introduced, all using the same factory and read-only interfaces.
-register_family(EVM_FAMILY_ID)
+register_family(EVM_FAMILY_ID, EvmProvider)
+register_chain("base", EVM_FAMILY_ID)
