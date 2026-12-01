@@ -11,6 +11,7 @@ import logging
 import os
 from collections import Counter
 from threading import Lock
+from typing import Iterable
 
 import pandas as pd
 import time
@@ -38,6 +39,7 @@ from .dex_market_data import (
     STABLECOIN_MINTS,
     SolanaProgramPoolDiscovery,
 )
+from .solana_config import solana_cluster
 
 logger = logging.getLogger(__name__)
 
@@ -86,9 +88,14 @@ class SolanaPoolIndexDiscovery:
         found: dict[str, list[str]] = {dex: [] for dex in SOLANA_DEX_PROGRAMS}
         if provider == "raydium":
             # One endpoint covers both Raydium AMM programs.
+            api_host = (
+                "https://api-v3-devnet.raydium.io"
+                if solana_cluster() == "devnet"
+                else "https://api-v3.raydium.io"
+            )
             for page in range(1, int(os.getenv("SOLANA_RAYDIUM_MAX_PAGES", "40")) + 1):
                 query = urlencode({"poolType": "standard", "poolSortField": "liquidity", "sortType": "desc", "pageSize": 1000, "page": page})
-                payload = self._json(f"https://api-v3.raydium.io/pools/info/list?{query}")
+                payload = self._json(f"{api_host}/pools/info/list?{query}")
                 if payload.get("success") is False: raise RuntimeError(f"Raydium rejected page {page}: {payload}")
                 data = payload.get("data") or {}
                 rows = data.get("data") if isinstance(data, dict) else None
@@ -106,9 +113,14 @@ class SolanaPoolIndexDiscovery:
                 if not data.get("hasNextPage") or not rows: break
         elif provider == "meteora":
             min_tvl = os.getenv("SOLANA_METEORA_MIN_TVL_USD", "100")
+            api_host = (
+                "https://damm-v2-api.dev.metdev.io"
+                if solana_cluster() == "devnet"
+                else "https://damm-v2.datapi.meteora.ag"
+            )
             for page in range(1, int(os.getenv("SOLANA_METEORA_MAX_PAGES", "40")) + 1):
                 query = urlencode({"page": page, "page_size": 1000, "sort_by": "tvl:desc", "filter_by": f"tvl>{min_tvl}"})
-                payload = self._json(f"https://damm-v2.datapi.meteora.ag/pools?{query}")
+                payload = self._json(f"{api_host}/pools?{query}")
                 rows = payload.get("data")
                 if not isinstance(rows, list): raise ValueError("Meteora response missing data list")
                 pools_before_page = len(found["meteora-damm-v2"])
@@ -143,10 +155,15 @@ class SolanaPoolIndexDiscovery:
                 if not has_next: break
         elif provider == "launchlab":
             cursor = None
+            api_host = (
+                "https://launch-mint-v1-devnet.raydium.io"
+                if solana_cluster() == "devnet"
+                else "https://launch-mint-v1.raydium.io"
+            )
             for page in range(1, int(os.getenv("SOLANA_LAUNCHLAB_MAX_PAGES", "100")) + 1):
                 params = {"sort": "marketCap", "size": 100, "includeNsfw": "false", "platformId": "PlatformWhiteList"}
                 if cursor: params["nextPageId"] = cursor
-                payload = self._json("https://launch-mint-v1.raydium.io/get/list?" + urlencode(params))
+                payload = self._json(f"{api_host}/get/list?" + urlencode(params))
                 data = payload.get("data") or {}
                 rows = data.get("rows")
                 if not isinstance(rows, list): raise ValueError("LaunchLab response missing data.rows list")
@@ -159,13 +176,27 @@ class SolanaPoolIndexDiscovery:
                 if not cursor or not rows: break
         return {dex: list(dict.fromkeys(ids)) for dex, ids in found.items()}
 
-    def discover(self, completed=None, on_provider_complete=None) -> dict[str, list[str]]:
-        providers = ("raydium", "meteora", "pumpswap", "launchlab")
-        provider_results = dict(completed or {})
-        with ThreadPoolExecutor(max_workers=len(providers), thread_name_prefix="pool-index") as executor:
+    def discover(
+        self,
+        completed=None,
+        on_provider_complete=None,
+        *,
+        providers: Iterable[str] | None = None,
+    ) -> dict[str, list[str]]:
+        selected_providers = tuple(
+            providers or ("raydium", "meteora", "pumpswap", "launchlab")
+        )
+        provider_results = {
+            provider: result
+            for provider, result in (completed or {}).items()
+            if provider in selected_providers
+        }
+        with ThreadPoolExecutor(
+            max_workers=max(1, len(selected_providers)), thread_name_prefix="pool-index"
+        ) as executor:
             futures = {
                 executor.submit(self.discover_provider, provider): provider
-                for provider in providers if provider not in provider_results
+                for provider in selected_providers if provider not in provider_results
             }
             for future in as_completed(futures):
                 provider = futures[future]
@@ -195,9 +226,15 @@ class SolanaPoolFinder:
         self.rpc = SolanaProgramPoolDiscovery()
         self.discovery = SolanaPoolIndexDiscovery(float(os.getenv("SOLANA_DISCOVERY_TIMEOUT_SECONDS", "20")))
         self._discovery_checkpoint = Path(str(self.catalog.path) + ".finder-checkpoint.jsonl")
-        self.min_quote_reserve_sol = max(
-            0.0, float(os.getenv("SOLANA_POOL_MIN_QUOTE_RESERVE_SOL", "20"))
-        )
+        cluster_prefix = f"SOLANA_{solana_cluster().upper().replace('-', '_')}"
+        minimum_reserve = os.getenv(f"{cluster_prefix}_POOL_MIN_QUOTE_RESERVE_SOL")
+        if minimum_reserve is None and solana_cluster() == "mainnet-beta":
+            minimum_reserve = os.getenv("SOLANA_POOL_MIN_QUOTE_RESERVE_SOL")
+        if minimum_reserve is None:
+            minimum_reserve = "0.1" if solana_cluster() == "devnet" else "20"
+        self.min_quote_reserve_sol = max(0.0, float(minimum_reserve))
+        # The DEX index APIs used by the default discovery path list mainnet
+        # pools. On devnet, scan the selected RPC directly instead.
         self.full_rpc_scan = full_rpc_scan
         self.refresh_discovery = refresh_discovery
         self._markets = {market.pool_address: market for market in markets}
@@ -291,7 +328,16 @@ class SolanaPoolFinder:
                 checkpoint.flush()
                 os.fsync(checkpoint.fileno())
 
-        by_dex = self.discovery.discover(completed_providers, save_provider_results)
+        providers = (
+            ("raydium", "meteora", "launchlab")
+            if solana_cluster() == "devnet"
+            else ("raydium", "meteora", "pumpswap", "launchlab")
+        )
+        by_dex = self.discovery.discover(
+            completed_providers,
+            save_provider_results,
+            providers=providers,
+        )
         for dex_id, addresses in sorted(by_dex.items()):
             logger.info("Native DEX index results: dex=%s pools=%d", dex_id, len(addresses))
         pool_addresses = list(dict.fromkeys(address for addresses in by_dex.values() for address in addresses))
@@ -874,7 +920,8 @@ class SolanaPoolFinder:
                 self._discovery_checkpoint.unlink(missing_ok=True)
                 logger.info("Refreshing provider and RPC account snapshots")
             logger.info(
-                "Starting pool finder for %d DEX programs; known pools=%d; catalog=%s",
+                "Starting pool finder for cluster=%s with %d DEX programs; known pools=%d; catalog=%s",
+                solana_cluster(),
                 len(SOLANA_DEX_PROGRAMS),
                 len(self.known_pools),
                 self.catalog.path,
@@ -894,12 +941,20 @@ class SolanaPoolFinder:
                 logger.info("Full RPC scan decoded %d pool candidates", len(discoveries))
             else:
                 logger.info(
-                    "Starting native DEX index discovery "
-                    "(Raydium, Meteora DAMM v2, PumpSwap via DexPaprika, LaunchLab)"
+                    "Starting cluster-specific DEX index discovery"
                 )
                 discoveries = await asyncio.to_thread(
                     self._discover_indexed_pool_candidates
                 )
+                if solana_cluster() == "devnet":
+                    logger.info(
+                        "Scanning PumpSwap pools directly via Devnet RPC; no Devnet index is configured"
+                    )
+                    pump_swap_discoveries = await asyncio.to_thread(
+                        self.rpc.discover,
+                        dex_ids=("pumpswap",),
+                    )
+                    discoveries.extend(pump_swap_discoveries)
             if any(discovery.dex_id == "meteora-damm-v2" for discovery in discoveries):
                 try:
                     self._current_slot = await asyncio.to_thread(self.rpc.current_slot)

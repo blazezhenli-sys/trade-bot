@@ -58,8 +58,8 @@ def build_pumpswap_instruction(
     quote_token_program: str,
     amount_in: int,
     minimum_amount_out: int,
-) -> SwapInstruction:
-    """Build a PumpSwap v2 exact-in instruction from confirmed raw account data."""
+) -> tuple[SwapInstruction, str, str]:
+    """Build a PumpSwap v2 instruction and return its buyback wallet and quote mint."""
     payload = {
         "pool_address": pool_address,
         "pool_data": base64.b64encode(pool_data).decode("ascii"),
@@ -81,6 +81,10 @@ def build_pumpswap_instruction(
             timeout=30,
         )
         raw: Any = json.loads(result.stdout)
+        if not raw.get("buyback_fee_recipient") or not raw.get("quote_mint"):
+            raise TransactionBuildError(
+                "PumpSwap Rust builder is outdated; rebuild native/dlmm-quote"
+            )
         data = base64.b64decode(raw["data"], validate=True)
         accounts = tuple(
             AccountMeta(
@@ -90,7 +94,11 @@ def build_pumpswap_instruction(
             )
             for account in raw["accounts"]
         )
-        return SwapInstruction(str(raw["program_id"]), accounts, data, str(raw["label"]))
+        return (
+            SwapInstruction(str(raw["program_id"]), accounts, data, str(raw["label"])),
+            str(raw["buyback_fee_recipient"]),
+            str(raw["quote_mint"]),
+        )
     except TransactionBuildError:
         raise
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:

@@ -5,21 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Account update diagnostics</title>
   <style>
-    body { max-width: 760px; margin: 8vh auto; padding: 0 24px 48px; color: #202124; font: 15px system-ui, sans-serif; }
+    :root { color-scheme: dark; }
+    body { max-width: 760px; margin: 8vh auto; padding: 0 24px 48px; background: #0b1020; color: #e5eaf3; font: 15px system-ui, sans-serif; }
     h1 { margin-bottom: 10px; font-size: 1.35rem; font-weight: 600; }
-    p, .status, .label, .row span:first-child { color: #666; }
+    p, .status, .label, .row span:first-child { color: #9aa6ba; }
     .count { margin: 24px 0 8px; font-size: clamp(4rem, 18vw, 7rem); line-height: 1; font-variant-numeric: tabular-nums; }
     .detail { margin-top: 24px; line-height: 1.55; }
-    .group { margin-top: 24px; padding-top: 14px; border-top: 1px solid #e5e7eb; }
-    .group h2 { margin: 0 0 8px; color: #333; font-size: .9rem; font-weight: 650; }
+    .group { margin-top: 24px; padding-top: 14px; border-top: 1px solid #293449; }
+    .group h2 { margin: 0 0 8px; color: #e5eaf3; font-size: .9rem; font-weight: 650; }
     .row { display: grid; grid-template-columns: minmax(190px, 250px) 1fr; gap: 12px; padding: 4px 0; }
-    .row span:last-child { overflow-wrap: anywhere; color: #222; font-variant-numeric: tabular-nums; }
-    .connected { color: #16803c; }
-    .stale { color: #b54708; }
-    .error { color: #b42318; }
+    .row span:last-child { overflow-wrap: anywhere; color: #d4dced; font-variant-numeric: tabular-nums; }
+    .connected { color: #5bd18a; }
+    .stale { color: #f3b45c; }
+    .error { color: #ff7b83; }
     .toolbar { display:flex; align-items:center; gap:12px; margin:16px 0; }
-    .toolbar button { padding:7px 11px; border:1px solid #d1d5db; border-radius:6px; background:white; cursor:pointer; }
-    .peaks { color:#333; font-size:13px; }
+    .toolbar button { padding:7px 11px; border:1px solid #3b4963; border-radius:6px; background:#17233b; color:#e5eaf3; cursor:pointer; }
+    .peaks { color:#c2ccdc; font-size:13px; }
     @media (max-width: 540px) { body { margin-top: 7vh; padding: 0 16px 36px; } .row { grid-template-columns: 1fr; gap: 0; padding: 6px 0; } }
   </style>
 </head>
@@ -33,6 +34,8 @@
   <div class="detail">
     <section class="group">
       <h2>Website feed</h2>
+      <div class="row"><span>Solana cluster</span><span id="cluster">Loading…</span></div>
+      <div class="row"><span>Cluster catalog</span><span id="catalog-path">—</span></div>
       <div class="row"><span>Endpoint</span><span id="endpoint"></span></div>
       <div class="row"><span>Last message</span><span id="last">—</span></div>
       <div class="row"><span>Pool rows in latest frame</span><span id="batch">—</span></div>
@@ -65,6 +68,20 @@
     const $ = selector => document.querySelector(selector);
     const endpoint = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/quotes`;
     $('#endpoint').textContent = endpoint;
+    fetch('/api/config', { cache: 'no-store' })
+      .then(response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then(config => {
+        const dex = config.dex || {};
+        $('#cluster').textContent = dex.cluster || 'Unknown';
+        $('#catalog-path').textContent = dex.catalog_path || 'Unavailable';
+      })
+      .catch(() => {
+        $('#cluster').textContent = 'Unavailable';
+        $('#catalog-path').textContent = 'Unavailable';
+      });
     let received = 0;
     let socket;
     let lastFrameAt = 0;
@@ -104,6 +121,9 @@
         $('#last').textContent = new Date().toLocaleTimeString();
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
+        // Route estimate notifications share this socket but have no listener
+        // health fields. Count the frame above without clearing the last snapshot.
+        if (message.type === 'route_estimates') return;
         const d = message.diagnostics || {};
         const dex = d.dex || message.dex?.health || {};
         const now=Date.now();
@@ -147,15 +167,29 @@
         const lockSummary=items=>(items||[]).slice(0,4).map(item=>`${item.location} · ${Number(item.total_ms||0).toFixed(0)} ms total / ${Number(item.avg_ms||0).toFixed(1)} ms avg / ${Number(item.max_ms||0).toFixed(1)} ms max (${item.count} holds)`).join(' · ')||'none recorded';
         $('#state-lock').textContent=`Top holders: ${lockSummary(lockInfo.holders)}. Contention wait sites: ${lockSummary(lockInfo.wait_sites)}`;
         const shortAddress=value=>value?`${value.slice(0,5)}…${value.slice(-4)}`:'?';
-        const slowRoutes=d.slow_route_evaluations||dex.slow_route_evaluations||[];
-        $('#slow-routes').textContent=slowRoutes.length?slowRoutes.map(route=>
-          `${shortAddress(route.start_mint)} ${(route.pool_protocols||[]).join('→')} · ${(route.pool_addresses||[]).map(shortAddress).join('→')} · ${Number(route.total_ms||0).toFixed(0)} ms elapsed / ${Number(route.cpu_ms||0).toFixed(0)} ms CPU · ${route.quote_calls} quotes (depth ${Number(route.quote_depth_ms||0).toFixed(0)} ms / ${Number(route.depth_quote_calls||0)} calls, optimize ${Number(route.optimizer_ms||0).toFixed(0)}, fee lookup ${Number(route.network_fee_ms||0).toFixed(0)} ms) · leg cache ${Number(route.leg_quote_cache_hits||0)} hits / ${Number(route.leg_quote_cache_misses||0)} misses · ${route.optimizer_method||'unknown'}${route.optimizer_fallback_reason?` (${route.optimizer_fallback_reason})`:''} · pools ${(route.pool_adapter_timings||[]).map(item=>`${shortAddress(item.pool_address)} ${item.adapter} ${Number(item.ms||0).toFixed(1)} ms`).join(', ')||'timing unavailable'}`
-        ).join(' · '):'Waiting for route evaluations';
+        const slowRouteRows=d.slow_route_evaluations??dex.slow_route_evaluations;
+        if(Array.isArray(slowRouteRows))$('#slow-routes').textContent=slowRouteRows.length?slowRouteRows.map(route=>{
+          const slowProbes=(route.depth_probe_slowest||[]).map(probe=>
+            `${probe.phase} ${Number(probe.elapsed_ms||0).toFixed(1)}/${Number(probe.cpu_ms||0).toFixed(1)} ms CPU @${Number(probe.amount_in_raw||0).toLocaleString()}${probe.quoteable?' ok':` ${String(probe.error||'unquoteable').slice(0,100)}`}`
+          ).join(', ');
+          const depthAdapters=(route.depth_pool_adapter_timings||[]).map(item=>
+            `${shortAddress(item.pool_address)} ${Number(item.ms||0).toFixed(2)} ms`
+          ).join(', ');
+          const depthErrors=Object.entries(route.depth_probe_errors||{}).map(([kind,count])=>`${kind} ${count}`).join(', ');
+          const depthError=route.route_depth_error?String(route.route_depth_error).slice(0,120):'';
+          return `${shortAddress(route.start_mint)} ${(route.pool_protocols||[]).join('→')} · ${(route.pool_addresses||[]).map(shortAddress).join('→')} · ${Number(route.total_ms||0).toFixed(0)} ms elapsed / ${Number(route.cpu_ms||0).toFixed(0)} ms CPU · ${route.quote_calls} quotes (depth ${Number(route.quote_depth_ms||0).toFixed(0)} ms / ${Number(route.depth_quote_calls||0)} calls, phase CPU ${Number(route.quote_depth_cpu_ms||0).toFixed(1)} ms; max input ${Number(route.maximum_input_raw||0).toLocaleString()}, probes ${Number(route.depth_probe_quoteable_count||0)}/${Number(route.depth_probe_count||0)} quoteable, ${Number(route.depth_probe_cpu_ms||0).toFixed(1)} ms CPU, max ${Number(route.depth_probe_max_ms||0).toFixed(1)} ms${depthErrors?`, failures ${depthErrors}`:''}${depthError?`, result ${depthError}`:''}; adapters ${Number(route.depth_adapter_ms||0).toFixed(2)} ms, outside adapters ${Number(route.depth_unattributed_ms||0).toFixed(1)} ms${slowProbes?`; slow probes ${slowProbes}`:''}${depthAdapters?`; depth adapters ${depthAdapters}`:''}; optimize ${Number(route.optimizer_ms||0).toFixed(0)} ms, fee lookup ${Number(route.network_fee_ms||0).toFixed(0)} ms) · leg cache ${Number(route.leg_quote_cache_hits||0)} hits / ${Number(route.leg_quote_cache_misses||0)} misses · ${route.optimizer_method||'unknown'}${route.optimizer_fallback_reason?` (${route.optimizer_fallback_reason})`:''} · pools ${(route.pool_adapter_timings||[]).map(item=>`${shortAddress(item.pool_address)} ${item.adapter} ${Number(item.ms||0).toFixed(1)} ms`).join(', ')||'timing unavailable'}`;
+        }).join(' · '):'Waiting for route evaluations';
         const handlerWindow=d.recent_handler||dex.recent_handler||{};
         $('#busy').textContent=`${Number(handlerWindow.utilization_pct||0).toFixed(2)}% · ${handlerWindow.account_count||0} account + ${handlerWindow.program_count||0} program updates`;
-        const routeCalculations=Number(d.route_calculation_count_total??dex.route_calculation_count_total??0);
-        if(previousRouteCalculationTotal!==null)routeCalculationWindow.push({at:now,count:Math.max(0,routeCalculations-previousRouteCalculationTotal)});
-        previousRouteCalculationTotal=routeCalculations;
+        const routeCalculationTotal=d.route_calculation_count_total??dex.route_calculation_count_total;
+        if(routeCalculationTotal!==undefined&&routeCalculationTotal!==null&&Number.isFinite(Number(routeCalculationTotal))){
+          const routeCalculations=Number(routeCalculationTotal);
+          if(previousRouteCalculationTotal!==null){
+            const delta=routeCalculations-previousRouteCalculationTotal;
+            if(delta>=0)routeCalculationWindow.push({at:now,count:delta});
+          }
+          previousRouteCalculationTotal=routeCalculations;
+        }
         while(routeCalculationWindow.length&&routeCalculationWindow[0].at<now-60000)routeCalculationWindow.shift();
         const routeCalculations60s=routeCalculationWindow.reduce((sum,item)=>sum+item.count,0);
         const routeStage=stageSums.get('route_recompute')||{ms:0,calls:0};

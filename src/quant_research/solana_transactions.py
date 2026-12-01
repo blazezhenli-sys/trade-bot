@@ -1,7 +1,7 @@
-"""Solana transaction assembly primitives for quote-to-RPC simulation.
+"""Solana route transaction assembly, simulation, and signing helpers.
 
-Protocol adapters produce ordinary Solana instructions; this module is deliberately
-limited to compiling them. It never calls sendTransaction or signs with a wallet.
+Protocol adapters produce ordinary Solana instructions. Signing is used only by
+the explicit Devnet execution path; transaction submission is handled separately.
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ import hashlib
 import os
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Protocol
+
+from .solana_config import solana_program_id
 
 
 DEFAULT_SIMULATION_PAYER = "9ev5ZMiCAvguyMs8r6HbmVDjbNcgdNLLTQors1PBfNZi"
@@ -29,6 +31,7 @@ class SwapInstruction:
     accounts: tuple[AccountMeta, ...]
     data: bytes
     label: str = "swap"
+    setup_instructions: tuple[SwapInstruction, ...] = ()
 
 
 class TransactionBuildError(ValueError):
@@ -52,6 +55,204 @@ class PoolSwapBuilder(Protocol):
     ) -> SwapInstruction: ...
 
 
+_ROUTE_EXECUTOR_VERSION = 1
+_ROUTE_EXECUTOR_MAX_LEGS = 4
+_RAYDIUM_AMM_V4_PROGRAM_ID = solana_program_id(
+    "raydium-amm-v4", "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
+)
+_METEORA_DAMM_V2_PROGRAM_ID = solana_program_id(
+    "meteora-damm-v2", "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG"
+)
+_RAYDIUM_CPMM_PROGRAM_ID = solana_program_id(
+    "raydium-cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+)
+_PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+_RAYDIUM_CPMM_SWAP_BASE_INPUT_DISCRIMINATOR = hashlib.sha256(
+    b"global:swap_base_input"
+).digest()[:8]
+_PUMPSWAP_BUY_EXACT_QUOTE_IN_V2_DISCRIMINATOR = hashlib.sha256(
+    b"global:buy_exact_quote_in_v2"
+).digest()[:8]
+_PUMPSWAP_SELL_V2_DISCRIMINATOR = hashlib.sha256(b"global:sell_v2").digest()[:8]
+_SUPPORTED_TOKEN_PROGRAM_IDS = {
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+}
+
+
+def _dynamic_route_variant(
+    instruction: SwapInstruction,
+) -> tuple[int, int, int, int, int]:
+    """Return variant, input account, output account, authority, and input offset."""
+    if (
+        instruction.program_id == _RAYDIUM_AMM_V4_PROGRAM_ID
+        and instruction.label == "raydium_amm_v4_swap_base_in"
+    ):
+        if len(instruction.accounts) != 17 or len(instruction.data) != 17:
+            raise TransactionBuildError("Raydium AMM v4 route instruction has an invalid layout")
+        if instruction.data[0] != 9:
+            raise TransactionBuildError("Raydium AMM v4 route instruction is not swapBaseIn")
+        amount_offset = 1
+        amount_out_offset = 9
+        variant = 0
+        input_position, output_position, authority_position = 14, 15, 16
+    elif (
+        instruction.program_id == _METEORA_DAMM_V2_PROGRAM_ID
+        and instruction.label == "meteora_damm_v2_swap2"
+    ):
+        if len(instruction.accounts) != 14 or len(instruction.data) != 25:
+            raise TransactionBuildError("Meteora DAMM v2 route instruction has an invalid layout")
+        if (
+            instruction.data[:8] != hashlib.sha256(b"global:swap2").digest()[:8]
+            or instruction.data[24] != 0
+        ):
+            raise TransactionBuildError("Meteora DAMM v2 route instruction is not exact-in swap2")
+        amount_offset = 8
+        amount_out_offset = 16
+        variant = 1
+        input_position, output_position, authority_position = 2, 3, 8
+    elif (
+        instruction.program_id == _RAYDIUM_CPMM_PROGRAM_ID
+        and instruction.label == "raydium_cpmm_swap_base_input"
+    ):
+        if (
+            len(instruction.accounts) != 13
+            or len(instruction.data) != 24
+            or instruction.data[:8] != _RAYDIUM_CPMM_SWAP_BASE_INPUT_DISCRIMINATOR
+        ):
+            raise TransactionBuildError("Raydium CP-Swap route instruction has an invalid layout")
+        amount_offset = 8
+        amount_out_offset = 16
+        variant = 2
+        input_position, output_position, authority_position = 4, 5, 0
+    elif (
+        instruction.program_id == _PUMPSWAP_PROGRAM_ID
+        and instruction.label == "pumpswap_swap_v2"
+    ):
+        if len(instruction.accounts) != 17 or len(instruction.data) != 24:
+            raise TransactionBuildError("PumpSwap v2 route instruction has an invalid layout")
+        amount_offset = 8
+        amount_out_offset = 16
+        if instruction.data[:8] == _PUMPSWAP_BUY_EXACT_QUOTE_IN_V2_DISCRIMINATOR:
+            # Exact quote input buys the base token: quote ATA in, base ATA out.
+            variant = 3
+            input_position, output_position = 6, 5
+        elif instruction.data[:8] == _PUMPSWAP_SELL_V2_DISCRIMINATOR:
+            # Exact base input sells into the quote token.
+            variant = 4
+            input_position, output_position = 5, 6
+        else:
+            raise TransactionBuildError("PumpSwap v2 route instruction is not exact-in buy or sell")
+        authority_position = 1
+    else:
+        raise TransactionBuildError(
+            f"dynamic route executor does not support {instruction.label}"
+        )
+    amount_in = int.from_bytes(
+        instruction.data[amount_offset : amount_offset + 8], "little"
+    )
+    minimum_out = int.from_bytes(
+        instruction.data[amount_out_offset : amount_out_offset + 8], "little"
+    )
+    if amount_in <= 0 or minimum_out <= 0:
+        raise TransactionBuildError("dynamic route leg requires positive input and minimum output")
+    if not instruction.accounts[authority_position].is_signer:
+        raise TransactionBuildError("dynamic route leg authority must sign")
+    return variant, input_position, output_position, authority_position, amount_offset
+
+
+def build_dynamic_route_instruction(
+    swaps: Iterable[SwapInstruction],
+    *,
+    program_id: str,
+) -> SwapInstruction:
+    """Wrap supported pool swaps in one CPI router instruction.
+
+    The route executor patches each later swap's input amount to the actual
+    token-account balance increase from the preceding swap.
+    """
+    rows = tuple(swaps)
+    if not 2 <= len(rows) <= _ROUTE_EXECUTOR_MAX_LEGS:
+        raise TransactionBuildError(
+            f"dynamic route executor supports 2 to {_ROUTE_EXECUTOR_MAX_LEGS} legs"
+        )
+
+    outer_accounts: list[AccountMeta] = []
+    outer_indexes: dict[str, int] = {}
+
+    def add_outer_account(meta: AccountMeta) -> int:
+        index = outer_indexes.get(meta.pubkey)
+        if index is None:
+            index = len(outer_accounts)
+            if index > 0xFFFF:
+                raise TransactionBuildError("dynamic route has too many accounts")
+            outer_indexes[meta.pubkey] = index
+            outer_accounts.append(meta)
+        else:
+            previous = outer_accounts[index]
+            outer_accounts[index] = AccountMeta(
+                meta.pubkey,
+                previous.is_signer or meta.is_signer,
+                previous.is_writable or meta.is_writable,
+            )
+        return index
+
+    route_data = bytearray((_ROUTE_EXECUTOR_VERSION, len(rows)))
+    readonly_program_accounts = {"11111111111111111111111111111111"}
+    previous_output_account: str | None = None
+    previous_authority: str | None = None
+    for instruction in rows:
+        (
+            variant,
+            input_position,
+            output_position,
+            authority_position,
+            _amount_offset,
+        ) = _dynamic_route_variant(instruction)
+        input_account = instruction.accounts[input_position].pubkey
+        output_account = instruction.accounts[output_position].pubkey
+        authority = instruction.accounts[authority_position].pubkey
+        if previous_output_account is not None and input_account != previous_output_account:
+            raise TransactionBuildError(
+                "dynamic route legs do not share the same intermediate token account"
+            )
+        if previous_authority is not None and authority != previous_authority:
+            raise TransactionBuildError("dynamic route legs must use the same wallet authority")
+        previous_output_account = output_account
+        previous_authority = authority
+
+        program_index = add_outer_account(AccountMeta(instruction.program_id))
+        if len(instruction.accounts) > 0xFF:
+            raise TransactionBuildError("dynamic route leg has too many pool accounts")
+        route_data.append(variant)
+        route_data.extend(program_index.to_bytes(2, "little"))
+        route_data.append(len(instruction.accounts))
+        for account in instruction.accounts:
+            # Some SDK-generated pool instructions incorrectly request the
+            # System Program as writable. It is a program account and must be
+            # readonly when forwarded through the route executor CPI.
+            serialized_account = AccountMeta(
+                account.pubkey,
+                account.is_signer,
+                account.is_writable and account.pubkey not in readonly_program_accounts,
+            )
+            account_index = add_outer_account(serialized_account)
+            route_data.extend(account_index.to_bytes(2, "little"))
+            flags = int(serialized_account.is_writable) | (int(serialized_account.is_signer) << 1)
+            route_data.append(flags)
+        if len(instruction.data) > 0xFFFF:
+            raise TransactionBuildError("dynamic route instruction data is too large")
+        route_data.extend(len(instruction.data).to_bytes(2, "little"))
+        route_data.extend(instruction.data)
+
+    return SwapInstruction(
+        program_id,
+        tuple(outer_accounts),
+        bytes(route_data),
+        "dynamic_route_executor",
+    )
+
+
 class RouteInstructionBuilder:
     """Compose ordered per-pool swap instructions for a quoted route."""
 
@@ -70,6 +271,10 @@ class RouteInstructionBuilder:
         user: str,
         accounts_by_pool: Mapping[str, Mapping[str, Any]],
         slippage_bps: int = 50,
+        route_executor_program_id: str | None = None,
+        minimum_final_output_raw: int | None = None,
+        existing_wsol_balance_raw: int | None = None,
+        additional_wsol_sources: Iterable[tuple[str, int]] = (),
     ) -> tuple[SwapInstruction, ...]:
         """Build exact-in swaps from serialized quote legs in route order.
 
@@ -79,6 +284,7 @@ class RouteInstructionBuilder:
         """
         if not 0 <= slippage_bps < 10_000:
             raise ValueError("slippage_bps must be between 0 and 9999")
+        legs = tuple(legs)
         swaps = []
         supported_protocols = {"pumpswap", "raydium", "meteora"}
         for index, leg in enumerate(legs):
@@ -103,6 +309,12 @@ class RouteInstructionBuilder:
             if amount_in <= 0 or amount_out <= 0:
                 raise TransactionBuildError(f"route leg {index} has a non-positive quote")
             minimum_out = amount_out * (10_000 - slippage_bps) // 10_000
+            if index == len(legs) - 1 and minimum_final_output_raw is not None:
+                if minimum_final_output_raw <= 0 or minimum_final_output_raw > amount_out:
+                    raise TransactionBuildError(
+                        "route final minimum output must be positive and no greater than its quote"
+                    )
+                minimum_out = max(minimum_out, minimum_final_output_raw)
             if minimum_out <= 0:
                 raise TransactionBuildError(
                     f"route leg {index} minimum output rounds down to zero"
@@ -122,13 +334,79 @@ class RouteInstructionBuilder:
             )
         if not swaps:
             raise TransactionBuildError("route has no swap legs")
+        swap_setup_instructions = []
+        seen_setup_instructions: set[tuple[str, tuple[str, ...], bytes]] = set()
+        for swap in swaps:
+            for setup_instruction in swap.setup_instructions:
+                signature = (
+                    setup_instruction.program_id,
+                    tuple(meta.pubkey for meta in setup_instruction.accounts),
+                    setup_instruction.data,
+                )
+                if signature not in seen_setup_instructions:
+                    seen_setup_instructions.add(signature)
+                    swap_setup_instructions.append(setup_instruction)
         token_programs = {
             mint: program
             for values in accounts_by_pool.values()
             for mint, program in (values.get("token_programs_by_mint") or {}).items()
         }
-        setup = build_route_account_setup(user, legs, token_programs)
-        return tuple(setup + swaps)
+        setup = build_route_account_setup(
+            user,
+            legs,
+            token_programs,
+            existing_wsol_balance_raw=existing_wsol_balance_raw,
+            additional_wsol_sources=additional_wsol_sources,
+        )
+        if route_executor_program_id and len(swaps) > 1:
+            swaps = [
+                build_dynamic_route_instruction(
+                    swaps,
+                    program_id=route_executor_program_id,
+                )
+            ]
+        return tuple(setup + swap_setup_instructions + swaps)
+
+
+def _associated_token_account_create_instruction(
+    *,
+    payer: str,
+    owner: str,
+    mint: str,
+    token_program: str,
+    label: str,
+) -> SwapInstruction:
+    """Build an idempotent ATA create for an arbitrary token-account owner."""
+    try:
+        from solders.pubkey import Pubkey
+    except ImportError as exc:
+        raise TransactionBuildError(
+            "associated token account setup requires the 'solana-execution' extra"
+        ) from exc
+
+    system_program = "11111111111111111111111111111111"
+    associated_program = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+    ata, _ = Pubkey.find_program_address(
+        [
+            bytes(Pubkey.from_string(owner)),
+            bytes(Pubkey.from_string(token_program)),
+            bytes(Pubkey.from_string(mint)),
+        ],
+        Pubkey.from_string(associated_program),
+    )
+    return SwapInstruction(
+        associated_program,
+        (
+            AccountMeta(payer, True, True),
+            AccountMeta(str(ata), False, True),
+            AccountMeta(owner),
+            AccountMeta(mint),
+            AccountMeta(system_program),
+            AccountMeta(token_program),
+        ),
+        b"\x01",
+        label,
+    )
 
 
 class PumpSwapV2Builder:
@@ -159,9 +437,17 @@ class PumpSwapV2Builder:
             raise TransactionBuildError(
                 f"PumpSwap pool {pool_address} is missing builder inputs: {', '.join(missing)}"
             )
+        state = accounts.get("pool_state")
+        if state is None or state.dex_id != "pumpswap":
+            raise TransactionBuildError(f"PumpSwap pool {pool_address} state is unavailable")
+        for role in ("base_token_program", "quote_token_program"):
+            if str(accounts[role]) not in _SUPPORTED_TOKEN_PROGRAM_IDS:
+                raise TransactionBuildError(
+                    f"PumpSwap pool {pool_address} has unsupported {role}: {accounts[role]}"
+                )
         from .pump_swap_bridge import build_pumpswap_instruction
 
-        return build_pumpswap_instruction(
+        instruction, buyback_fee_recipient, quote_mint = build_pumpswap_instruction(
             pool_address=pool_address,
             pool_data=bytes(accounts["pool_data"]),
             global_config_data=bytes(accounts["global_config_data"]),
@@ -172,6 +458,31 @@ class PumpSwapV2Builder:
             amount_in=amount_in,
             minimum_amount_out=minimum_amount_out,
         )
+        if quote_mint != state.mint_b:
+            raise TransactionBuildError(
+                f"PumpSwap pool {pool_address} quote mint disagrees with its live pool state"
+            )
+        setup = _associated_token_account_create_instruction(
+            payer=user,
+            owner=buyback_fee_recipient,
+            mint=quote_mint,
+            token_program=str(accounts["quote_token_program"]),
+            label="create_pumpswap_buyback_fee_ata",
+        )
+        if (
+            len(instruction.accounts) != 17
+            or setup.accounts[1].pubkey != instruction.accounts[14].pubkey
+        ):
+            raise TransactionBuildError(
+                f"PumpSwap pool {pool_address} buyback ATA derivation did not match the SDK"
+            )
+        return SwapInstruction(
+            instruction.program_id,
+            instruction.accounts,
+            instruction.data,
+            instruction.label,
+            (setup,),
+        )
 
 
 class RaydiumCpmmBuilder:
@@ -179,7 +490,9 @@ class RaydiumCpmmBuilder:
 
     protocol = "raydium"
     pool_kind = "cpmm"
-    program_id = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+    program_id = solana_program_id(
+        "raydium-cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+    )
 
     def build_swap(
         self,
@@ -280,7 +593,7 @@ class RaydiumAmmV4Builder:
 
     protocol = "raydium"
     pool_kind = "cpmm"
-    program_id = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
+    program_id = _RAYDIUM_AMM_V4_PROGRAM_ID
 
     def build_swap(
         self,
@@ -301,8 +614,23 @@ class RaydiumAmmV4Builder:
             raise TransactionBuildError("Raydium AMM v4 pool state is missing")
         if not all((state.market, state.market_program, state.open_orders, raw)):
             raise TransactionBuildError("Raydium AMM v4 market account data is incomplete")
-        if market.get("owner") != state.market_program:
-            raise TransactionBuildError("Raydium AMM v4 market account owner mismatch")
+        market_owner = market.get("owner")
+        # Some Devnet AMM v4 pool states leave marketProgramId zeroed even
+        # though their referenced Serum/OpenBook market is initialized. In
+        # that case the fetched account's owner is the authoritative program
+        # for both the CPI account and market vault signer derivation.
+        system_program = "11111111111111111111111111111111"
+        market_program = (
+            market_owner
+            if state.market_program == system_program
+            else state.market_program
+        )
+        if not market_program or market_owner != market_program or market_program == system_program:
+            raise TransactionBuildError(
+                "Raydium AMM v4 market account owner mismatch "
+                f"(pool={pool.get('pool_address')}, market={state.market}, "
+                f"expected={state.market_program}, actual={market_owner})"
+            )
         raw = bytes(raw)
         if len(raw) < 349 or raw[:5] != b"serum":
             raise TransactionBuildError("Serum market account layout is invalid")
@@ -318,7 +646,7 @@ class RaydiumAmmV4Builder:
         bids, asks = str(Pubkey.from_bytes(raw[285:317])), str(Pubkey.from_bytes(raw[317:349]))
         market_vault_signer = Pubkey.create_program_address(
             [bytes(market_key), nonce.to_bytes(8, "little")],
-            Pubkey.from_string(state.market_program),
+            Pubkey.from_string(market_program),
         )
         authority, _ = Pubkey.find_program_address(
             [b"amm authority"], Pubkey.from_string(self.program_id)
@@ -350,7 +678,7 @@ class RaydiumAmmV4Builder:
             # below carry the direction of the swap.
             AccountMeta(state.vault_a, False, True),
             AccountMeta(state.vault_b, False, True),
-            AccountMeta(state.market_program),
+            AccountMeta(market_program),
             AccountMeta(state.market, False, True),
             AccountMeta(bids, False, True),
             AccountMeta(asks, False, True),
@@ -371,7 +699,9 @@ class RaydiumLaunchLabBuilder:
 
     protocol = "raydium"
     pool_kind = "cpmm"
-    program_id = "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"
+    program_id = solana_program_id(
+        "raydium-launchlab", "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"
+    )
 
     def build_swap(
         self,
@@ -481,7 +811,9 @@ class RaydiumClmmBuilder:
 
     protocol = "raydium"
     pool_kind = "clmm"
-    program_id = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+    program_id = solana_program_id(
+        "raydium-clmm", "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+    )
 
     def build_swap(
         self,
@@ -807,29 +1139,69 @@ def simulate_profitable_route(
     accounts_by_pool: Mapping[str, Mapping[str, Any]] | None = None,
     transaction_context: Mapping[str, Any] | None = None,
     slippage_bps: int = 50,
+    require_profitable: bool = True,
+    route_executor_program_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build and simulate the current best quoted opportunity; never submit it."""
+    """Build and simulate a current quoted route; never submit it."""
     payer = payer or os.environ.get("SOLANA_SIMULATION_PAYER", DEFAULT_SIMULATION_PAYER)
+    instructions = build_route_instructions(
+        opportunity,
+        payer=payer,
+        builder=builder,
+        accounts_by_pool=accounts_by_pool,
+        transaction_context=transaction_context,
+        slippage_bps=slippage_bps,
+        require_profitable=require_profitable,
+        route_executor_program_id=route_executor_program_id,
+    )
+    result = rpc.simulate_instructions(payer, instructions)
+    result["instructionLabels"] = [instruction.label for instruction in instructions]
+    result["routeExecutionMode"] = (
+        "dynamic_cpi_router"
+        if route_executor_program_id and len(opportunity.get("legs") or ()) > 1
+        else "direct_pool_instructions"
+    )
+    return result
+
+
+def build_route_instructions(
+    opportunity: Mapping[str, Any],
+    *,
+    payer: str,
+    builder: RouteInstructionBuilder,
+    accounts_by_pool: Mapping[str, Mapping[str, Any]] | None = None,
+    transaction_context: Mapping[str, Any] | None = None,
+    slippage_bps: int = 50,
+    require_profitable: bool = True,
+    route_executor_program_id: str | None = None,
+    minimum_final_output_raw: int | None = None,
+    existing_wsol_balance_raw: int | None = None,
+    additional_wsol_sources: Iterable[tuple[str, int]] = (),
+) -> tuple[SwapInstruction, ...]:
+    """Build swap and account-setup instructions for a quoted route."""
     amount_in = opportunity.get("amount_in_raw")
     amount_out = opportunity.get("amount_out_raw")
-    if amount_in is None or amount_out is None or int(amount_out) <= int(amount_in):
+    if amount_in is None or amount_out is None:
+        raise TransactionBuildError("route has no quoted input or output amount")
+    if require_profitable and int(amount_out) <= int(amount_in):
         raise TransactionBuildError("route is not currently profitable by its quote")
     legs = opportunity.get("legs")
     if not isinstance(legs, (tuple, list)) or not legs:
-        raise TransactionBuildError("profitable route has no quoted swap legs")
+        raise TransactionBuildError("route has no quoted swap legs to simulate")
     if accounts_by_pool is None:
         if transaction_context is None:
             raise TransactionBuildError("live transaction account context is required")
         accounts_by_pool = route_account_inputs_from_context(legs, transaction_context)
-    instructions = builder.build(
+    return builder.build(
         legs,
         user=payer,
         accounts_by_pool=accounts_by_pool,
         slippage_bps=slippage_bps,
+        route_executor_program_id=route_executor_program_id,
+        minimum_final_output_raw=minimum_final_output_raw,
+        existing_wsol_balance_raw=existing_wsol_balance_raw,
+        additional_wsol_sources=additional_wsol_sources,
     )
-    result = rpc.simulate_instructions(payer, instructions)
-    result["instructionLabels"] = [instruction.label for instruction in instructions]
-    return result
 
 
 def route_account_inputs_from_context(
@@ -904,6 +1276,9 @@ def build_route_account_setup(
     user: str,
     legs: Iterable[Mapping[str, Any]],
     token_programs_by_mint: Mapping[str, str],
+    *,
+    existing_wsol_balance_raw: int | None = None,
+    additional_wsol_sources: Iterable[tuple[str, int]] = (),
 ) -> list[SwapInstruction]:
     """Create idempotent user ATAs and wrap starting SOL for a wSOL route."""
     try:
@@ -966,23 +1341,51 @@ def build_route_account_setup(
         amount_in = int(rows[0].get("amount_in_raw") or 0)
         if amount_in <= 0:
             raise TransactionBuildError("wSOL route input must be positive")
-        instructions.append(
-            SwapInstruction(
-                system_program,
-                (AccountMeta(user, True, True), AccountMeta(wsol_ata, False, True)),
-                (2).to_bytes(4, "little") + amount_in.to_bytes(8, "little"),
-                "fund_wrapped_sol_input",
-            )
+        wsol_deficit = max(
+            0, amount_in - max(0, int(existing_wsol_balance_raw or 0))
         )
-        token_program = token_programs_by_mint[wsol_mint]
-        instructions.append(
-            SwapInstruction(
-                token_program,
-                (AccountMeta(wsol_ata, False, True),),
-                b"\x11",
-                "sync_native",
+        wsol_transfer_instructions = []
+        for source_address, source_balance_raw in additional_wsol_sources:
+            if wsol_deficit <= 0:
+                break
+            if str(source_address) == wsol_ata:
+                continue
+            transfer_raw = min(wsol_deficit, max(0, int(source_balance_raw)))
+            if transfer_raw <= 0:
+                continue
+            wsol_transfer_instructions.append(
+                SwapInstruction(
+                    token_programs_by_mint[wsol_mint],
+                    (
+                        AccountMeta(str(source_address), False, True),
+                        AccountMeta(wsol_ata, False, True),
+                        AccountMeta(user, True, False),
+                    ),
+                    b"\x03" + transfer_raw.to_bytes(8, "little"),
+                    "transfer_existing_wsol_to_route_ata",
+                )
             )
-        )
+            wsol_deficit -= transfer_raw
+        instructions.extend(wsol_transfer_instructions)
+        native_sol_top_up = wsol_deficit
+        if native_sol_top_up:
+            instructions.append(
+                SwapInstruction(
+                    system_program,
+                    (AccountMeta(user, True, True), AccountMeta(wsol_ata, False, True)),
+                    (2).to_bytes(4, "little") + native_sol_top_up.to_bytes(8, "little"),
+                    "fund_wrapped_sol_input",
+                )
+            )
+            token_program = token_programs_by_mint[wsol_mint]
+            instructions.append(
+                SwapInstruction(
+                    token_program,
+                    (AccountMeta(wsol_ata, False, True),),
+                    b"\x11",
+                    "sync_native",
+                )
+            )
     return instructions
 
 
@@ -991,7 +1394,7 @@ def compile_unsigned_transaction(
     recent_blockhash: str,
     instructions: Iterable[SwapInstruction],
 ) -> str:
-    """Compile instructions into base64 legacy transaction bytes for RPC simulation.
+    """Compile instructions into a base64 unsigned v1 transaction for simulation.
 
     The returned transaction is intentionally unsigned. RPC callers must use
     ``sigVerify=False`` and ``replaceRecentBlockhash=True`` when simulating it.
@@ -1003,9 +1406,10 @@ def compile_unsigned_transaction(
         from solders.hash import Hash
         from solders.instruction import AccountMeta as SoldersAccountMeta
         from solders.instruction import Instruction
-        from solders.message import Message
+        from solders.message import MessageV1, TransactionConfig
         from solders.pubkey import Pubkey
-        from solders.transaction import Transaction
+        from solders.signature import Signature
+        from solders.transaction import VersionedTransaction
     except ImportError as exc:  # keep the quote/discovery-only install lightweight
         raise TransactionBuildError(
             "transaction assembly requires the 'solana-execution' extra (solders)"
@@ -1027,15 +1431,112 @@ def compile_unsigned_transaction(
             )
             for row in rows
         ]
-        message = Message.new_with_blockhash(compiled, payer_key, blockhash)
-        transaction = Transaction.new_unsigned(message)
-        serialized = bytes(transaction)
-        if len(serialized) > 1232:
+        message = MessageV1.try_compile(
+            payer_key,
+            compiled,
+            blockhash,
+            TransactionConfig(
+                compute_unit_limit=1_400_000,
+                loaded_accounts_data_size_limit=64 * 1024 * 1024,
+            ),
+        )
+        if len(message.account_keys) > 64:
             raise TransactionBuildError(
-                f"serialized transaction is {len(serialized)} bytes; Solana limit is 1232"
+                f"v1 transaction uses {len(message.account_keys)} accounts; limit is 64"
+            )
+        if len(message.instructions) > 64:
+            raise TransactionBuildError(
+                f"v1 transaction has {len(message.instructions)} instructions; limit is 64"
+            )
+        transaction = VersionedTransaction.populate(
+            message,
+            [Signature.default() for _ in range(message.header.num_required_signatures)],
+        )
+        serialized = bytes(transaction)
+        if len(serialized) > 4096:
+            raise TransactionBuildError(
+                f"serialized v1 transaction is {len(serialized)} bytes; Solana limit is 4096"
             )
         return base64.b64encode(serialized).decode("ascii")
     except TransactionBuildError:
         raise
     except (ValueError, TypeError) as exc:
         raise TransactionBuildError(f"invalid transaction instruction: {exc}") from exc
+
+
+def compile_signed_transaction(
+    payer_keypair: Any,
+    recent_blockhash: str,
+    instructions: Iterable[SwapInstruction],
+    *,
+    compute_unit_limit: int,
+) -> tuple[str, str]:
+    """Compile and sign a v1 transaction, returning base64 bytes and signature."""
+    rows = tuple(instructions)
+    if not rows:
+        raise TransactionBuildError("at least one instruction is required")
+    if not 1 <= compute_unit_limit <= 1_400_000:
+        raise TransactionBuildError("compute unit limit must be between 1 and 1,400,000")
+    if not callable(getattr(payer_keypair, "pubkey", None)):
+        raise TransactionBuildError("a Solana keypair is required to sign the transaction")
+    try:
+        from solders.hash import Hash
+        from solders.instruction import AccountMeta as SoldersAccountMeta
+        from solders.instruction import Instruction
+        from solders.message import MessageV1, TransactionConfig
+        from solders.pubkey import Pubkey
+        from solders.transaction import VersionedTransaction
+    except ImportError as exc:  # keep the quote/discovery-only install lightweight
+        raise TransactionBuildError(
+            "transaction assembly requires the 'solana-execution' extra (solders)"
+        ) from exc
+
+    try:
+        compiled = [
+            Instruction(
+                Pubkey.from_string(row.program_id),
+                bytes(row.data),
+                [
+                    SoldersAccountMeta(
+                        Pubkey.from_string(meta.pubkey), meta.is_signer, meta.is_writable
+                    )
+                    for meta in row.accounts
+                ],
+            )
+            for row in rows
+        ]
+        message = MessageV1.try_compile(
+            payer_keypair.pubkey(),
+            compiled,
+            Hash.from_string(recent_blockhash),
+            TransactionConfig(
+                compute_unit_limit=compute_unit_limit,
+                loaded_accounts_data_size_limit=64 * 1024 * 1024,
+            ),
+        )
+        if message.header.num_required_signatures != 1:
+            raise TransactionBuildError(
+                "route transaction must require only the configured wallet signature"
+            )
+        if len(message.account_keys) > 64:
+            raise TransactionBuildError(
+                f"v1 transaction uses {len(message.account_keys)} accounts; limit is 64"
+            )
+        if len(message.instructions) > 64:
+            raise TransactionBuildError(
+                f"v1 transaction has {len(message.instructions)} instructions; limit is 64"
+            )
+        transaction = VersionedTransaction(message, [payer_keypair])
+        if not all(transaction.verify_with_results()):
+            raise TransactionBuildError("compiled route transaction signature did not verify")
+        serialized = bytes(transaction)
+        if len(serialized) > 4096:
+            raise TransactionBuildError(
+                f"serialized v1 transaction is {len(serialized)} bytes; Solana limit is 4096"
+            )
+        signature = str(transaction.signatures[0])
+        return base64.b64encode(serialized).decode("ascii"), signature
+    except TransactionBuildError:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise TransactionBuildError(f"invalid signed transaction: {exc}") from exc

@@ -7,13 +7,18 @@ import json
 import logging
 import math
 import os
+import re
 import resource
+import sqlite3
+import urllib.request
 import threading
 from collections import defaultdict
-from datetime import date, timedelta
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
-from time import monotonic, time
+from time import monotonic, sleep, time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -22,6 +27,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 from .crypto_data import (
     CryptoQuoteSnapshot,
@@ -41,6 +47,14 @@ from .dex_market_data import (
     normalize_dex_id,
 )
 from .redis_store import RedisQuoteStore
+from .solana_config import (
+    solana_http_rpc_url,
+    solana_cluster,
+    solana_route_executor_program_id,
+    solana_websocket_rpc_url,
+    solana_websocket_rpc_urls,
+)
+from .providers import get_provider
 
 load_dotenv()
 
@@ -86,6 +100,528 @@ def _env_flag(name: str, default: bool) -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _load_solana_signer_keypair() -> Any:
+    """Load the configured Solana CLI keypair without logging its secret bytes."""
+    from solders.keypair import Keypair
+
+    configured_path = os.getenv("SOLANA_SIGNER_KEYPAIR")
+    keypair_path = Path(configured_path).expanduser() if configured_path else (
+        Path.home() / ".config/solana/id.json"
+    )
+    try:
+        raw = json.loads(keypair_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or any(
+            type(value) is not int or not 0 <= value <= 255 for value in raw
+        ):
+            raise ValueError("keypair file must contain a JSON byte array")
+        return Keypair.from_bytes(bytes(raw))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise ValueError(f"could not load Solana keypair from {keypair_path}: {exc}") from exc
+
+
+def _sol_env_lamports(name: str, default_sol: str) -> int:
+    value = os.getenv(name)
+    try:
+        amount = Decimal(value) if value is not None else Decimal(default_sol)
+        if not amount.is_finite() or amount < 0:
+            raise InvalidOperation
+        return int(amount * Decimal(1_000_000_000))
+    except (InvalidOperation, ValueError):
+        logger.warning("Invalid %s=%r; using %s SOL", name, value, default_sol)
+        return int(Decimal(default_sol) * Decimal(1_000_000_000))
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    value = os.getenv(name)
+    try:
+        parsed = int(value) if value is not None else default
+        if parsed <= 0:
+            raise ValueError
+        return parsed
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, value, default)
+        return default
+
+
+class _AutoExecutionLedger:
+    """Persist auto-execution reservations so restarts cannot reset trade caps."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connection() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS auto_executions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at REAL NOT NULL,
+                    route_id TEXT NOT NULL,
+                    input_lamports INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    signature TEXT,
+                    quoted_output_lamports INTEGER,
+                    estimated_net_profit_lamports INTEGER,
+                    compute_units INTEGER,
+                    rent_lamports INTEGER NOT NULL DEFAULT 0,
+                    error TEXT
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS auto_executions_started_at "
+                "ON auto_executions(started_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS auto_executions_route_started_at "
+                "ON auto_executions(route_id, started_at)"
+            )
+            columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(auto_executions)")
+            }
+            if "rent_lamports" not in columns:
+                connection.execute(
+                    "ALTER TABLE auto_executions ADD COLUMN "
+                    "rent_lamports INTEGER NOT NULL DEFAULT 0"
+                )
+            if "estimated_network_fee_lamports" not in columns:
+                connection.execute(
+                    "ALTER TABLE auto_executions ADD COLUMN "
+                    "estimated_network_fee_lamports INTEGER NOT NULL DEFAULT 0"
+                )
+                # Recover fee estimates from older completed rows using the
+                # equation used to persist estimated net profit.
+                connection.execute(
+                    "UPDATE auto_executions SET estimated_network_fee_lamports = "
+                    "MAX(0, quoted_output_lamports - input_lamports - rent_lamports "
+                    "- estimated_net_profit_lamports) "
+                    "WHERE quoted_output_lamports IS NOT NULL "
+                    "AND estimated_net_profit_lamports IS NOT NULL"
+                )
+            chain_columns = {
+                "actual_status": "TEXT",
+                "actual_fee_lamports": "INTEGER",
+                "actual_priority_fee_lamports": "INTEGER",
+                "actual_burned_fee_lamports": "INTEGER",
+                "actual_wsol_delta_raw": "INTEGER",
+                "actual_native_delta_lamports": "INTEGER",
+                "actual_output_lamports": "INTEGER",
+                "actual_net_profit_lamports": "INTEGER",
+                "actual_wallet": "TEXT",
+                "chain_transaction_json": "TEXT",
+                "chain_synced_at": "REAL",
+                "chain_metrics_version": "INTEGER NOT NULL DEFAULT 0",
+                "slot": "INTEGER",
+                "block_time": "REAL",
+            }
+            for column, column_type in chain_columns.items():
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE auto_executions ADD COLUMN {column} {column_type}"
+                    )
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=30.0)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    @contextmanager
+    def _connection(self):
+        connection = self._connect()
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def reserve(
+        self,
+        route_id: str,
+        input_lamports: int,
+        *,
+        min_interval_seconds: int,
+        route_cooldown_seconds: int,
+    ) -> tuple[int | None, str | None]:
+        now = time()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            last_global = connection.execute(
+                "SELECT MAX(started_at) AS at FROM auto_executions"
+            ).fetchone()["at"]
+            if last_global is not None and now - float(last_global) < min_interval_seconds:
+                connection.rollback()
+                return None, "minimum interval between trades has not elapsed"
+            last_route = connection.execute(
+                "SELECT MAX(started_at) AS at FROM auto_executions WHERE route_id = ?",
+                (route_id,),
+            ).fetchone()["at"]
+            if last_route is not None and now - float(last_route) < route_cooldown_seconds:
+                connection.rollback()
+                return None, "route cooldown has not elapsed"
+            cursor = connection.execute(
+                "INSERT INTO auto_executions "
+                "(started_at, route_id, input_lamports, status) VALUES (?, ?, ?, 'submitting')",
+                (now, route_id, input_lamports),
+            )
+            return int(cursor.lastrowid), None
+
+    def finish(self, execution_id: int, *, result: dict[str, Any]) -> None:
+        output = result.get("amount_out_raw")
+        fee = result.get("estimated_network_fee_lamports")
+        rent = result.get("account_rent_lamports")
+        profit = (
+            int(output) - int(result["amount_in_raw"]) - int(fee or 0) - int(rent or 0)
+            if output is not None
+            else None
+        )
+        chain_transaction = result.get("chain_transaction")
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE auto_executions SET status = ?, signature = ?, quoted_output_lamports = ?, "
+                "estimated_net_profit_lamports = ?, estimated_network_fee_lamports = ?, "
+                "compute_units = ?, chain_transaction_json = ?, error = NULL WHERE id = ?",
+                (
+                    str(result.get("confirmation") or "submitted"),
+                    result.get("signature"),
+                    output,
+                    profit,
+                    int(result.get("estimated_network_fee_lamports") or 0),
+                    result.get("units_consumed"),
+                    json.dumps(chain_transaction) if isinstance(chain_transaction, dict) else None,
+                    execution_id,
+                ),
+            )
+
+    def reserve_rent(
+        self,
+        execution_id: int,
+        rent_lamports: int,
+    ) -> tuple[bool, str | None]:
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE auto_executions SET rent_lamports = ? WHERE id = ?",
+                (rent_lamports, execution_id),
+            )
+            return True, None
+
+    def fail(self, execution_id: int, error: str) -> None:
+        signature_match = re.search(r"[1-9A-HJ-NP-Za-km-z]{80,90}", error)
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE auto_executions SET status = 'failed', error = ?, signature = ? WHERE id = ?",
+                (error[:1000], signature_match.group(0) if signature_match else None, execution_id),
+            )
+
+    @staticmethod
+    def _rpc_call(rpc_url: str, method: str, params: list[Any]) -> Any:
+        request_params = json.loads(json.dumps(params))
+        for attempt in range(4):
+            request = urllib.request.Request(
+                rpc_url,
+                data=json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": method, "params": request_params,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=12) as response:
+                    payload = json.loads(response.read())
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt < 3:
+                    try:
+                        delay = float(exc.headers.get("Retry-After", "0.5"))
+                    except (TypeError, ValueError):
+                        delay = 0.5
+                    sleep(min(2.0, max(0.1, delay)))
+                    continue
+                raise
+            error = payload.get("error")
+            if error:
+                required_version = re.search(
+                    r'maxSupportedTransactionVersion"\s*:\s*(\d+)',
+                    str(error.get("message", "")),
+                )
+                if method == "getTransaction" and error.get("code") == -32015 and required_version:
+                    request_params[1]["maxSupportedTransactionVersion"] = int(
+                        required_version.group(1)
+                    )
+                    continue
+                raise RuntimeError(f"{method}: {error}")
+            return payload.get("result")
+        raise RuntimeError(f"{method}: retry limit exceeded")
+
+    def reconcile_chain_transactions(self, rpc_url: str, wallet: str) -> None:
+        """Fill transaction facts from RPC; chain metadata wins over estimates."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT id, signature, input_lamports, chain_transaction_json "
+                "FROM auto_executions "
+                "WHERE signature IS NOT NULL AND (chain_synced_at IS NULL OR "
+                "(chain_transaction_json IS NOT NULL AND chain_metrics_version < 2))"
+            ).fetchall()
+        if not rows:
+            return
+        for row in rows:
+            signature = str(row["signature"])
+            try:
+                transaction = (
+                    json.loads(row["chain_transaction_json"])
+                    if row["chain_transaction_json"]
+                    else self._rpc_call(
+                        rpc_url,
+                        "getTransaction",
+                        [signature, {
+                            "encoding": "json",
+                            "commitment": "finalized",
+                            "maxSupportedTransactionVersion": 1,
+                        }],
+                    )
+                )
+                if not isinstance(transaction, dict) or not isinstance(transaction.get("meta"), dict):
+                    status_rows = self._rpc_call(
+                        rpc_url,
+                        "getSignatureStatuses",
+                        [[signature], {"searchTransactionHistory": True}],
+                    )
+                    chain_status = (status_rows or {}).get("value", [None])[0]
+                    if chain_status and chain_status.get("confirmationStatus") == "finalized":
+                        with self._connection() as connection:
+                            connection.execute(
+                                "UPDATE auto_executions SET actual_status = ?, "
+                                "chain_synced_at = ?, chain_metrics_version = 2 WHERE id = ?",
+                                ("finalized_metadata_unavailable", time(), row["id"]),
+                            )
+                    continue
+                meta = transaction["meta"]
+                fee_lamports = int(meta.get("fee") or 0)
+                tx = transaction.get("transaction") or {}
+                message = tx.get("message") or {}
+                signatures = tx.get("signatures") or ()
+                base_fee_lamports = 5_000 * max(1, len(signatures))
+                priority_fee_lamports = max(0, fee_lamports - base_fee_lamports)
+                key_rows = message.get("accountKeys") or ()
+                account_keys = [
+                    str(key.get("pubkey")) if isinstance(key, dict) else str(key)
+                    for key in key_rows
+                ]
+                loaded = meta.get("loadedAddresses") or {}
+                account_keys.extend(loaded.get("writable") or ())
+                account_keys.extend(loaded.get("readonly") or ())
+                # Use the signer recorded in this transaction. The configured
+                # wallet may have changed since the transaction was submitted.
+                transaction_wallet = wallet if wallet in account_keys else (
+                    account_keys[0] if account_keys else wallet
+                )
+                known_wsol_accounts: set[str] = set()
+                all_token_rows = (
+                    (meta.get("preTokenBalances") or [])
+                    + (meta.get("postTokenBalances") or [])
+                )
+                if any(
+                    item.get("mint") == WRAPPED_SOL_MINT and item.get("owner") is None
+                    for item in all_token_rows
+                ):
+                    try:
+                        token_accounts = self._rpc_call(
+                            rpc_url,
+                            "getTokenAccountsByOwner",
+                            [transaction_wallet, {"mint": WRAPPED_SOL_MINT}, {"encoding": "jsonParsed", "commitment": "confirmed"}],
+                        )
+                        known_wsol_accounts = {
+                            item.get("pubkey")
+                            for item in (token_accounts or {}).get("value", ())
+                            if item.get("pubkey")
+                        }
+                    except Exception:
+                        pass
+
+                def wsol_total(balance_rows: Any) -> int | None:
+                    if not isinstance(balance_rows, list):
+                        return None
+                    total = 0
+                    for balance in balance_rows:
+                        if balance.get("mint") != WRAPPED_SOL_MINT:
+                            continue
+                        owner = balance.get("owner")
+                        index = balance.get("accountIndex")
+                        account_key = (
+                            account_keys[int(index)]
+                            if index is not None and 0 <= int(index) < len(account_keys)
+                            else None
+                        )
+                        if owner == transaction_wallet or (
+                            owner is None and account_key in known_wsol_accounts
+                        ):
+                            amount = (balance.get("uiTokenAmount") or {}).get("amount")
+                            if amount is not None:
+                                total += int(amount)
+                    return total
+
+                pre_wsol = wsol_total(meta.get("preTokenBalances"))
+                post_wsol = wsol_total(meta.get("postTokenBalances"))
+                wsol_delta = (
+                    post_wsol - pre_wsol
+                    if pre_wsol is not None and post_wsol is not None
+                    else None
+                )
+                pre_native = meta.get("preBalances") or ()
+                post_native = meta.get("postBalances") or ()
+                wallet_index = (
+                    account_keys.index(transaction_wallet)
+                    if transaction_wallet in account_keys
+                    else None
+                )
+                native_delta = (
+                    int(post_native[wallet_index]) - int(pre_native[wallet_index])
+                    if wallet_index is not None
+                    and wallet_index < len(pre_native)
+                    and wallet_index < len(post_native)
+                    else None
+                )
+                failed = meta.get("err") is not None
+                actual_net_profit = (
+                    wsol_delta + native_delta
+                    if wsol_delta is not None and native_delta is not None
+                    else -fee_lamports if failed
+                    else None
+                )
+                actual_output = (
+                    max(0, wsol_delta)
+                    if not failed and wsol_delta is not None
+                    else None
+                )
+                # This request uses finalized commitment, so a returned
+                # transaction is final regardless of an older cached status.
+                status_name = "failed" if failed else "finalized"
+                with self._connection() as connection:
+                    connection.execute(
+                        "UPDATE auto_executions SET status = ?, actual_status = ?, "
+                        "actual_fee_lamports = ?, actual_priority_fee_lamports = ?, "
+                        "actual_burned_fee_lamports = ?, actual_wsol_delta_raw = ?, "
+                        "actual_native_delta_lamports = ?, actual_output_lamports = ?, "
+                        "actual_net_profit_lamports = ?, actual_wallet = ?, "
+                        "slot = ?, block_time = ?, chain_transaction_json = ?, "
+                        "chain_synced_at = ?, chain_metrics_version = 2 WHERE id = ?",
+                        (
+                            status_name, status_name, fee_lamports, priority_fee_lamports,
+                            base_fee_lamports // 2, wsol_delta, native_delta, actual_output,
+                            actual_net_profit, transaction_wallet, transaction.get("slot"),
+                            transaction.get("blockTime"), json.dumps(transaction),
+                            time(), row["id"],
+                        ),
+                    )
+            except Exception:
+                logger.warning(
+                    "Could not reconcile auto-execution transaction %s from %s RPC",
+                    signature, urlsplit(rpc_url).hostname or "configured", exc_info=True,
+                )
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time()
+        success_statuses = "'submitted', 'confirmed', 'finalized'"
+        with self._connection() as connection:
+            hour = connection.execute(
+                "SELECT COUNT(*) AS trades, COALESCE(SUM(input_lamports), 0) AS input "
+                "FROM auto_executions WHERE started_at >= ?",
+                (now - 3600,),
+            ).fetchone()
+            day = connection.execute(
+                "SELECT COUNT(*) AS trades, COALESCE(SUM(input_lamports), 0) AS input, "
+                "COALESCE(SUM(rent_lamports), 0) AS rent "
+                "FROM auto_executions WHERE started_at >= ?",
+                (now - 86400,),
+            ).fetchone()
+            total = connection.execute(
+                "SELECT COUNT(*) AS trades, "
+                f"COALESCE(SUM(CASE WHEN status IN ({success_statuses}) THEN input_lamports ELSE 0 END), 0) AS input, "
+                f"COALESCE(SUM(CASE WHEN status IN ({success_statuses}) THEN 1 ELSE 0 END), 0) AS submitted "
+                "FROM auto_executions"
+            ).fetchone()
+            def period_metrics(start: float, end: float | None = None) -> dict[str, int]:
+                end_clause = "" if end is None else " AND started_at < ?"
+                params = (start,) if end is None else (start, end)
+                row = connection.execute(
+                    "SELECT COUNT(*) AS attempts, "
+                    f"SUM(CASE WHEN status IN ({success_statuses}) THEN 1 ELSE 0 END) AS submitted, "
+                    "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, "
+                    f"SUM(CASE WHEN status IN ({success_statuses}) THEN input_lamports ELSE 0 END) AS input, "
+                    f"SUM(CASE WHEN status IN ({success_statuses}) THEN COALESCE(actual_output_lamports, quoted_output_lamports) ELSE 0 END) AS output, "
+                    f"SUM(CASE WHEN status IN ({success_statuses}) THEN COALESCE(actual_net_profit_lamports, estimated_net_profit_lamports) ELSE 0 END) AS net_profit, "
+                    f"SUM(CASE WHEN status IN ({success_statuses}) THEN COALESCE(actual_fee_lamports, estimated_network_fee_lamports) ELSE 0 END) AS network_fees, "
+                    "SUM(CASE WHEN status = 'failed' THEN COALESCE(actual_fee_lamports, 0) ELSE 0 END) AS failed_fees, "
+                    "SUM(COALESCE(actual_burned_fee_lamports, 0)) AS burned_fees, "
+                    "SUM(CASE WHEN actual_net_profit_lamports IS NOT NULL THEN 1 ELSE 0 END) AS chain_net_count, "
+                    "SUM(CASE WHEN chain_synced_at IS NOT NULL THEN 1 ELSE 0 END) AS chain_synced "
+                    "FROM auto_executions WHERE started_at >= ?" + end_clause,
+                    params,
+                ).fetchone()
+                return {key: int(row[key] or 0) for key in (
+                    "attempts", "submitted", "failed", "input", "output", "net_profit",
+                    "network_fees", "failed_fees", "burned_fees", "chain_net_count", "chain_synced"
+                )}
+
+            last_24_hours = period_metrics(now - 86400)
+            last_5_minutes = period_metrics(now - 300)
+            previous_5_minutes = period_metrics(now - 600, now - 300)
+            rows = connection.execute(
+                "SELECT started_at, route_id, input_lamports, status, signature, "
+                "quoted_output_lamports, estimated_net_profit_lamports, compute_units, "
+                "rent_lamports, error, actual_status, actual_fee_lamports, "
+                "actual_wsol_delta_raw, actual_native_delta_lamports, actual_output_lamports, "
+                "actual_net_profit_lamports, "
+                "actual_burned_fee_lamports, actual_wallet, slot, block_time "
+                "FROM auto_executions ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+        return {
+            "cumulative": {"attempts": int(total["trades"]), "submitted": int(total["submitted"]), "input_lamports": int(total["input"])},
+            "last_hour": {"trades": int(hour["trades"]), "input_lamports": int(hour["input"])},
+            "last_24_hours": {
+                "trades": int(day["trades"]),
+                "input_lamports": int(day["input"]),
+                "account_rent_lamports": int(day["rent"]),
+            },
+            "performance": {
+                "last_24_hours": last_24_hours,
+                "last_5_minutes": last_5_minutes,
+                "previous_5_minutes": previous_5_minutes,
+                "tips_lamports": 0,
+                "burned_tips_lamports": 0,
+                "chain_is_authoritative": True,
+            },
+            "recent": [
+                {
+                    "at": datetime.fromtimestamp(row["started_at"], timezone.utc).isoformat(),
+                    "route_id": row["route_id"],
+                    "input_lamports": row["input_lamports"],
+                    "status": row["status"],
+                    "signature": row["signature"],
+                    "quoted_output_lamports": row["quoted_output_lamports"],
+                    "estimated_net_profit_lamports": row["estimated_net_profit_lamports"],
+                    "compute_units": row["compute_units"],
+                    "account_rent_lamports": row["rent_lamports"],
+                    "error": row["error"],
+                    "actual_status": row["actual_status"],
+                    "actual_fee_lamports": row["actual_fee_lamports"],
+                    "actual_wsol_delta_raw": row["actual_wsol_delta_raw"],
+                    "actual_native_delta_lamports": row["actual_native_delta_lamports"],
+                    "actual_output_lamports": row["actual_output_lamports"],
+                    "actual_net_profit_lamports": row["actual_net_profit_lamports"],
+                    "actual_burned_fee_lamports": row["actual_burned_fee_lamports"],
+                    "actual_wallet": row["actual_wallet"],
+                    "slot": row["slot"],
+                    "block_time": row["block_time"],
+                }
+                for row in rows
+            ],
+        }
+
+
+class _AutoExecutionSkipped(RuntimeError):
+    """A normal eligibility or rate-limit decision, not an execution failure."""
+
+
 def _cached_rooted_routes(
     routes: Iterable[Iterable[str]], markets: Iterable[DexMarketSnapshot], root: str, max_depth: int
 ) -> list[dict[str, Any]]:
@@ -118,6 +654,10 @@ def _cached_rooted_routes(
                     if current not in (a, b):
                         continue
                     following = b if current == a else a
+                    # A wSOL-rooted route may return to wSOL only at its end;
+                    # otherwise concatenated loops are counted as one route.
+                    if following == root and len(remaining) > 1:
+                        continue
                     found = follow(following, tuple(item for item in remaining if item != pool), (*path, pool), (*mints, following))
                     if found:
                         return found
@@ -289,15 +829,83 @@ class _DashboardState:
         self._auto_simulation_task: asyncio.Task[None] | None = None
         self._auto_simulation_signatures: dict[str, tuple[Any, ...]] = {}
         self._auto_simulation_queued: set[str] = set()
+        self._auto_route_retry_after: dict[str, float] = {}
+        self._auto_route_retry_handles: dict[str, asyncio.TimerHandle] = {}
+        self._auto_execution_busy = False
+        self._auto_execution_shutdown = threading.Event()
+        self._last_auto_route_scan_log_at = 0.0
+        self._auto_route_scan_stats: dict[str, Any] = {
+            "scanned_at": None,
+            "dashboard_routes": 0,
+            "wsol_cycles": 0,
+            "profitable_after_fees": 0,
+            "above_minimum_profit": 0,
+            "supported_route_shapes": 0,
+            "best_route_id": None,
+            "best_estimated_net_profit_lamports": None,
+        }
+        self._route_estimate_events_received = 0
+        self._last_route_estimate_event_at: str | None = None
+        self.auto_min_profit_lamports = _sol_env_lamports(
+            "SOLANA_DEVNET_AUTO_MIN_NET_PROFIT_SOL", "0.0005"
+        )
+        self.auto_min_interval_seconds = _positive_int_env(
+            "SOLANA_DEVNET_AUTO_MIN_INTERVAL_SECONDS", 60
+        )
+        self.auto_route_cooldown_seconds = _positive_int_env(
+            "SOLANA_DEVNET_AUTO_ROUTE_COOLDOWN_SECONDS", 300
+        )
+        self.auto_max_quote_age_seconds = _positive_int_env(
+            "SOLANA_DEVNET_AUTO_MAX_QUOTE_AGE_SECONDS",
+            int(DEX_OPPORTUNITY_MAX_AGE_SECONDS),
+        )
+        self.auto_max_ata_rent_per_trade_lamports = _sol_env_lamports(
+            "SOLANA_DEVNET_AUTO_MAX_ATA_RENT_PER_TRADE_SOL", "0.01"
+        )
+        try:
+            self.auto_slippage_bps = int(os.getenv("SOLANA_DEVNET_AUTO_SLIPPAGE_BPS", "50"))
+            if not 0 <= self.auto_slippage_bps < 10_000:
+                raise ValueError
+        except ValueError:
+            self.auto_slippage_bps = 50
+            logger.warning("Invalid SOLANA_DEVNET_AUTO_SLIPPAGE_BPS; using 50")
+        cluster = solana_cluster()
+        executor_program_id = solana_route_executor_program_id()
+        default_auto_execute = cluster == "devnet" and bool(executor_program_id)
+        requested_auto_execute = _env_flag(
+            "SOLANA_DEVNET_AUTO_EXECUTE", default=default_auto_execute
+        )
+        self.auto_execute_enabled = (
+            requested_auto_execute and cluster == "devnet" and bool(executor_program_id)
+        )
+        if requested_auto_execute and cluster != "devnet":
+            logger.error(
+                "Automatic route submission is disabled: the active Solana cluster is not Devnet"
+            )
+        elif requested_auto_execute and not executor_program_id:
+            logger.error(
+                "Automatic route submission is disabled: "
+                "SOLANA_DEVNET_ROUTE_EXECUTOR_PROGRAM_ID is not configured"
+            )
+        if cluster == "devnet":
+            ledger_path = Path(
+                os.getenv(
+                    "SOLANA_DEVNET_AUTO_EXECUTION_LEDGER_PATH",
+                    "data/solana_devnet_auto_executions.sqlite3",
+                )
+            )
+        else:
+            ledger_path = Path(f"data/solana_{cluster.replace('-', '_')}_auto_executions.sqlite3")
+        self.auto_execution_ledger: _AutoExecutionLedger | None = _AutoExecutionLedger(
+            ledger_path
+        )
+        self._auto_ledger_reconcile_lock = Lock()
+        self._auto_ledger_reconcile_last_started = 0.0
         self._ws_pool_rows_received = 0
         self._ws_pool_rows_coalesced = 0
         self._ws_pool_rows_sent = 0
         self.manager.event_callback = self.notify_websocket_clients
-        ws_urls = tuple(
-            value.strip()
-            for value in os.getenv("SOLANA_WS_URLS", "").split(",")
-            if value.strip()
-        ) or (os.getenv("SOLANA_WS_URL", "wss://api.mainnet-beta.solana.com"),)
+        ws_urls = solana_websocket_rpc_urls()
         try:
             provider_config = json.loads(os.getenv("SOLANA_WS_PROVIDER_CONFIG", "{}"))
             if not isinstance(provider_config, dict):
@@ -305,18 +913,30 @@ class _DashboardState:
         except (json.JSONDecodeError, ValueError) as exc:
             logger.warning("Ignoring invalid SOLANA_WS_PROVIDER_CONFIG: %s", exc)
             provider_config = {}
-        self.dex_monitor = SolanaDexMarketMonitor(
+        self.chain_provider = get_provider("solana", monitor=SolanaDexMarketMonitor(
             catalog=SolanaDexCatalog(),
             websocket_url=ws_urls[0],
             websocket_urls=ws_urls,
             websocket_provider_config=provider_config,
-            refresh_interval=float(os.getenv("SOLANA_DEX_REFRESH_SECONDS", "30")),
+            refresh_interval=float(os.getenv("SOLANA_DEX_REFRESH_SECONDS", "5")),
             rpc_discovery_enabled=False,
             route_calculations_enabled=True,
+            route_base_mints={WRAPPED_SOL_MINT},
             event_callback=self.notify_websocket_clients,
-        )
-        self.dex_monitor.route_base_mints = {WRAPPED_SOL_MINT}
+        ))
+        # Keep the concrete handle for Solana-only diagnostics during migration.
+        self.dex_monitor = self.chain_provider.monitor
         self.dex_task: asyncio.Task[None] | None = None
+        if self.auto_execute_enabled:
+            logger.warning(
+                "Devnet automatic route execution is ENABLED: "
+                "min_net_profit=%.9f SOL "
+                "max_ata_rent_per_trade=%.9f SOL",
+                self.auto_min_profit_lamports / 1_000_000_000,
+                self.auto_max_ata_rent_per_trade_lamports / 1_000_000_000,
+            )
+        else:
+            logger.info("Automatic route execution is disabled")
 
     def notify_websocket_clients(self, event: dict[str, Any] | None = None) -> None:
         """Wake browser feeds from socket or quote events, including worker threads."""
@@ -334,7 +954,14 @@ class _DashboardState:
         elif event.get("market", {}).get("market_id"):
             self._ws_pool_rows_received += 1
         elif event.get("type") == "route_estimates":
-            self._queue_profitable_route_simulations(event.get("routes", ()))
+            self._route_estimate_events_received += 1
+            self._last_route_estimate_event_at = datetime.now(timezone.utc).isoformat()
+            routes = (
+                self.chain_provider.get_routes()
+                if self.auto_execute_enabled
+                else event.get("routes", ())
+            )
+            self._queue_profitable_route_simulations(routes)
         for queue in tuple(self._websocket_clients):
             if event is None:
                 self._websocket_pending_snapshots.add(queue)
@@ -367,6 +994,12 @@ class _DashboardState:
         queue = self._auto_simulation_queue
         if queue is None:
             return
+        if self.auto_execute_enabled and (
+            self._auto_execution_shutdown.is_set()
+            or self._auto_execution_busy
+            or not queue.empty()
+        ):
+            return
         supported_kinds = {
             "pumpswap:cpmm",
             "raydium:cpmm",
@@ -375,15 +1008,91 @@ class _DashboardState:
             "meteora:dynamic_amm",
             "meteora:dynamic_bonding_curve",
         }
+        routes = tuple(routes)
+        if self.auto_execute_enabled:
+            current = [
+                route for route in routes
+                if route.get("all_in_available")
+                and not route.get("stale")
+                and not route.get("no_trade")
+                and route.get("start_mint") == WRAPPED_SOL_MINT
+                and route.get("end_mint") == WRAPPED_SOL_MINT
+            ]
+            profitable = [route for route in current if int(route.get("profit_raw") or 0) > 0]
+            above_minimum = [
+                route for route in profitable
+                if int(route.get("profit_raw") or 0) >= self.auto_min_profit_lamports
+                and route.get("network_fee_lamports") is not None
+                and not route.get("network_costs_excluded")
+            ]
+            supported_shapes = [
+                route for route in above_minimum
+                if route.get("legs")
+                and all(
+                    f"{str(leg.get('dex_id') or '').lower()}:{str(leg.get('kind') or '').lower()}"
+                    in supported_kinds
+                    for leg in route.get("legs") or ()
+                )
+            ]
+            best = max(
+                supported_shapes,
+                key=lambda route: int(route.get("profit_raw") or 0),
+                default=None,
+            )
+            now_monotonic = monotonic()
+            self._auto_route_scan_stats = {
+                "scanned_at": datetime.now(timezone.utc).isoformat(),
+                "dashboard_routes": len(routes),
+                "wsol_cycles": len(current),
+                "profitable_after_fees": len(profitable),
+                "above_minimum_profit": len(above_minimum),
+                "supported_route_shapes": len(supported_shapes),
+                "best_route_id": best.get("route_id") if best else None,
+                "best_estimated_net_profit_lamports": (
+                    int(best.get("profit_raw") or 0) if best else None
+                ),
+            }
+            if now_monotonic - self._last_auto_route_scan_log_at >= 60.0:
+                self._last_auto_route_scan_log_at = now_monotonic
+                logger.info(
+                    "Devnet route discovery: dashboard_routes=%d wsol_cycles=%d "
+                    "profitable_after_fees=%d above_minimum=%d executor_route_shapes=%d "
+                    "best_route=%s best_net_profit=%.9f SOL",
+                    len(routes),
+                    len(current),
+                    len(profitable),
+                    len(above_minimum),
+                    len(supported_shapes),
+                    best.get("route_id") if best else "none",
+                    int(best.get("profit_raw") or 0) / 1_000_000_000 if best else 0.0,
+                )
+        execution_candidates: list[tuple[int, str, tuple[Any, ...]]] = []
+        now_monotonic = monotonic()
         for route in routes:
             route_id = route.get("route_id")
             if not route_id:
                 continue
+            retry_after = self._auto_route_retry_after.get(route_id)
+            if retry_after is not None:
+                if now_monotonic < retry_after:
+                    continue
+                self._auto_route_retry_after.pop(route_id, None)
+            profit_raw = int(route.get("profit_raw") or 0)
             if (
                 not route.get("all_in_available")
                 or route.get("stale")
                 or route.get("no_trade")
-                or int(route.get("profit_raw") or 0) <= 0
+                or profit_raw <= 0
+                or (
+                    self.auto_execute_enabled
+                    and (
+                        profit_raw < self.auto_min_profit_lamports
+                        or route.get("start_mint") != WRAPPED_SOL_MINT
+                        or route.get("end_mint") != WRAPPED_SOL_MINT
+                        or route.get("network_fee_lamports") is None
+                        or route.get("network_costs_excluded")
+                    )
+                )
             ):
                 self._auto_simulation_signatures.pop(route_id, None)
                 continue
@@ -407,6 +1116,9 @@ class _DashboardState:
                 or route_id in self._auto_simulation_queued
             ):
                 continue
+            if self.auto_execute_enabled:
+                execution_candidates.append((profit_raw, route_id, signature))
+                continue
             try:
                 queue.put_nowait((route_id, signature))
             except asyncio.QueueFull:
@@ -414,6 +1126,41 @@ class _DashboardState:
                 continue
             self._auto_simulation_queued.add(route_id)
             self._auto_simulation_signatures[route_id] = signature
+        if self.auto_execute_enabled and execution_candidates:
+            for _profit_raw, route_id, signature in sorted(execution_candidates, reverse=True):
+                try:
+                    queue.put_nowait((route_id, signature))
+                except asyncio.QueueFull:
+                    logger.warning(
+                        "Automatic route execution queue is full; skipped route %s", route_id
+                    )
+                    return
+                self._auto_simulation_queued.add(route_id)
+                self._auto_simulation_signatures[route_id] = signature
+                # Keep the worker focused on one best current opportunity at a
+                # time. A later route estimate can enqueue the next candidate.
+                return
+
+    def _schedule_auto_route_retry(self, route_id: str) -> None:
+        """Retry a failed route after its ledger cooldown, using current quotes."""
+        if self._auto_execution_shutdown.is_set():
+            return
+        delay = max(5, self.auto_min_interval_seconds, self.auto_route_cooldown_seconds)
+        self._auto_route_retry_after[route_id] = monotonic() + delay
+        previous = self._auto_route_retry_handles.pop(route_id, None)
+        if previous is not None:
+            previous.cancel()
+
+        def enqueue_latest() -> None:
+            self._auto_route_retry_handles.pop(route_id, None)
+            self._auto_route_retry_after.pop(route_id, None)
+            if not self._auto_execution_shutdown.is_set():
+                self._queue_profitable_route_simulations(
+                    self.chain_provider.get_routes()
+                )
+
+        loop = asyncio.get_running_loop()
+        self._auto_route_retry_handles[route_id] = loop.call_later(delay, enqueue_latest)
 
     async def auto_simulation_loop(self) -> None:
         queue = self._auto_simulation_queue
@@ -422,38 +1169,277 @@ class _DashboardState:
         while True:
             route_id, _signature = await queue.get()
             try:
-                result = await asyncio.to_thread(
-                    self.dex_monitor.simulate_route_transaction,
-                    route_id,
-                )
-                if result.get("err") is None:
+                if self.auto_execute_enabled:
+                    self._auto_execution_busy = True
+                    logger.info("Automatic Devnet route transaction attempt: route=%s", route_id)
+                    result = await asyncio.to_thread(self._auto_execute_route, route_id)
                     logger.info(
-                        "Automatic route transaction simulation succeeded: route=%s units=%s",
+                        "Automatic Devnet route transaction confirmed: route=%s signature=%s "
+                        "input=%.9f SOL quoted_output=%.9f SOL estimated_net_profit=%.9f SOL "
+                        "account_rent=%.9f SOL units=%s",
                         route_id,
-                        result.get("unitsConsumed"),
+                        result.get("signature"),
+                        int(result.get("amount_in_raw") or 0) / 1_000_000_000,
+                        int(result.get("amount_out_raw") or 0) / 1_000_000_000,
+                        int(result.get("estimated_net_profit_lamports") or 0) / 1_000_000_000,
+                        int(result.get("account_rent_lamports") or 0) / 1_000_000_000,
+                        result.get("units_consumed"),
                     )
+                    closed_accounts = result.get("closed_route_accounts") or ()
+                    if closed_accounts:
+                        logger.info(
+                            "Automatic Devnet route cleanup confirmed: route=%s accounts=%d "
+                            "rent_reclaimed=%.9f SOL cleanup_signature=%s",
+                            route_id,
+                            len(closed_accounts),
+                            int(result.get("rent_reclaimed_lamports") or 0) / 1_000_000_000,
+                            result.get("cleanup_signature"),
+                        )
+                    if result.get("skipped_route_account_count"):
+                        logger.info(
+                            "Automatic Devnet route cleanup left accounts open because they "
+                            "could not be safely closed: "
+                            "route=%s accounts=%d",
+                            route_id,
+                            result["skipped_route_account_count"],
+                        )
                 else:
-                    logger.warning(
-                        "Automatic route transaction simulation failed: route=%s err=%s logs=%s",
+                    result = await asyncio.to_thread(
+                        self.dex_monitor.simulate_route_transaction,
                         route_id,
-                        result.get("err"),
-                        result.get("logs"),
                     )
+                    if result.get("err") is None:
+                        logger.info(
+                            "Automatic route transaction simulation succeeded: route=%s units=%s",
+                            route_id,
+                            result.get("unitsConsumed"),
+                        )
+                    else:
+                        logger.warning(
+                            "Automatic route transaction simulation failed: route=%s err=%s logs=%s",
+                            route_id,
+                            result.get("err"),
+                            result.get("logs"),
+                        )
+            except _AutoExecutionSkipped as exc:
+                if self.auto_execute_enabled:
+                    # Clearing the quote signature without a delay causes the
+                    # same cooldown-blocked route to be queued in a tight loop.
+                    self._auto_simulation_signatures.pop(route_id, None)
+                    self._schedule_auto_route_retry(route_id)
+                logger.info("Automatic Devnet route skipped: route=%s reason=%s", route_id, exc)
             except Exception as exc:
                 # The route can become stale after it is queued but before the
                 # worker resolves its live transaction context. Allow the next
                 # route estimate to enqueue it again, even when its economics
                 # are unchanged.
-                if "stale pool quotes" in str(exc):
+                if self.auto_execute_enabled:
                     self._auto_simulation_signatures.pop(route_id, None)
+                    self._schedule_auto_route_retry(route_id)
+                action = "execution" if self.auto_execute_enabled else "simulation"
                 logger.warning(
-                    "Automatic route transaction simulation could not run: route=%s error=%s",
+                    "Automatic route %s could not run: route=%s error=%s",
+                    action,
                     route_id,
                     exc,
                 )
             finally:
                 self._auto_simulation_queued.discard(route_id)
                 queue.task_done()
+                if self.auto_execute_enabled:
+                    self._auto_execution_busy = False
+                    self._queue_profitable_route_simulations(
+                        self.chain_provider.get_routes()
+                    )
+
+    def _auto_execute_route(self, route_id: str) -> dict[str, Any]:
+        if not self.auto_execute_enabled or self.auto_execution_ledger is None:
+            raise _AutoExecutionSkipped("automatic execution is disabled")
+        if self._auto_execution_shutdown.is_set():
+            raise _AutoExecutionSkipped("dashboard is shutting down")
+        if solana_cluster() != "devnet":
+            raise _AutoExecutionSkipped("active Solana cluster is not Devnet")
+        if not solana_route_executor_program_id():
+            raise _AutoExecutionSkipped("Devnet route executor program ID is not configured")
+
+        opportunity = next(
+            (
+                route
+                for route in self.chain_provider.get_routes()
+                if route.get("route_id") == route_id
+            ),
+            None,
+        )
+        if opportunity is None:
+            raise _AutoExecutionSkipped("route is no longer current")
+        if (
+            not opportunity.get("all_in_available")
+            or opportunity.get("stale")
+            or opportunity.get("no_trade")
+            or opportunity.get("start_mint") != WRAPPED_SOL_MINT
+            or opportunity.get("end_mint") != WRAPPED_SOL_MINT
+        ):
+            raise _AutoExecutionSkipped("route is not a fresh, all-in wSOL cycle")
+        if int(opportunity.get("profit_raw") or 0) < self.auto_min_profit_lamports:
+            raise _AutoExecutionSkipped("estimated net profit is below the configured minimum")
+        if (
+            opportunity.get("network_costs_excluded")
+            or opportunity.get("network_fee_lamports") is None
+        ):
+            raise _AutoExecutionSkipped("route has no network-fee estimate")
+        try:
+            quote_age = float(opportunity.get("freshness_seconds") or 0.0)
+        except (TypeError, ValueError):
+            quote_age = DEX_OPPORTUNITY_MAX_AGE_SECONDS + 1
+        if quote_age > self.auto_max_quote_age_seconds:
+            raise _AutoExecutionSkipped(
+                f"pool quote is {quote_age:.1f}s old "
+                f"({self.auto_max_quote_age_seconds}s maximum for auto execution)"
+            )
+
+        legs = opportunity.get("legs") or ()
+        if not 2 <= len(legs) <= 4:
+            raise _AutoExecutionSkipped("route executor supports cycles with 2 to 4 swaps")
+        pool_addresses = tuple(opportunity.get("pool_addresses") or ())
+        if len(pool_addresses) != len(legs):
+            raise _AutoExecutionSkipped("route pool list does not match its quote legs")
+        transaction_context = self.dex_monitor.transaction_context_snapshot(pool_addresses)
+        pool_states = transaction_context.get("pool_states") or {}
+        supported_pool_programs = {
+            "raydium-amm-v4",
+            "raydium-cpmm",
+            "meteora-damm-v2",
+            "pumpswap",
+        }
+        if len(pool_states) != len(pool_addresses) or any(
+            pool_states[address].dex_id not in supported_pool_programs
+            for address in pool_addresses
+        ):
+            raise _AutoExecutionSkipped("route uses a pool type unsupported by the Devnet executor")
+        classic_token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        token_programs = transaction_context.get("token_programs_by_mint") or {}
+        route_mints = {
+            mint
+            for pool_state in pool_states.values()
+            for mint in (pool_state.mint_a, pool_state.mint_b)
+            if mint
+        }
+        if any(token_programs.get(mint) != classic_token_program for mint in route_mints):
+            raise _AutoExecutionSkipped("route token program is unknown or not classic SPL Token")
+
+        optimized_input = int(opportunity.get("amount_in_raw") or 0)
+        maximum_input = int(opportunity.get("maximum_input_raw") or 0)
+        if optimized_input <= 0 or maximum_input <= 0:
+            raise _AutoExecutionSkipped("route has no positive executable quote size")
+        input_amount_raw = min(
+            optimized_input,
+            maximum_input,
+        )
+        if input_amount_raw <= 0:
+            raise _AutoExecutionSkipped("trade input is below one lamport")
+        try:
+            sized_context = self.dex_monitor.profitable_route_transaction_context(
+                route_id,
+                require_profitable=False,
+                input_amount_raw=input_amount_raw,
+            )
+        except (KeyError, ValueError) as exc:
+            raise _AutoExecutionSkipped(f"could not refresh the capped trade quote: {exc}") from exc
+        sized_opportunity = sized_context["opportunity"]
+        sized_output = int(sized_opportunity.get("amount_out_raw") or 0)
+        sized_network_fee = sized_opportunity.get("network_fee_lamports")
+        if sized_network_fee is None:
+            raise _AutoExecutionSkipped("capped trade quote has no network-fee estimate")
+        sized_net_profit = sized_output - input_amount_raw - int(sized_network_fee)
+        if sized_net_profit < self.auto_min_profit_lamports:
+            raise _AutoExecutionSkipped(
+                "capped trade quote is below the configured net-profit minimum"
+            )
+
+        signer = _load_solana_signer_keypair()
+        execution_id, limit_reason = self.auto_execution_ledger.reserve(
+            route_id,
+            input_amount_raw,
+            min_interval_seconds=self.auto_min_interval_seconds,
+            route_cooldown_seconds=self.auto_route_cooldown_seconds,
+        )
+        if execution_id is None:
+            raise _AutoExecutionSkipped(limit_reason or "trade limit reached")
+        try:
+            result = self.dex_monitor.execute_route_transaction(
+                route_id,
+                payer_keypair=signer,
+                input_amount_raw=input_amount_raw,
+                slippage_bps=self.auto_slippage_bps,
+                minimum_net_profit_lamports=self.auto_min_profit_lamports,
+                require_network_fee_estimate=True,
+                max_account_rent_lamports=self.auto_max_ata_rent_per_trade_lamports,
+                reserve_account_rent=lambda rent: self._reserve_auto_account_rent(
+                    execution_id, rent
+                ),
+                abort_before_send=self._auto_execution_shutdown.is_set,
+            )
+            self.auto_execution_ledger.finish(execution_id, result=result)
+            self.auto_execution_ledger.reconcile_chain_transactions(
+                solana_http_rpc_url(), str(signer.pubkey())
+            )
+        except Exception as exc:
+            self.auto_execution_ledger.fail(execution_id, str(exc))
+            raise
+        return result
+
+    def _reserve_auto_account_rent(self, execution_id: int, rent_lamports: int) -> None:
+        if self.auto_execution_ledger is None:
+            raise ValueError("automatic execution ledger is unavailable")
+        allowed, reason = self.auto_execution_ledger.reserve_rent(
+            execution_id,
+            rent_lamports,
+        )
+        if not allowed:
+            raise ValueError(reason or "token-account rent limit reached")
+
+    def auto_execution_status(self) -> dict[str, Any]:
+        if self.auto_execution_ledger is not None:
+            now_monotonic = monotonic()
+            if (
+                now_monotonic - self._auto_ledger_reconcile_last_started >= 30.0
+                and self._auto_ledger_reconcile_lock.acquire(blocking=False)
+            ):
+                self._auto_ledger_reconcile_last_started = now_monotonic
+
+                def reconcile_in_background() -> None:
+                    try:
+                        signer = _load_solana_signer_keypair()
+                        self.auto_execution_ledger.reconcile_chain_transactions(
+                            solana_http_rpc_url(), str(signer.pubkey())
+                        )
+                    except Exception as exc:
+                        logger.warning("Background chain reconciliation failed: %s", exc)
+                    finally:
+                        self._auto_ledger_reconcile_lock.release()
+
+                threading.Thread(
+                    target=reconcile_in_background,
+                    name="auto-ledger-reconcile",
+                    daemon=True,
+                ).start()
+        ledger = self.auto_execution_ledger.snapshot() if self.auto_execution_ledger else None
+        return {
+            "enabled": self.auto_execute_enabled,
+            "cluster": solana_cluster(),
+            "limits": {
+                "minimum_net_profit_lamports": self.auto_min_profit_lamports,
+                "minimum_interval_seconds": self.auto_min_interval_seconds,
+                "route_cooldown_seconds": self.auto_route_cooldown_seconds,
+                "max_quote_age_seconds": self.auto_max_quote_age_seconds,
+                "max_ata_rent_per_trade_lamports": self.auto_max_ata_rent_per_trade_lamports,
+                "slippage_bps": self.auto_slippage_bps,
+            },
+            "ledger": ledger,
+            "route_updates_received": self._route_estimate_events_received,
+            "last_route_update_at": self._last_route_estimate_event_at,
+            "route_scan": dict(self._auto_route_scan_stats),
+        }
 
     def _register_websocket_client(self) -> asyncio.Queue[Any]:
         self._websocket_loop = asyncio.get_running_loop()
@@ -509,12 +1495,17 @@ class _DashboardState:
             self.initialized = True
 
     def _dex_payload(self, snapshots: list[DexMarketSnapshot]) -> dict[str, Any]:
-        markets, health = self.dex_monitor.snapshot()
+        markets, health = self.chain_provider.get_markets()
         catalog_markets = self.dex_monitor.catalog_markets_snapshot()
         catalog_token_count = len(
             {mint for market in catalog_markets for mint in (market.base_mint, market.quote_mint)}
         )
-        executable_opportunities = self.dex_monitor.route_opportunities_snapshot()
+        executable_opportunities = self.chain_provider.get_routes()
+        # The initial browser snapshot can contain route opportunities before
+        # the first incremental route_estimates event is emitted. Run the same
+        # discovery/queue path here so startup candidates are not overlooked.
+        if self.auto_execute_enabled:
+            self._queue_profitable_route_simulations(executable_opportunities)
         # The map is based on the full finder catalog. Listener selection and live
         # observations are annotations, not filters on graph membership.
         cycle_pool_addresses = _catalog_cycle_pool_addresses(catalog_markets)
@@ -881,7 +1872,7 @@ class _DashboardState:
         await asyncio.to_thread(self.initialize)
         if self.dex_task is None:
             self.dex_task = asyncio.create_task(
-                self.dex_monitor.start(
+                self.chain_provider.start(
                     onchain=os.getenv("SOLANA_DEX_ONCHAIN", "1").strip().lower()
                     not in {"0", "false", "no"}
                 )
@@ -973,6 +1964,7 @@ class _DashboardState:
         return payload
 
     async def shutdown(self) -> None:
+        self._auto_execution_shutdown.set()
         if self._auto_simulation_task is not None:
             self._auto_simulation_task.cancel()
             await asyncio.gather(self._auto_simulation_task, return_exceptions=True)
@@ -981,7 +1973,7 @@ class _DashboardState:
             self.dex_task.cancel()
             await asyncio.gather(self.dex_task, return_exceptions=True)
             self.dex_task = None
-        await self.dex_monitor.stop()
+        await self.chain_provider.stop()
         if self.dex_monitor.catalog is not None:
             self.dex_monitor.catalog.close()
         if self.publisher_task is not None:
@@ -993,6 +1985,14 @@ class _DashboardState:
 
 state = _DashboardState(centralized_enabled=False)
 app = FastAPI(title="Crypto Market Explorer", docs_url="/api/docs")
+_frontend_origins = [value.strip() for value in os.getenv("FRONTEND_ORIGINS", "").split(",") if value.strip()]
+if _frontend_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_frontend_origins,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
 
 
 async def _ensure_initialized() -> None:
@@ -1012,24 +2012,52 @@ async def startup() -> None:
     if state.centralized_enabled:
         state.publisher_task = asyncio.create_task(state.publish_loop())
     else:
-        state.dex_task = asyncio.create_task(
-            state.dex_monitor.start(onchain=_env_flag("SOLANA_DEX_ONCHAIN", default=True))
-        )
+        async def run_dex_monitor() -> None:
+            try:
+                await state.chain_provider.start(
+                    onchain=_env_flag("SOLANA_DEX_ONCHAIN", default=True)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Solana DEX monitor task stopped with an error")
+
+        state.dex_task = asyncio.create_task(run_dex_monitor())
 
 
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(WEB_DIRECTORY / "index.html")
+    frontend = Path(__file__).resolve().parents[2] / "frontend" / "index.html"
+    return FileResponse(frontend if frontend.exists() else WEB_DIRECTORY / "index.html")
 
 
 @app.get("/diagnostics")
 async def websocket_diagnostics() -> FileResponse:
-    return FileResponse(WEB_DIRECTORY / "diagnostics.html")
+    frontend = Path(__file__).resolve().parents[2] / "frontend" / "diagnostics.html"
+    return FileResponse(frontend if frontend.exists() else WEB_DIRECTORY / "diagnostics.html")
+
+
+@app.get("/api/chains")
+async def chains() -> dict[str, Any]:
+    """Chain-neutral discovery endpoint; adapters advertise supported features."""
+    from .chain_adapters import SOLANA_ADAPTER
+
+    return {"default_chain": "solana", "chains": [SOLANA_ADAPTER.metadata()]}
+
+
+@app.get("/api/health")
+async def api_health() -> dict[str, Any]:
+    await _ensure_initialized()
+    _, health = state.chain_provider.get_markets()
+    return {"chain_id": "solana", "status": "ok", "chain": health}
 
 
 @app.get("/api/config")
 async def config() -> dict[str, Any]:
     await _ensure_initialized()
+    from .chain_adapters import SOLANA_ADAPTER
+
+    auto_execution = await asyncio.to_thread(state.auto_execution_status)
     return {
         "centralized_enabled": state.centralized_enabled,
         "markets": [
@@ -1050,12 +2078,68 @@ async def config() -> dict[str, Any]:
         "fee_errors": state.fee_errors,
         "dex": {
             "configured": True,
+            "chain_id": SOLANA_ADAPTER.chain_id,
+            "capabilities": SOLANA_ADAPTER.metadata()["capabilities"],
+            "cluster": solana_cluster(),
+            "catalog_path": str(getattr(state.dex_monitor.catalog, "path", "")),
             "source": "Solana WebSocket account updates",
-            "websocket_rpc_default": "wss://api.mainnet-beta.solana.com",
+            "websocket_rpc_default": solana_websocket_rpc_url(),
             "monitor_onchain": os.getenv("SOLANA_DEX_ONCHAIN", "1"),
+            "auto_execution": auto_execution,
         },
         "redis": {"connected": False, "disabled": True},
     }
+
+
+@app.get("/api/dex/auto-execution")
+async def dex_auto_execution_status() -> dict[str, Any]:
+    return await asyncio.to_thread(state.auto_execution_status)
+
+
+@app.get("/api/dex/wallet")
+async def dex_wallet_status() -> dict[str, Any]:
+    """Return the configured signer address and its wrapped SOL token balance."""
+    try:
+        keypair = _load_solana_signer_keypair()
+    except (ImportError, ValueError) as exc:
+        state.dex_monitor.set_route_wallet_wsol_balance(None)
+        return {"configured": False, "error": str(exc), "cluster": solana_cluster()}
+    address = str(keypair.pubkey())
+    request = urllib.request.Request(
+        solana_websocket_rpc_url().replace("wss://", "https://").replace("ws://", "http://"),
+        data=json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTokenAccountsByOwner",
+            "params": [
+                address,
+                {"mint": WRAPPED_SOL_MINT},
+                {"encoding": "jsonParsed", "commitment": "confirmed"},
+            ],
+        }).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            payload = json.loads(response.read())
+        if "error" in payload:
+            raise RuntimeError(str(payload["error"].get("message", "RPC error")))
+        token_accounts = payload["result"]["value"]
+        balance_raw = sum(
+            int(account["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"])
+            for account in token_accounts
+        )
+        state.dex_monitor.set_route_wallet_wsol_balance(balance_raw)
+        return {
+            "configured": True,
+            "address": address,
+            "balance_raw": balance_raw,
+            "balance_wsol": balance_raw / 1_000_000_000,
+            "cluster": solana_cluster(),
+        }
+    except Exception as exc:
+        state.dex_monitor.set_route_wallet_wsol_balance(None)
+        return {"configured": True, "address": address, "error": str(exc), "cluster": solana_cluster()}
 
 
 @app.post("/api/dex/routes/simulate")
@@ -1069,10 +2153,11 @@ async def simulate_dex_route(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="Solana DEX monitor is unavailable")
     try:
         result = await asyncio.to_thread(
-            state.dex_monitor.simulate_route_transaction,
+            state.chain_provider.simulate_route,
             route_id,
             payer=payload.get("payer"),
             slippage_bps=int(payload.get("slippage_bps", 50)),
+            require_profitable=False,
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1083,6 +2168,97 @@ async def simulate_dex_route(payload: dict[str, Any]) -> dict[str, Any]:
         "success": result.get("err") is None,
         "simulation": result,
     }
+
+
+@app.post("/api/dex/routes/prepare-execution")
+async def prepare_dex_route_execution(payload: dict[str, Any]) -> dict[str, Any]:
+    """Quote and simulate one explicit Devnet route using the configured wallet."""
+    if solana_cluster() != "devnet":
+        raise HTTPException(status_code=403, detail="route execution preparation is Devnet-only")
+    if not solana_route_executor_program_id():
+        raise HTTPException(
+            status_code=409,
+            detail="SOLANA_DEVNET_ROUTE_EXECUTOR_PROGRAM_ID must be configured",
+        )
+    await _ensure_initialized()
+    if state.dex_monitor is None:
+        raise HTTPException(status_code=409, detail="Solana DEX monitor is unavailable")
+    route_id = payload.get("route_id")
+    if not isinstance(route_id, str) or not route_id:
+        raise HTTPException(status_code=422, detail="route_id is required")
+    try:
+        input_amount_raw = int(payload["input_amount_raw"])
+        slippage_bps = int(payload.get("slippage_bps", 50))
+        if input_amount_raw <= 0:
+            raise ValueError("input_amount_raw must be positive")
+        if not 0 <= slippage_bps < 10_000:
+            raise ValueError("slippage_bps must be between 0 and 9999")
+        signer = _load_solana_signer_keypair()
+        wallet = str(signer.pubkey())
+        result = await asyncio.to_thread(
+            state.dex_monitor.simulate_route_transaction,
+            route_id,
+            payer=wallet,
+            slippage_bps=slippage_bps,
+            require_profitable=False,
+            input_amount_raw=input_amount_raw,
+        )
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"route preview failed: {exc}") from exc
+    amount_out_raw = int(result.get("amountOutRaw") or 0)
+    minimum_output_raw = amount_out_raw * (10_000 - slippage_bps) // 10_000
+    if minimum_output_raw <= 0:
+        raise HTTPException(status_code=409, detail="quoted minimum output rounds down to zero")
+    return {
+        "route_id": route_id,
+        "success": result.get("err") is None,
+        "wallet": wallet,
+        "slippage_bps": slippage_bps,
+        "minimum_output_raw": minimum_output_raw,
+        "simulation": result,
+    }
+
+
+@app.post("/api/dex/routes/execute")
+async def execute_dex_route(payload: dict[str, Any]) -> dict[str, Any]:
+    """Sign, simulate, submit, and confirm one explicitly approved Devnet route."""
+    if solana_cluster() != "devnet":
+        raise HTTPException(status_code=403, detail="route execution is Devnet-only")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="explicit confirm=true is required")
+    await _ensure_initialized()
+    if state.dex_monitor is None:
+        raise HTTPException(status_code=409, detail="Solana DEX monitor is unavailable")
+    route_id = payload.get("route_id")
+    if not isinstance(route_id, str) or not route_id:
+        raise HTTPException(status_code=422, detail="route_id is required")
+    try:
+        input_amount_raw = int(payload["input_amount_raw"])
+        expected_minimum_output_raw = int(payload["minimum_output_raw"])
+        slippage_bps = int(payload.get("slippage_bps", 50))
+        if input_amount_raw <= 0 or expected_minimum_output_raw <= 0:
+            raise ValueError("input and minimum output amounts must be positive")
+        if not 0 <= slippage_bps < 10_000:
+            raise ValueError("slippage_bps must be between 0 and 9999")
+        signer = _load_solana_signer_keypair()
+        expected_wallet = payload.get("wallet")
+        if expected_wallet and expected_wallet != str(signer.pubkey()):
+            raise ValueError("configured wallet changed after preview; prepare the route again")
+        result = await asyncio.to_thread(
+            state.chain_provider.execute_route,
+            route_id,
+            payer_keypair=signer,
+            input_amount_raw=input_amount_raw,
+            slippage_bps=slippage_bps,
+            expected_minimum_output_raw=expected_minimum_output_raw,
+        )
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"route execution failed: {exc}") from exc
+    return result
 
 
 @app.websocket("/ws/quotes")
@@ -1121,8 +2297,25 @@ async def quotes(websocket: WebSocket) -> None:
     receiver = asyncio.create_task(receive_preferences())
     try:
         await _ensure_initialized()
-        await websocket.send_json(
-            await state.snapshot(visible_symbols, prefer_memory_quotes=True)
+        logger.info("Building initial dashboard WebSocket frame")
+        snapshot_started = monotonic()
+        initial_snapshot = await state.snapshot(
+            visible_symbols, prefer_memory_quotes=True
+        )
+        cycle_count = len(
+            initial_snapshot.get("dex", {}).get("route_graph", {}).get("cycles", ())
+        )
+        logger.info(
+            "Built initial dashboard WebSocket frame in %.1fs: markets=%d routes=%d",
+            monotonic() - snapshot_started,
+            len(initial_snapshot.get("dex_markets", ())),
+            cycle_count,
+        )
+        send_started = monotonic()
+        await websocket.send_json(initial_snapshot)
+        logger.info(
+            "Sent initial dashboard WebSocket frame in %.1fs",
+            monotonic() - send_started,
         )
         previous_send_ms: float | None = None
         while True:
@@ -1392,10 +2585,26 @@ async def history(
 
 
 def main() -> None:
+    class TradeAttemptLogFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            message = record.getMessage()
+            return any(
+                marker in message
+                for marker in (
+                    "Automatic Devnet route transaction attempt:",
+                    "Automatic Devnet route transaction confirmed:",
+                    "Automatic Devnet route skipped:",
+                    "Automatic route execution could not run:",
+                )
+            )
+
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        handler.addFilter(TradeAttemptLogFilter())
     uvicorn.run(
         "quant_research.web_dashboard:app",
         host="127.0.0.1",

@@ -20,6 +20,8 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 import pandas as pd
 
+from .solana_config import solana_program_id
+
 from .dex import (
     ConstantProductQuoteAdapter,
     ConstantProductState,
@@ -34,10 +36,14 @@ from .dex import (
     TransferFeeSchedule,
 )
 
-RAYDIUM_CPMM_PROGRAM_ID = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
-RAYDIUM_CLMM_PROGRAM_ID = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+RAYDIUM_CPMM_PROGRAM_ID = solana_program_id(
+    "raydium-cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+)
+RAYDIUM_CLMM_PROGRAM_ID = solana_program_id(
+    "raydium-clmm", "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+)
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
-PUMPSWAP_GLOBAL_CONFIG = "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVvJKqw"
+PUMPSWAP_GLOBAL_CONFIG = "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw"
 PUMPSWAP_FEE_CONFIG = "5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx"
 PUMP_FEES_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -222,7 +228,7 @@ def _utc_now() -> pd.Timestamp:
 
 
 class SolanaRpcClient:
-    """Small synchronous JSON-RPC client for discovery and state refreshes."""
+    """Small synchronous JSON-RPC client for discovery, simulation, and submission."""
 
     def __init__(self, url: str, *, timeout_seconds: float = 15.0) -> None:
         if not url.startswith(("http://", "https://")):
@@ -254,6 +260,46 @@ class SolanaRpcClient:
             raise SolanaRpcError(f"{method} returned no result")
         self.last_latency_ms = (time.perf_counter() - started) * 1000.0
         return body["result"]
+
+    def latest_blockhash(self, *, commitment: str = "confirmed") -> tuple[str, int]:
+        """Return a recent blockhash and its last valid block height."""
+        result = self.call("getLatestBlockhash", [{"commitment": commitment}])
+        try:
+            value = result["value"]
+            return str(value["blockhash"]), int(value["lastValidBlockHeight"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SolanaRpcError("getLatestBlockhash returned an invalid value") from exc
+
+    def send_transaction(self, transaction_base64: str) -> str:
+        """Submit a signed base64 transaction with RPC preflight enabled."""
+        if not transaction_base64:
+            raise ValueError("serialized transaction is required")
+        signature = self.call(
+            "sendTransaction",
+            [
+                transaction_base64,
+                {
+                    "encoding": "base64",
+                    "skipPreflight": False,
+                    "preflightCommitment": "confirmed",
+                    "maxRetries": 3,
+                },
+            ],
+        )
+        if not isinstance(signature, str) or not signature:
+            raise SolanaRpcError("sendTransaction returned no signature")
+        return signature
+
+    def signature_status(self, signature: str) -> dict[str, Any] | None:
+        """Return the latest status for a signature, if the RPC has seen it."""
+        result = self.call(
+            "getSignatureStatuses", [[signature], {"searchTransactionHistory": True}]
+        )
+        values = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(values, list) or not values:
+            raise SolanaRpcError("getSignatureStatuses returned an invalid value")
+        status = values[0]
+        return status if isinstance(status, dict) else None
 
     def simulate_transaction(
         self,
@@ -370,8 +416,11 @@ class SolanaRpcClient:
         except (KeyError, TypeError, ValueError) as exc:
             raise SolanaRpcError("getEpochInfo returned an invalid epoch") from exc
 
-    def recent_prioritization_fees(self) -> tuple[int, ...]:
-        result = self.call("getRecentPrioritizationFees", [])
+    def recent_prioritization_fees(self, accounts: Iterable[str] = ()) -> tuple[int, ...]:
+        # Supplying the route's writable account set makes the RPC sample reflect
+        # contention for the accounts that route actually locks.
+        params = [list(dict.fromkeys(accounts))] if accounts else []
+        result = self.call("getRecentPrioritizationFees", params)
         if not isinstance(result, list):
             raise SolanaRpcError("getRecentPrioritizationFees returned an invalid result")
         fees: list[int] = []

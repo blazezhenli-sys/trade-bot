@@ -13,5 +13,6 @@ data/*.sqlite3
 dist/
 build/
 /native/dlmm-quote/target/
+/onchain/route-executor/target/
 *.egg-info/
-
+.env

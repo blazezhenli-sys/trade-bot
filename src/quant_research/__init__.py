@@ -1,13 +1,5 @@
-"""Reproducible quantitative trading research tools."""
+"""Crypto market research and Solana DEX tools."""
 
-from .arbitrage import (
-    ADRArbitrageStrategy,
-    CrossExchangeArbitrageStrategy,
-    ETFRelativeValueStrategy,
-    OpportunityCategory,
-    StatisticalArbitrageStrategy,
-)
-from .backtest import BacktestConfig, BacktestEngine, BacktestResult
 from .crypto_data import (
     CryptoQuoteSnapshot,
     CryptoWebSocketManager,
@@ -17,7 +9,6 @@ from .crypto_data import (
     fetch_crypto_symbol_coverage,
     fetch_crypto_trading_fees,
 )
-from .data import MarketDataProvider
 from .dex import (
     BinLiquidityQuoteAdapter,
     BinLiquidityState,
@@ -47,10 +38,6 @@ from .dex_market_data import (
     GeckoTerminalClient,
     SolanaDexMarketMonitor,
 )
-from .market_data import MarketDataSet, ParquetStore, YFinanceAdapter
-from .metrics import PerformanceMetrics, calculate_metrics
-from .models import Instrument, InstrumentRegistry, InstrumentRelation, Venue
-from .simulation import EventDrivenEngine, SimulationResult
 from .solana_dex import (
     PUMPSWAP_PROGRAM_ID,
     PumpSwapDiscovery,
@@ -82,30 +69,10 @@ from .solana_transactions import (
 )
 
 __all__ = [
-    "BacktestConfig",
-    "BacktestEngine",
-    "BacktestResult",
     "CryptoQuoteSnapshot",
-    "ADRArbitrageStrategy",
-    "CrossExchangeArbitrageStrategy",
-    "ETFRelativeValueStrategy",
-    "EventDrivenEngine",
-    "Instrument",
-    "InstrumentRegistry",
-    "InstrumentRelation",
-    "MarketDataSet",
-    "MarketDataProvider",
     "DexMarketSnapshot",
     "GeckoTerminalClient",
     "SolanaDexMarketMonitor",
-    "OpportunityCategory",
-    "ParquetStore",
-    "PerformanceMetrics",
-    "SimulationResult",
-    "StatisticalArbitrageStrategy",
-    "Venue",
-    "YFinanceAdapter",
-    "calculate_metrics",
     "fetch_crypto_quotes",
     "fetch_crypto_quotes_many",
     "fetch_crypto_symbol_coverage",

@@ -18,8 +18,6 @@ import ccxt
 import ccxt.pro as ccxt_pro
 import pandas as pd
 
-from .events import QuoteEvent
-
 _EXCHANGE_CLIENTS: dict[str, Any] = {}
 _MAX_SYMBOLS_PER_STREAM = 100
 _MAX_STREAM_SHARDS = 4
@@ -235,18 +233,6 @@ class CryptoQuoteSnapshot:
     def freshness_timestamp(self) -> pd.Timestamp:
         """Use local receipt time for freshness; retain exchange time for auditability."""
         return self.received_at if self.received_at is not None else self.timestamp
-
-    def as_event(self) -> QuoteEvent:
-        return QuoteEvent(
-            self.timestamp,
-            self.instrument_id,
-            bid=self.bid,
-            ask=self.ask,
-            bid_size=self.bid_size,
-            ask_size=self.ask_size,
-            currency=self.quote_currency,
-        )
-
 
 def _snapshot_from_ticker(
     exchange_id: str, symbol: str, ticker: dict[str, Any]

@@ -1,0 +1,10 @@
+{
+  "name": "market-explorer-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node serve.mjs",
+    "dev": "node serve.mjs"
+  }
+}

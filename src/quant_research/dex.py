@@ -12,7 +12,7 @@ import math
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
-from time import perf_counter
+from time import perf_counter, thread_time
 from typing import Callable, Iterable, Mapping, Protocol
 
 import pandas as pd
@@ -2230,6 +2230,7 @@ def maximum_quoteable_input(
     maximum_input: int,
     sample_inputs: Iterable[int] = (),
     now: object | None = None,
+    probe_callback: Callable[[int, bool, float, float, str | None], None] | None = None,
 ) -> int:
     """Find the largest input the complete route can quote from current state.
 
@@ -2245,11 +2246,31 @@ def maximum_quoteable_input(
         return 0
 
     def quoteable(amount: int) -> bool:
+        if probe_callback is None:
+            try:
+                evaluator.quote(route, amount, now=now)
+            except (KeyError, ValueError):
+                return False
+            return True
+
+        started = perf_counter()
+        cpu_started = thread_time()
+        is_quoteable = False
+        error: str | None = None
         try:
             evaluator.quote(route, amount, now=now)
-        except (KeyError, ValueError):
-            return False
-        return True
+            is_quoteable = True
+        except (KeyError, ValueError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            probe_callback(
+                amount,
+                is_quoteable,
+                (perf_counter() - started) * 1000.0,
+                (thread_time() - cpu_started) * 1000.0,
+                error,
+            )
+        return is_quoteable
 
     if quoteable(maximum_input):
         return maximum_input

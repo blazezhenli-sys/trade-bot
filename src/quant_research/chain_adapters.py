@@ -1,0 +1,50 @@
+"""Chain-specific integrations exposed through a small dashboard boundary."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class ChainCapabilities:
+    markets: bool = True
+    route_quotes: bool = True
+    wallet: bool = False
+    execution: bool = False
+
+
+class ChainAdapter(Protocol):
+    chain_id: str
+    label: str
+    capabilities: ChainCapabilities
+
+    def metadata(self) -> dict[str, Any]: ...
+
+
+class SolanaAdapter:
+    """Metadata boundary for the existing Solana market monitor and execution."""
+
+    chain_id = "solana"
+    label = "Solana"
+    capabilities = ChainCapabilities(wallet=True, execution=True)
+
+    def metadata(self) -> dict[str, Any]:
+        from .solana_config import solana_cluster
+        from .dex_market_data import WRAPPED_SOL_MINT
+
+        return {
+            "id": self.chain_id,
+            "label": self.label,
+            "network": solana_cluster(),
+            "base_asset": {"id": WRAPPED_SOL_MINT, "symbol": "SOL", "label": "wSOL"},
+            "capabilities": {
+                "markets": self.capabilities.markets,
+                "route_quotes": self.capabilities.route_quotes,
+                "wallet": self.capabilities.wallet,
+                "execution": self.capabilities.execution,
+            },
+        }
+
+
+SOLANA_ADAPTER = SolanaAdapter()

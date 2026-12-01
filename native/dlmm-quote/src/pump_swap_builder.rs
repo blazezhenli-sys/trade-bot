@@ -100,6 +100,8 @@ fn run(input: Input) -> Result<serde_json::Value> {
         "accounts": accounts,
         "data": STANDARD.encode(instruction.data),
         "label": "pumpswap_swap_v2",
+        "buyback_fee_recipient": buyback.to_string(),
+        "quote_mint": pool.quote_mint.to_string(),
     }))
 }
 

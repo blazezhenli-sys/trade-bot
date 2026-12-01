@@ -11,6 +11,8 @@ from quant_research.web_dashboard import (
     _dex_opportunity_rows,
     _opportunity_rows,
 )
+from quant_research.chain_adapters import SOLANA_ADAPTER
+from quant_research.providers import get_provider, list_providers
 
 
 def _quote(timestamp: pd.Timestamp, received_at: pd.Timestamp) -> CryptoQuoteSnapshot:
@@ -25,6 +27,34 @@ def _quote(timestamp: pd.Timestamp, received_at: pd.Timestamp) -> CryptoQuoteSna
         "USDT",
         received_at,
     )
+
+
+def test_solana_adapter_advertises_chain_contract() -> None:
+    metadata = SOLANA_ADAPTER.metadata()
+
+    assert metadata["id"] == "solana"
+    assert metadata["base_asset"]["symbol"] == "SOL"
+    assert metadata["capabilities"] == {
+        "markets": True,
+        "route_quotes": True,
+        "wallet": True,
+        "execution": True,
+    }
+
+
+def test_solana_provider_uses_standard_market_and_route_methods() -> None:
+    class Monitor:
+        def snapshot(self):
+            return [], {"ready": True}
+
+        def route_opportunities_snapshot(self):
+            return [{"id": "route-1"}]
+
+    provider = get_provider("solana", monitor=Monitor())
+
+    assert list_providers() == ("solana",)
+    assert provider.get_markets() == ([], {"ready": True})
+    assert provider.get_routes() == [{"id": "route-1"}]
 
 
 def test_opportunity_uses_connected_quiet_quote() -> None:
