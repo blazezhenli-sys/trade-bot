@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -16,6 +17,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 def _word(data: str, index: int) -> int:
@@ -376,6 +379,7 @@ class EvmProvider:
         return None
 
     def refresh(self) -> None:
+        refresh_started = time.monotonic()
         try:
             actual = int(self.rpc.call("eth_chainId", []), 16)
             expected = self.network.get("chain_id", actual)
@@ -388,11 +392,27 @@ class EvmProvider:
                 self.from_block if self.from_block is not None else head - self.max_blocks
             )
             start = max(0, initial_start, checkpoint + 1 if checkpoint is not None else 0)
+            total_chunks = (
+                max(0, math.ceil((head - start + 1) / self.log_block_chunk))
+                * sum(adapter.event_topic != "0x" for adapter in self.adapters)
+            )
+            logger.info(
+                "Base pool discovery started: from_block=%d head_block=%d factories=%d "
+                "chunk_size=%d total_chunks=%d checkpoint=%s",
+                start,
+                head,
+                sum(adapter.event_topic != "0x" for adapter in self.adapters),
+                self.log_block_chunk,
+                total_chunks,
+                checkpoint if checkpoint is not None else "none",
+            )
             pools = []
+            completed_chunks = 0
             for adapter in self.adapters:
                 if adapter.event_topic == "0x":
                     continue
                 chunk_start = start
+                adapter_pool_count = 0
                 while chunk_start <= head:
                     chunk_end = min(head, chunk_start + self.log_block_chunk - 1)
                     logs = self.rpc.call(
@@ -406,10 +426,24 @@ class EvmProvider:
                             }
                         ],
                     )
-                    pools.extend(
+                    decoded = [
                         pool
                         for log in logs
                         if (pool := adapter.decode_pool(log, self.rpc, self.chain_id))
+                    ]
+                    pools.extend(decoded)
+                    adapter_pool_count += len(decoded)
+                    completed_chunks += 1
+                    logger.info(
+                        "Base pool discovery progress: protocol=%s blocks=%d-%d "
+                        "chunk=%d/%d logs=%d decoded_pools=%d",
+                        adapter.protocol_id,
+                        chunk_start,
+                        chunk_end,
+                        completed_chunks,
+                        total_chunks,
+                        len(logs),
+                        adapter_pool_count,
                     )
                     chunk_start = chunk_end + 1
             known = {pool["id"] for pool in self._markets}
@@ -418,9 +452,22 @@ class EvmProvider:
             # trade. Refresh their on-chain balances on each polling cycle so
             # dashboard prices and liquidity stay current as well.
             refreshed_pools = [*self._markets, *new_pools]
-            for pool in refreshed_pools:
+            logger.info(
+                "Base pool discovery complete: discovered=%d new=%d existing=%d; "
+                "refreshing pool state",
+                len(pools),
+                len(new_pools),
+                len(self._markets),
+            )
+            for index, pool in enumerate(refreshed_pools, start=1):
                 self._enrich_pool(pool)
                 self._validate_pool(pool, head, observed_at)
+                if index % 100 == 0 or index == len(refreshed_pools):
+                    logger.info(
+                        "Base pool state progress: refreshed=%d/%d",
+                        index,
+                        len(refreshed_pools),
+                    )
             self._save_pools(refreshed_pools)
             self._save_scanned_block(head)
             self._markets = self._load_catalog()
@@ -452,7 +499,15 @@ class EvmProvider:
                 "invalid_market_count": len(self._markets) - valid_count,
                 "diagnostics": self._market_diagnostics(self._markets),
             }
+            logger.info(
+                "Base pool refresh ready: markets=%d new=%d routes=%d elapsed=%.1fs",
+                len(self._markets),
+                len(new_pools),
+                len(self._routes),
+                time.monotonic() - refresh_started,
+            )
         except Exception as exc:
+            logger.exception("Base pool refresh failed")
             age = max(0.0, time.time() - self._last_success_at) if self._last_success_at else None
             self._health = {
                 "ready": False, "error": str(exc), "market_count": len(self._markets),
