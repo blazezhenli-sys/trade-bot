@@ -314,8 +314,9 @@ def main() -> int:
                  for mint, token in batch_resolved.items() if token.get("symbol")],
             )
         print(
-            f"Batch {batch_number}/{batch_count} complete: {resolved_count}/{len(mints)} mints resolved; "
-            f"unknown={len(payload.get('unknown', []))}.",
+            f"Carbium batch {batch_number}/{batch_count} complete: "
+            f"{resolved_count}/{len(mints)} resolved so far; "
+            f"unknown to Carbium={len(payload.get('unknown', []))}.",
             flush=True,
         )
         if start + batch_size < len(mint_list):
@@ -328,6 +329,7 @@ def main() -> int:
     jupiter_batches = ([unresolved[i:i + jupiter_batch_size]
                         for i in range(0, len(unresolved), jupiter_batch_size)]
                        if cluster != "devnet" else [])
+    jupiter_resolved: dict[str, dict[str, object]] = {}
     for batch_number, batch in enumerate(jupiter_batches, start=1):
         query = urlencode({"query": ",".join(batch)})
         request = Request(
@@ -348,15 +350,30 @@ def main() -> int:
                 continue
             mint = token.get("id")
             if mint in batch and token.get("symbol"):
-                resolved[mint] = {
+                token_row = {
                     "mint": mint,
                     "symbol": token.get("symbol"),
                     "name": token.get("name"),
                     "source": "Jupiter",
                 }
+                resolved[mint] = token_row
+                jupiter_resolved[mint] = token_row
         print(f"Jupiter batch {batch_number}/{len(jupiter_batches)}: resolved "
               f"{sum(bool(resolved.get(mint, {}).get('symbol')) for mint in batch)}/{len(batch)} unresolved mints.",
               flush=True)
+
+    if jupiter_resolved:
+        with sqlite3.connect(catalog) as connection:
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            connection.executemany(
+                """INSERT INTO token_metadata (mint, symbol, name, source, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(mint) DO UPDATE SET symbol=excluded.symbol,
+                       name=excluded.name, source=excluded.source, updated_at=excluded.updated_at""",
+                [(mint, str(token["symbol"] or ""), str(token["name"] or ""),
+                  "Jupiter", now)
+                 for mint, token in jupiter_resolved.items()],
+            )
 
     result = {mint: resolved.get(mint, {"mint": mint, "symbol": None, "name": None,
                                         "source": None}) for mint in sorted(mints)}

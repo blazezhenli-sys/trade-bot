@@ -224,6 +224,10 @@ struct TokenAccountState {
     amount: u64,
 }
 
+fn route_mints_match(start_mint: Option<Pubkey>, end_mint: Option<Pubkey>) -> bool {
+    start_mint.is_some() && start_mint == end_mint
+}
+
 fn token_account_state(account: &AccountInfo) -> Result<TokenAccountState, ProgramError> {
     if account.owner != &SPL_TOKEN && account.owner != &TOKEN_2022 {
         return Err(ProgramError::IncorrectProgramId);
@@ -257,6 +261,7 @@ fn account_at<'a, 'info>(
 fn process_route(accounts: &[AccountInfo], mut legs: Vec<RouteLeg>) -> ProgramResult {
     let mut previous_output: Option<(Pubkey, Pubkey, u64)> = None;
     let mut route_authority: Option<Pubkey> = None;
+    let mut start_mint: Option<Pubkey> = None;
 
     for leg in &mut legs {
         let program_account = account_at(accounts, leg.program_index)?;
@@ -296,6 +301,9 @@ fn process_route(accounts: &[AccountInfo], mut legs: Vec<RouteLeg>) -> ProgramRe
 
         let input_state = token_account_state(input_account)?;
         let output_before = token_account_state(output_account)?;
+        if start_mint.is_none() {
+            start_mint = Some(input_state.mint);
+        }
         if input_account.key == output_account.key || input_state.mint == output_before.mint {
             return Err(ProgramError::InvalidAccountData);
         }
@@ -370,6 +378,9 @@ fn process_route(accounts: &[AccountInfo], mut legs: Vec<RouteLeg>) -> ProgramRe
         }
         previous_output = Some((*output_account.key, output_after.mint, received));
     }
+    if !route_mints_match(start_mint, previous_output.map(|(_, mint, _)| mint)) {
+        return Err(ProgramError::InvalidAccountData);
+    }
     Ok(())
 }
 
@@ -381,4 +392,30 @@ pub fn process_instruction(
     let mut cursor = Cursor::new(instruction_data);
     let legs = cursor.route_legs()?;
     process_route(accounts, legs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::route_mints_match;
+    use solana_program::pubkey::Pubkey;
+
+    #[test]
+    fn accepts_route_ending_in_its_start_mint() {
+        let mint = Pubkey::new_unique();
+        assert!(route_mints_match(Some(mint), Some(mint)));
+    }
+
+    #[test]
+    fn rejects_route_ending_in_a_different_mint() {
+        assert!(!route_mints_match(
+            Some(Pubkey::new_unique()),
+            Some(Pubkey::new_unique())
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_route_mints() {
+        assert!(!route_mints_match(None, None));
+        assert!(!route_mints_match(Some(Pubkey::new_unique()), None));
+    }
 }

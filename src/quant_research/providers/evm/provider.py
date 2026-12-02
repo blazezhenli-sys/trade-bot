@@ -20,6 +20,38 @@ from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
+BASE_WETH = "0x4200000000000000000000000000000000000006"
+
+
+def _cycle_pool_ids(pools: list[dict[str, Any]], max_hops: int) -> set[str]:
+    """Return valid pool IDs in bounded cycles rooted at Base wETH."""
+    adjacency: dict[str, list[tuple[str, str]]] = {}
+    for pool in pools:
+        if not pool.get("validation", {}).get("valid", True):
+            continue
+        left, right, pool_id = pool["token0"].lower(), pool["token1"].lower(), pool["id"]
+        if left == right:
+            continue
+        adjacency.setdefault(left, []).append((right, pool_id))
+        adjacency.setdefault(right, []).append((left, pool_id))
+
+    included: set[str] = set()
+    root = BASE_WETH
+
+    def walk(token: str, path: tuple[str, ...]) -> None:
+        if len(path) >= max_hops:
+            return
+        for target, pool_id in adjacency.get(token, ()):
+            if pool_id in path:
+                continue
+            if target == root and path:
+                included.update((*path, pool_id))
+            elif target != root:
+                walk(target, (*path, pool_id))
+
+    walk(root, ())
+    return included
+
 
 def _word(data: str, index: int) -> int:
     raw = data[2:] if data.startswith("0x") else data
@@ -322,12 +354,16 @@ class EvmProvider:
         )
         self._initialize_catalog()
         self._markets: list[dict[str, Any]] = []
+        self._discovered_markets: list[dict[str, Any]] = []
         self._routes: list[dict[str, Any]] = []
         self._quote_samples_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._health: dict[str, Any] = {"ready": False, "chain_id": self.network.get("chain_id")}
         self._last_success_at: float | None = None
         self._last_head_block: int | None = None
         self._markets = self._load_catalog()
+        self._discovered_markets = self._load_discovered_pools()
+        if not self._discovered_markets:
+            self._discovered_markets = list(self._markets)
         self._routes = self._calculate_routes()
 
     def _connect_catalog(self) -> sqlite3.Connection:
@@ -342,20 +378,32 @@ class EvmProvider:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS discovered_pools (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
 
-    def _last_scanned_block(self) -> int | None:
+    def _last_scanned_block(self, protocol_id: str) -> int | None:
         with self._connect_catalog() as connection:
             row = connection.execute(
-                "SELECT value FROM metadata WHERE key='last_scanned_block'"
+                "SELECT value FROM metadata WHERE key=?",
+                (f"last_scanned_block:{protocol_id}",),
             ).fetchone()
         return int(row[0]) if row else None
 
-    def _save_scanned_block(self, block: int) -> None:
+    def _save_scanned_block(self, protocol_id: str, block: int) -> None:
         with self._connect_catalog() as connection:
             connection.execute(
-                "INSERT INTO metadata(key,value) VALUES('last_scanned_block',?) "
+                "INSERT INTO metadata(key,value) VALUES(?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (str(block),),
+                (f"last_scanned_block:{protocol_id}", str(block)),
+            )
+
+    def reset_discovery_checkpoints(self) -> None:
+        """Forget EVM scan progress while preserving all discovered pool data."""
+        with self._connect_catalog() as connection:
+            connection.execute(
+                "DELETE FROM metadata WHERE key='last_scanned_block' "
+                "OR key LIKE 'last_scanned_block:%'"
             )
 
     def _load_catalog(self) -> list[dict[str, Any]]:
@@ -367,8 +415,25 @@ class EvmProvider:
 
     def _save_pools(self, pools: list[dict[str, Any]]) -> None:
         with self._connect_catalog() as connection:
+            connection.execute("DELETE FROM pools")
             connection.executemany(
                 "INSERT INTO pools(id,payload) VALUES(?,?) "
+                "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                [(pool["id"], json.dumps(pool)) for pool in pools],
+            )
+
+    def _load_discovered_pools(self) -> list[dict[str, Any]]:
+        with self._connect_catalog() as connection:
+            return [json.loads(row[0]) for row in connection.execute(
+                "SELECT payload FROM discovered_pools ORDER BY id"
+            )]
+
+    def _save_discovered_pools(self, pools: list[dict[str, Any]]) -> None:
+        if not pools:
+            return
+        with self._connect_catalog() as connection:
+            connection.executemany(
+                "INSERT INTO discovered_pools(id,payload) VALUES(?,?) "
                 "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
                 [(pool["id"], json.dumps(pool)) for pool in pools],
             )
@@ -392,31 +457,37 @@ class EvmProvider:
                 raise ValueError(f"RPC chain ID mismatch: expected {expected}, received {actual}")
             head = int(self.rpc.call("eth_blockNumber", []), 16)
             observed_at = time.time()
-            checkpoint = self._last_scanned_block()
             initial_start = (
                 self.from_block if self.from_block is not None else head - self.max_blocks
             )
-            start = max(0, initial_start, checkpoint + 1 if checkpoint is not None else 0)
             total_chunks = (
-                max(0, math.ceil((head - start + 1) / self.log_block_chunk))
-                * sum(adapter.event_topic != "0x" for adapter in self.adapters)
+                sum(
+                    max(0, math.ceil((head - max(
+                        0, initial_start,
+                        (checkpoint + 1 if (checkpoint := self._last_scanned_block(adapter.protocol_id)) is not None else 0),
+                    ) + 1) / self.log_block_chunk))
+                    for adapter in self.adapters if adapter.event_topic != "0x"
+                )
             )
             logger.info(
                 "Base pool discovery started: from_block=%d head_block=%d factories=%d "
                 "chunk_size=%d total_chunks=%d checkpoint=%s",
-                start,
+                initial_start,
                 head,
                 sum(adapter.event_topic != "0x" for adapter in self.adapters),
                 self.log_block_chunk,
                 total_chunks,
-                checkpoint if checkpoint is not None else "none",
+                "per-factory",
             )
             pools = []
             completed_chunks = 0
             for adapter in self.adapters:
                 if adapter.event_topic == "0x":
                     continue
-                chunk_start = start
+                checkpoint = self._last_scanned_block(adapter.protocol_id)
+                chunk_start = max(
+                    0, initial_start, checkpoint + 1 if checkpoint is not None else 0
+                )
                 adapter_pool_count = 0
                 while chunk_start <= head:
                     chunk_end = min(head, chunk_start + self.log_block_chunk - 1)
@@ -437,6 +508,9 @@ class EvmProvider:
                         if (pool := adapter.decode_pool(log, self.rpc, self.chain_id))
                     ]
                     pools.extend(decoded)
+                    # Persist decoded rows before advancing this factory's
+                    # checkpoint so interruption cannot skip unsaved pools.
+                    self._save_discovered_pools(decoded)
                     adapter_pool_count += len(decoded)
                     completed_chunks += 1
                     logger.info(
@@ -450,13 +524,16 @@ class EvmProvider:
                         len(logs),
                         adapter_pool_count,
                     )
+                    # Persist per-factory progress only after a chunk succeeds;
+                    # a restart resumes that factory without skipping others.
+                    self._save_scanned_block(adapter.protocol_id, chunk_end)
                     chunk_start = chunk_end + 1
-            known = {pool["id"] for pool in self._markets}
+            known = {pool["id"] for pool in self._discovered_markets}
             new_pools = [pool for pool in pools if pool["id"] not in known]
             # Factory logs find new pools, but existing pools change on every
             # trade. Refresh their on-chain balances on each polling cycle so
             # dashboard prices and liquidity stay current as well.
-            refreshed_pools = [*self._markets, *new_pools]
+            refreshed_pools = [*self._discovered_markets, *new_pools]
             logger.info(
                 "Base pool discovery complete: discovered=%d new=%d existing=%d; "
                 "refreshing pool state",
@@ -473,15 +550,24 @@ class EvmProvider:
                         index,
                         len(refreshed_pools),
                     )
-            self._save_pools(refreshed_pools)
-            self._save_scanned_block(head)
-            self._markets = self._load_catalog()
+            self._save_discovered_pools(refreshed_pools)
+            self._discovered_markets = self._load_discovered_pools()
             # Older catalog rows predate validation metadata. Validate them from
             # their stored balances and mark their observation time as unknown.
-            for pool in self._markets:
+            for pool in self._discovered_markets:
                 pool.setdefault("validation", self._pool_validation(pool))
                 pool.setdefault("observed_block", None)
                 pool.setdefault("observed_at", None)
+            cycle_pool_ids = _cycle_pool_ids(self._discovered_markets, self.max_route_hops)
+            self._markets = [
+                pool for pool in self._discovered_markets if pool["id"] in cycle_pool_ids
+            ]
+            for pool in self._markets:
+                pool["graph_eligible"] = True
+            # `pools` is the canonical finder graph consumed by the app,
+            # exporter, and route generator. Raw discovery candidates stay in
+            # their own table so future pools can close existing cycles.
+            self._save_pools(self._markets)
             self._routes = self._calculate_routes()
             self._quote_samples_cache = (0.0, [])
             # Freshness describes completion of this refresh, not its start.
@@ -498,7 +584,7 @@ class EvmProvider:
                 "market_count": len(self._markets),
                 "new_pools": len(new_pools),
                 "route_count": len(self._routes),
-                "from_block": start,
+                "from_block": initial_start,
                 "last_scanned_block": head,
                 "catalog_path": str(self.catalog_path),
                 "observed_at": completed_at,
@@ -506,6 +592,7 @@ class EvmProvider:
                 "last_success_at": observed_at,
                 "validated_market_count": valid_count,
                 "invalid_market_count": len(self._markets) - valid_count,
+                "cycle_eligible_pool_count": len(cycle_pool_ids),
                 "diagnostics": self._market_diagnostics(self._markets),
             }
             logger.info(
@@ -570,11 +657,11 @@ class EvmProvider:
             if pool.get("protocol") == "uniswap_v4":
                 try:
                     pool_id = pool["pool_id"][2:]
-                    state = self._eth_call("0xa3c0c9b65bad0b08107aa264b0f3db444b867a71",
-                                            "0xc815641c" + pool_id)
+                    state_view = UniswapV4Adapter.state_view
+                    state = self._eth_call(state_view, "0xc815641c" + pool_id)
                     sqrt_price_x96 = _word(state, 0)
                     pool["active_liquidity"] = int(self._eth_call(
-                        "0xa3c0c9b65bad0b08107aa264b0f3db444b867a71", "0xfa6793d5" + pool_id), 16)
+                        state_view, "0xfa6793d5" + pool_id), 16)
                     price = (sqrt_price_x96 / (2**96)) ** 2 * 10 ** (
                         tokens[0]["decimals"] - tokens[1]["decimals"]
                     )
@@ -658,8 +745,6 @@ class EvmProvider:
     def _calculate_routes(self) -> list[dict[str, Any]]:
         adjacency: dict[str, list[tuple[dict[str, Any], str]]] = {}
         for pool in self._markets:
-            if not pool.get("validation", {}).get("valid", True):
-                continue
             adjacency.setdefault(pool["token0"].lower(), []).append((pool, pool["token1"].lower()))
             adjacency.setdefault(pool["token1"].lower(), []).append((pool, pool["token0"].lower()))
         routes, seen = [], set()
@@ -704,7 +789,8 @@ class EvmProvider:
                 elif target not in visited and len(next_path) < self.max_route_hops:
                     walk(root, target, next_path, visited | {target})
 
-        for root in adjacency:
+        root = BASE_WETH
+        if root in adjacency:
             walk(root, root, [], {root})
         return routes
 

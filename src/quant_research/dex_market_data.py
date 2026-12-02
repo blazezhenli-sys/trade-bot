@@ -42,11 +42,34 @@ from .solana_config import (
     solana_catalog_path,
     solana_http_rpc_url,
     solana_program_id,
+    solana_priority_fee_rpc_urls,
     solana_route_executor_program_id,
     solana_websocket_rpc_url,
 )
 
 logger = logging.getLogger(__name__)
+
+_ROUTE_COMPUTE_UNIT_LIMIT = 1_400_000
+
+
+def _route_priority_fee_lamports(opportunity: Mapping[str, Any]) -> int:
+    """Reserve the recommended 75th-percentile CU price at the route CU limit."""
+    try:
+        micro_lamports_per_cu = max(
+            0, int(opportunity.get("priority_fee_micro_lamports_per_cu") or 0)
+        )
+    except (TypeError, ValueError):
+        micro_lamports_per_cu = 0
+    return (
+        _ROUTE_COMPUTE_UNIT_LIMIT * micro_lamports_per_cu + 999_999
+    ) // 1_000_000
+
+
+def _route_network_fee_reserve_lamports(opportunity: Mapping[str, Any]) -> int:
+    """Use the larger of the route estimate and fee implied by the CU limit."""
+    estimated = max(0, int(opportunity.get("network_fee_lamports") or 0))
+    base_fee = max(0, int(opportunity.get("network_base_fee_lamports") or 5_000))
+    return max(estimated, base_fee + _route_priority_fee_lamports(opportunity))
 
 
 class _DiagnosticRLock:
@@ -3620,6 +3643,8 @@ class DexMonitorStats:
     route_recompute_ms_total: float = 0.0
     route_recompute_lock_wait_ms_total: float = 0.0
     route_recompute_count: int = 0
+    route_refresh_failure_count: int = 0
+    route_refresh_last_error: str | None = None
     route_calculation_count_total: int = 0
     route_calculation_count_last: int = 0
     route_opportunity_count_last: int = 0
@@ -3630,6 +3655,34 @@ class DexMonitorStats:
     route_evaluated_count_total: int = 0
     route_evaluated_count_last: int = 0
     route_stale_count: int = 0
+    route_profitability_funnel_total: dict[str, int] = field(default_factory=lambda: {
+        "checked": 0,
+        "quote_ready": 0,
+        "positive_marginal": 0,
+        "after_wallet_budget": 0,
+        "after_network_prefilter": 0,
+        "skipped_wallet_budget": 0,
+        "skipped_marginal_prefilter": 0,
+        "skipped_network_prefilter": 0,
+        "quote_search_started": 0,
+        "quoteable_size_found": 0,
+        "no_quoteable_size": 0,
+        "quote_search_skipped": 0,
+        "quoteable_but_no_positive_gross": 0,
+        "positive_gross": 0,
+        "positive_gross_with_fee": 0,
+        "fee_available": 0,
+        "positive_after_base_fee": 0,
+        "positive_after_priority_fee": 0,
+    })
+    route_base_fee_telemetry: dict[str, int] = field(default_factory=lambda: {
+        "positive_gross_fee_data_count": 0,
+        "best_gross_profit_raw_sum": 0,
+        "best_gross_profit_raw_max": 0,
+        "base_fee_lamports_sum": 0,
+        "base_fee_profit_mint_raw_sum": 0,
+    })
+    route_quoteability_blockers_total: dict[str, int] = field(default_factory=dict)
     stage_ms_total: dict[str, float] = field(default_factory=dict)
     stage_ms_max: dict[str, float] = field(default_factory=dict)
     stage_call_count: dict[str, int] = field(default_factory=dict)
@@ -3643,8 +3696,10 @@ class DexMonitorStats:
     healthy_subscriptions: int = 0
     account_subscriptions: int = 0
     healthy_account_subscriptions: int = 0
+    desired_account_subscriptions: int = 0
     account_shard_subscriptions: dict[int, int] = field(default_factory=dict)
     healthy_account_shard_subscriptions: dict[int, int] = field(default_factory=dict)
+    desired_account_shard_subscriptions: dict[int, int] = field(default_factory=dict)
     account_shard_subscriptions: dict[int, int] = field(default_factory=dict)
     healthy_account_shard_subscriptions: dict[int, int] = field(default_factory=dict)
     account_reconnects: int = 0
@@ -3719,6 +3774,7 @@ class DexMonitorStats:
             "healthy_subscriptions": self.healthy_subscriptions,
             "account_subscriptions": self.account_subscriptions,
             "healthy_account_subscriptions": self.healthy_account_subscriptions,
+            "desired_account_subscriptions": self.desired_account_subscriptions,
             "account_reconnects": self.account_reconnects,
             "reconnects": self.reconnects,
             "last_update_at": self.last_update_at.isoformat()
@@ -4371,6 +4427,8 @@ class SolanaAccountWatcher:
                                         len(desired),
                                     )
                         self.stats.account_shard_subscriptions[self.shard_id] = len(active_descriptors)
+                        self.stats.desired_account_shard_subscriptions[self.shard_id] = len(desired)
+                        self.stats.desired_account_subscriptions = sum(self.stats.desired_account_shard_subscriptions.values())
                         sync_acknowledged_subscription_counts()
                         self.stats.account_subscriptions = sum(self.stats.account_shard_subscriptions.values())
                         publish_pending_details()
@@ -4622,6 +4680,8 @@ class SolanaAccountWatcher:
                     sender_task.cancel()
                     await asyncio.gather(sender_task, return_exceptions=True)
                 self.stats.account_shard_subscriptions[self.shard_id] = 0
+                self.stats.desired_account_shard_subscriptions[self.shard_id] = 0
+                self.stats.desired_account_subscriptions = sum(self.stats.desired_account_shard_subscriptions.values())
                 self.stats.healthy_account_shard_subscriptions[self.shard_id] = 0
                 self.stats.account_subscriptions = sum(self.stats.account_shard_subscriptions.values())
                 self.stats.healthy_account_subscriptions = sum(self.stats.healthy_account_shard_subscriptions.values())
@@ -4690,9 +4750,24 @@ class SolanaDexMarketMonitor:
         self._network_fee_estimator_async = (
             network_fee_estimator is None and network_fee_enabled
         )
+        self._priority_fee_discoveries: tuple[SolanaProgramPoolDiscovery, ...] = ()
+        if self._network_fee_estimator_async:
+            priority_fee_discoveries = []
+            minimum_interval = max(
+                0.0,
+                float(os.getenv("SOLANA_PRIORITY_FEE_RPC_MIN_INTERVAL_SECONDS", "0")),
+            )
+            for rpc_url in solana_priority_fee_rpc_urls():
+                discovery = SolanaProgramPoolDiscovery(rpc_url=rpc_url)
+                discovery._rpc_min_interval_seconds = minimum_interval
+                priority_fee_discoveries.append(discovery)
+            self._priority_fee_discoveries = tuple(priority_fee_discoveries)
         self._network_fee_executor = (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="solana-network-fee")
-            if self._network_fee_estimator_async
+            ThreadPoolExecutor(
+                max_workers=max(1, len(self._priority_fee_discoveries)),
+                thread_name_prefix="solana-network-fee",
+            )
+            if self._network_fee_estimator_async and self._priority_fee_discoveries
             else None
         )
         self._network_fee_cache: dict[tuple[int, tuple[str, ...]], tuple[float, NetworkFeeEstimate | None, str | None]] = {}
@@ -4700,21 +4775,35 @@ class SolanaDexMarketMonitor:
         self._network_fee_futures: dict[
             tuple[int, tuple[str, ...]], Future[tuple[NetworkFeeEstimate | None, str | None]]
         ] = {}
-        self._recent_priority_fee_cache: tuple[float, int] | None = None
-        self._recent_priority_fee_observed_at: str | None = None
+        self._recent_priority_fee_cache: dict[
+            tuple[str, ...], tuple[float, int, datetime, str]
+        ] = {}
         self._network_fee_cache_seconds = max(
-            15.0, float(os.getenv("SOLANA_NETWORK_FEE_CACHE_SECONDS", "300"))
+            15.0, float(os.getenv("SOLANA_NETWORK_FEE_CACHE_SECONDS", "600"))
         )
         self._current_epoch: int | None = None
         self._current_epoch_checked_at = 0.0
-        self.websocket_url = websocket_url
-        self.websocket_urls = tuple(dict.fromkeys(
-            url.strip() for url in (websocket_urls or (websocket_url,)) if url.strip()
-        )) or (websocket_url,)
         self.websocket_provider_config = {
             str(host).lower(): dict(config)
             for host, config in (websocket_provider_config or {}).items()
         }
+        if any(
+            "enabled" in config and not isinstance(config["enabled"], bool)
+            for config in self.websocket_provider_config.values()
+        ):
+            raise ValueError("WebSocket provider 'enabled' values must be true or false")
+        configured_websocket_urls = tuple(dict.fromkeys(
+            url.strip() for url in (websocket_urls or (websocket_url,)) if url.strip()
+        )) or (websocket_url,)
+        self.websocket_urls = tuple(
+            url for url in configured_websocket_urls
+            if self.websocket_provider_config.get(
+                (urlsplit(url).hostname or "").lower(), {}
+            ).get("enabled", True) is not False
+        )
+        if not self.websocket_urls:
+            raise ValueError("SOLANA_WS_PROVIDER_CONFIG disables every configured WebSocket provider")
+        self.websocket_url = self.websocket_urls[0]
         self.refresh_interval = max(5.0, refresh_interval)
         self.discovery_interval = max(self.refresh_interval, discovery_interval)
         self.rpc_discovery_enabled = rpc_discovery_enabled
@@ -4787,7 +4876,11 @@ class SolanaDexMarketMonitor:
         self._mint_prices_usd: dict[str, float] = {mint: 1.0 for mint in STABLECOIN_MINTS}
         self._route_opportunities: list[dict[str, Any]] = []
         self._route_wallet_wsol_raw: int | None = None
+        self._route_max_trade_input_raw: int | None = None
         self._route_result_cache: dict[str, dict[str, Any]] = {}
+        self._route_boundary_failure_cache: dict[
+            str, tuple[tuple[tuple[str, int], ...], str]
+        ] = {}
         self._route_stale_ids: set[str] = set()
         self._route_matrix: dict[str, Any] = {}
         self._route_pool_to_ids: dict[str, set[str]] = defaultdict(set)
@@ -4809,6 +4902,7 @@ class SolanaDexMarketMonitor:
         self._route_pending = False
         self._route_calculating = False
         self._route_force_all_dirty = True
+        self._route_retry_delay_seconds = 0.0
         self._route_dirty_pool_addresses: set[str] = set()
         self._route_dirty_ids: set[str] = set()
         self._route_pool_versions: Counter[str] = Counter()
@@ -4816,7 +4910,9 @@ class SolanaDexMarketMonitor:
         self._route_topology_version = 0
         self._route_fee_rescore_pending = False
         self._last_notified_route_signature: tuple[tuple[Any, ...], ...] | None = None
-        self._route_debounce_seconds = 0.0
+        self._route_debounce_seconds = max(
+            0.0, float(os.getenv("SOLANA_ROUTE_RECOMPUTE_DEBOUNCE_SECONDS", "0"))
+        )
         self._merge_lock = RLock()
         self._last_discovery = 0.0
         self._pool_activity_cache_lock = Lock()
@@ -7333,6 +7429,7 @@ class SolanaDexMarketMonitor:
             MeteoraDammV2Builder,
             MeteoraDynamicBondingCurveBuilder,
             RouteInstructionBuilder,
+            SwapInstruction,
             build_route_instructions,
         )
 
@@ -7350,7 +7447,7 @@ class SolanaDexMarketMonitor:
             network_fee_lamports = opportunity.get("network_fee_lamports")
             if require_network_fee_estimate and network_fee_lamports is None:
                 raise ValueError("route has no current network-fee estimate")
-            estimated_network_fee_lamports = int(network_fee_lamports or 0)
+            estimated_network_fee_lamports = _route_network_fee_reserve_lamports(opportunity)
             amount_in_raw = int(opportunity["amount_in_raw"])
             amount_out_raw = int(opportunity["amount_out_raw"])
             estimated_net_profit_lamports = (
@@ -7566,6 +7663,32 @@ class SolanaDexMarketMonitor:
                         existing_wsol_balance_raw=existing_wsol_balance_raw,
                         additional_wsol_sources=additional_wsol_sources,
                     )
+        priority_micro_lamports_per_cu = max(
+            0,
+            int(context["opportunity"].get("priority_fee_micro_lamports_per_cu") or 0),
+        )
+        if priority_micro_lamports_per_cu:
+            compute_budget_program = "ComputeBudget111111111111111111111111111111"
+            price_instruction = SwapInstruction(
+                compute_budget_program,
+                (),
+                b"\x03" + priority_micro_lamports_per_cu.to_bytes(8, "little"),
+                "set_compute_unit_price",
+            )
+            instructions = list(instructions)
+            limit_index = next(
+                (
+                    index
+                    for index, instruction in enumerate(instructions)
+                    if instruction.program_id == compute_budget_program
+                    and instruction.data[:1] == b"\x02"
+                ),
+                None,
+            )
+            if limit_index is None:
+                raise ValueError("route transaction is missing its compute-unit limit instruction")
+            instructions.insert(limit_index + 1, price_instruction)
+            instructions = tuple(instructions)
         context.setdefault("account_rent_lamports", account_rent_lamports)
         return context, rpc, instructions, route_executor_program_id
 
@@ -7797,7 +7920,7 @@ class SolanaDexMarketMonitor:
             raise ValueError("route submission currently supports wSOL-rooted cycles only")
         amount_out_raw = int(opportunity["amount_out_raw"])
         minimum_output_raw = amount_out_raw * (10_000 - slippage_bps) // 10_000
-        estimated_network_fee_lamports = int(opportunity.get("network_fee_lamports") or 0)
+        estimated_network_fee_lamports = _route_network_fee_reserve_lamports(opportunity)
         account_rent_lamports = int(context.get("account_rent_lamports") or 0)
         estimated_net_profit_lamports = (
             amount_out_raw
@@ -8879,6 +9002,7 @@ class SolanaDexMarketMonitor:
             if not (force_all or topology_changed or fee_rescore or addresses):
                 return
             with self._route_schedule_lock:
+                affected_route_ids: set[str] = set()
                 if force_all:
                     self._route_force_all_dirty = True
                     self._route_dirty_ids.update(self._route_matrix)
@@ -8886,17 +9010,36 @@ class SolanaDexMarketMonitor:
                     notify_stale = bool(self._route_matrix)
                 if topology_changed:
                     self._route_topology_version += 1
+                    # A topology refresh can rebuild the matrix with the same
+                    # route IDs. Those cached rows are still stale after the
+                    # topology version changes, so enqueue the whole current
+                    # matrix rather than relying only on newly added IDs.
+                    self._route_force_all_dirty = True
+                    self._route_dirty_ids.update(self._route_matrix)
                     self._route_stale_ids.update(self._route_result_cache)
                     notify_stale |= bool(self._route_result_cache)
                 for address in addresses:
                     if not address:
                         continue
-                    self._route_dirty_pool_addresses.add(address)
                     self._route_pool_versions[address] += 1
                     affected = self._route_pool_to_ids.get(address, set())
+                    if affected:
+                        self._route_dirty_pool_addresses.add(address)
+                        affected_route_ids.update(affected)
                     self._route_dirty_ids.update(affected)
                     self._route_stale_ids.update(affected)
                     notify_stale |= bool(affected)
+                # Pool account churn is common, but only pools in the current
+                # route matrix can affect route quotes. Avoid rebuilding the
+                # quote-ready registry when there are no affected routes.
+                if not (
+                    force_all
+                    or self._route_force_all_dirty
+                    or topology_changed
+                    or fee_rescore
+                    or affected_route_ids
+                ):
+                    return
                 self._route_fee_rescore_pending |= fee_rescore
                 if fee_rescore:
                     self._route_stale_ids.update(self._route_result_cache)
@@ -8923,6 +9066,14 @@ class SolanaDexMarketMonitor:
         self._route_wallet_wsol_raw = balance
         self._refresh_route_opportunities(force_all=True)
 
+    def set_route_max_trade_input(self, input_raw: int | None) -> None:
+        """Cap route sizing in the route's start-token units."""
+        maximum = None if input_raw is None else max(0, int(input_raw))
+        if maximum == self._route_max_trade_input_raw:
+            return
+        self._route_max_trade_input_raw = maximum
+        self._refresh_route_opportunities(force_all=True)
+
     def _run_scheduled_route_refresh(self) -> None:
         with self._route_schedule_lock:
             self._route_timer = None
@@ -8935,6 +9086,8 @@ class SolanaDexMarketMonitor:
         wait_started = time.perf_counter()
         compute_started: float | None = None
         route_results_changed = False
+        refresh_failed = False
+        execution_funnel_candidates: list[dict[str, Any]] = []
         try:
             with self._state_lock:
                 compute_started = time.perf_counter()
@@ -8942,6 +9095,25 @@ class SolanaDexMarketMonitor:
             computed = self._evaluate_route_opportunities(snapshot)
             with self._state_lock:
                 route_results_changed = self._apply_route_refresh_locked(snapshot, computed)
+                for row in computed.values():
+                    if not row.get("_positive_after_priority_fee"):
+                        continue
+                    route_id = row.get("route_id")
+                    execution_funnel_candidates.append({
+                        key: row.get(key)
+                        for key in (
+                            "route_id", "pool_addresses", "start_mint", "end_mint",
+                            "all_in_available", "no_trade", "profit_raw",
+                            "network_fee_lamports", "network_costs_excluded",
+                            "legs", "freshness_seconds", "amount_in_raw",
+                            "maximum_input_raw",
+                        )
+                    } | {
+                        "stale": (
+                            route_id not in self._route_result_cache
+                            or route_id in self._route_stale_ids
+                        )
+                    })
                 # Capture the published rows while protected, then build the
                 # potentially large notification signature after releasing the
                 # state lock. Route rows are replaced or updated under this lock.
@@ -8957,6 +9129,8 @@ class SolanaDexMarketMonitor:
                         row.get("amount_out_raw"),
                         row.get("profit_raw"),
                         row.get("return_bps"),
+                        row.get("network_fee_lamports"),
+                        row.get("priority_fee_micro_lamports_per_cu"),
                         tuple(
                             (
                                 quote.get("amount_in_raw"),
@@ -8973,7 +9147,10 @@ class SolanaDexMarketMonitor:
             with self._state_lock:
                 route_results_changed |= signature != self._last_notified_route_signature
                 self._last_notified_route_signature = signature
-        except Exception:
+        except Exception as exc:
+            refresh_failed = True
+            self.stats.route_refresh_failure_count += 1
+            self.stats.route_refresh_last_error = f"{type(exc).__name__}: {exc}"[:500]
             logger.exception("Route refresh failed; scheduling a full route retry")
             with self._state_lock:
                 with self._route_schedule_lock:
@@ -9003,32 +9180,42 @@ class SolanaDexMarketMonitor:
                 self._record_stage("route_recompute", compute_started)
             with self._route_schedule_lock:
                 self._route_calculating = False
+                if refresh_failed:
+                    self._route_retry_delay_seconds = min(
+                        5.0,
+                        max(0.25, self._route_retry_delay_seconds * 2),
+                    )
+                else:
+                    self._route_retry_delay_seconds = 0.0
                 if self._route_pending and self._route_timer is None:
                     self._route_timer = threading.Timer(
-                        self._route_debounce_seconds,
+                        max(self._route_debounce_seconds, self._route_retry_delay_seconds),
                         self._run_scheduled_route_refresh,
                     )
                     self._route_timer.daemon = True
                     self._route_timer.start()
-        if route_results_changed and self.event_callback is not None:
+        if self.event_callback is not None:
             try:
                 route_updates = []
-                with self._state_lock:
-                    for route_id, row in computed.items():
-                        if route_id not in self._route_result_cache or route_id in self._route_stale_ids:
-                            continue
-                        route_updates.append({
-                            key: value for key, value in row.items()
-                            if not key.startswith("_")
-                        })
-                if route_updates:
-                    self.event_callback({"type": "route_estimates", "routes": route_updates})
+                if route_results_changed:
+                    with self._state_lock:
+                        for route_id, row in computed.items():
+                            if route_id not in self._route_result_cache or route_id in self._route_stale_ids:
+                                continue
+                            route_updates.append({
+                                key: value for key, value in row.items()
+                                if not key.startswith("_")
+                            })
+                self.event_callback({
+                    "type": "route_estimates",
+                    "routes": route_updates,
+                    "execution_funnel_candidates": execution_funnel_candidates,
+                })
             except Exception:
                 logger.exception("Could not notify dashboard after route results changed")
 
     def _account_subscription_changed(self) -> None:
-        """Refresh routes and wake dashboard clients after subscription changes."""
-        self._refresh_route_opportunities(pool_addresses=(), topology_changed=True)
+        """Wake dashboard clients when subscription health changes."""
         if self.event_callback is not None:
             self.event_callback()
 
@@ -9044,8 +9231,9 @@ class SolanaDexMarketMonitor:
                     return cached[1], cached[2]
                 if cache_key not in self._network_fee_futures:
                     assert self._network_fee_executor is not None
+                    fee_discovery = self._priority_fee_discovery_for_accounts(cache_key[1])
                     future = self._network_fee_executor.submit(
-                        self._fetch_network_fee, compute_units, cache_key[1]
+                        self._fetch_network_fee, compute_units, cache_key[1], fee_discovery
                     )
                     self._network_fee_futures[cache_key] = future
                     future.add_done_callback(
@@ -9076,14 +9264,29 @@ class SolanaDexMarketMonitor:
         self._network_fee_cache[cache_key] = (now_monotonic, estimate, error)
         return estimate, error
 
+    def _priority_fee_discovery_for_accounts(
+        self, accounts: tuple[str, ...]
+    ) -> SolanaProgramPoolDiscovery:
+        discoveries = self._priority_fee_discoveries
+        if not discoveries:
+            return self.onchain_discovery
+        key = "\0".join(accounts).encode("utf-8")
+        index = int.from_bytes(hashlib.sha256(key).digest()[:4], "little") % len(discoveries)
+        return discoveries[index]
+
     def _fetch_network_fee(
-        self, compute_units: int, accounts: tuple[str, ...] = ()
+        self,
+        compute_units: int,
+        accounts: tuple[str, ...] = (),
+        discovery: SolanaProgramPoolDiscovery | None = None,
     ) -> tuple[NetworkFeeEstimate | None, str | None]:
         started = time.perf_counter()
         try:
             if self._network_fee_estimator is None:
                 return None, "network fee RPC integration is disabled"
-            estimate = self._estimate_network_fee(compute_units, accounts)
+            estimate = self._estimate_network_fee(
+                compute_units, accounts, discovery=discovery
+            )
             error = None if estimate is not None else "network fee estimator returned no result"
             return estimate, error
         except Exception as exc:
@@ -9108,26 +9311,40 @@ class SolanaDexMarketMonitor:
         if not self.stop_event.is_set():
             self._refresh_route_opportunities(fee_rescore=True)
 
-    def _estimate_network_fee(self, compute_units: int, accounts: tuple[str, ...] = ()) -> NetworkFeeEstimate:
+    def _estimate_network_fee(
+        self,
+        compute_units: int,
+        accounts: tuple[str, ...] = (),
+        *,
+        discovery: SolanaProgramPoolDiscovery | None = None,
+    ) -> NetworkFeeEstimate:
         """Estimate one-signature base and priority fees using free Solana RPC."""
-        if self.onchain_discovery is None:
+        fee_discovery = discovery or self.onchain_discovery
+        if fee_discovery is None:
             raise DexMarketDataError("Solana HTTP RPC is unavailable for fee estimation")
         now_monotonic = time.monotonic()
-        cached = self._recent_priority_fee_cache
+        account_key = tuple(sorted(set(accounts)))
+        cached = self._recent_priority_fee_cache.get(account_key)
         if cached is None or now_monotonic - cached[0] > self._network_fee_cache_seconds:
-            samples = sorted(self.onchain_discovery.recent_prioritization_fees(accounts))
+            samples = sorted(fee_discovery.recent_prioritization_fees(accounts))
             # Use a conservative recent sample while avoiding a paid fee API.
             # A zero result means recent transactions needed no priority fee.
             percentile_index = max(0, math.ceil(len(samples) * 0.75) - 1)
             micro_lamports_per_compute_unit = (
                 samples[percentile_index] if samples else 0
             )
-            self._recent_priority_fee_cache = (
-                time.monotonic(), micro_lamports_per_compute_unit
+            observed_at = _utc_now()
+            fee_source = (
+                "public Solana RPC, recent fees (75th percentile; "
+                f"{urlsplit(fee_discovery.rpc_url).hostname})"
             )
-            self._recent_priority_fee_observed_at = _utc_now().isoformat()
+            self._recent_priority_fee_cache[account_key] = (
+                time.monotonic(), micro_lamports_per_compute_unit, observed_at, fee_source
+            )
         else:
             micro_lamports_per_compute_unit = cached[1]
+            observed_at = cached[2]
+            fee_source = cached[3]
 
         priority_fee_lamports = (
             compute_units * micro_lamports_per_compute_unit + 999_999
@@ -9138,8 +9355,8 @@ class SolanaDexMarketMonitor:
             compute_units=compute_units,
             micro_lamports_per_compute_unit=micro_lamports_per_compute_unit,
             sol_price_usd=None,
-            observed_at=_utc_now(),
-            source="public Solana RPC, recent fees (75th percentile)",
+            observed_at=observed_at,
+            source=fee_source,
         )
 
     def _live_mint_price_graph(self) -> dict[str, list[tuple[str, float]]]:
@@ -9258,7 +9475,7 @@ class SolanaDexMarketMonitor:
         return legs, max_age
 
     def _prepare_route_refresh_locked(self) -> _RouteRefreshSnapshot:
-        """Snapshot executable pool state and prepare only dirty route work."""
+        """Snapshot stable route topology and executable state for dirty routes."""
         readiness_started = time.perf_counter()
         now = _utc_now()
         registry = DexPoolRegistry()
@@ -9266,44 +9483,54 @@ class SolanaDexMarketMonitor:
         self.stats.route_quote_ready_pool_count_last = len(executable_markets)
         for market in executable_markets:
             registry.upsert(market)
+        self.stats.route_quote_ready_mint_count_last = len({
+            mint
+            for market in registry.markets()
+            for mint in (market.metadata.token_a.mint, market.metadata.token_b.mint)
+        })
+        listener_markets, listener_routes = self._listener_graph_plan()
+        selected_pool_addresses = set(self._listener_selected_pool_addresses)
+        topology_markets = tuple(
+            market for market in listener_markets
+            if market.pool_address in selected_pool_addresses
+        )
         eligible_mints = sorted(
             {
                 mint
-                for market in registry.markets()
+                for market in topology_markets
                 for mint in (
-                    market.metadata.token_a.mint,
-                    market.metadata.token_b.mint,
+                    market.base_mint,
+                    market.quote_mint,
                 )
             }
         )
         if self.route_base_mints is not None:
             eligible_mints = [mint for mint in eligible_mints if mint in self.route_base_mints]
-        self.stats.route_quote_ready_mint_count_last = len(eligible_mints)
-        listener_routes = self._listener_graph_plan()[1]
         listener_route_keys = tuple(sorted(tuple(sorted(route)) for route in listener_routes))
         matrix_rebuilt = False
         self._record_stage("route_quote_readiness", readiness_started)
         graph_signature = (
             tuple(sorted(
                 (
-                    market.metadata.address,
-                    market.metadata.token_a.mint,
-                    market.metadata.token_b.mint,
-                    market.metadata.protocol.value,
-                    market.metadata.kind.value,
+                    market.pool_address,
+                    market.base_mint,
+                    market.quote_mint,
+                    market.dex_id,
                 )
-                for market in registry.markets()
+                for market in topology_markets
             )),
             tuple(sorted(self.route_base_mints)) if self.route_base_mints is not None else None,
             self.route_graph_max_depth,
             listener_route_keys,
         )
         if graph_signature != self._route_matrix_signature:
+            initial_matrix_build = self._route_matrix_signature is None
             matrix_rebuilt = True
+            self._route_boundary_failure_cache.clear()
             cycle_search_started = time.perf_counter()
             routes: dict[str, Any] = {}
             market_by_pool = {
-                market.metadata.address: market for market in registry.markets()
+                market.pool_address: market for market in topology_markets
             }
             for pool_set in listener_routes:
                 if len(pool_set) < 2 or any(pool not in market_by_pool for pool in pool_set):
@@ -9322,9 +9549,13 @@ class SolanaDexMarketMonitor:
                             return
                         for pool_address in sorted(remaining):
                             market = market_by_pool[pool_address]
-                            if current_mint not in market.metadata.mints:
+                            if current_mint not in (market.base_mint, market.quote_mint):
                                 continue
-                            next_mint = market.metadata.other_token(current_mint).mint
+                            next_mint = (
+                                market.quote_mint
+                                if current_mint == market.base_mint
+                                else market.base_mint
+                            )
                             pools_after = remaining - {pool_address}
                             # The selected base mint closes a route; it cannot
                             # be used as a transitional mint before all pools
@@ -9352,6 +9583,15 @@ class SolanaDexMarketMonitor:
             self._route_dirty_ids.update(set(routes) - set(self._route_result_cache))
             self._route_matrix_signature = graph_signature
             self.stats.route_matrix_rebuild_count += 1
+            if initial_matrix_build:
+                logger.info(
+                    "Initial route matrix built: cycle_candidates=%d routes=%d pools=%d base_mints=%d max_hops=%d",
+                    len(listener_routes),
+                    len(routes),
+                    len(topology_markets),
+                    len(eligible_mints),
+                    self.route_graph_max_depth,
+                )
         self.stats.route_calculation_count_last = len(self._route_matrix)
 
         with self._route_schedule_lock:
@@ -9398,6 +9638,7 @@ class SolanaDexMarketMonitor:
         """Evaluate dirty routes against an immutable registry snapshot."""
         registry = snapshot.registry
         routes = snapshot.routes
+        self.stats.route_evaluated_count_last = 0
         now = _utc_now()
         evaluation_started = time.perf_counter()
         evaluator = RouteEvaluator(
@@ -9419,7 +9660,61 @@ class SolanaDexMarketMonitor:
             return mint_price_cache[mint]
 
         dlmm_depth_cache: dict[tuple[str, str], tuple[int, str | None]] = {}
+        quote_ready_pool_addresses = {
+            market.metadata.address for market in registry.markets()
+        }
+
+        def unavailable_route_row(
+            route_id: str, route: SwapRoute, reason: str,
+            *, quote_stage: str = "not_quote_ready",
+        ) -> dict[str, Any]:
+            return {
+                "route_id": route_id,
+                "pool_addresses": list(route.pool_addresses),
+                "start_mint": route.start_mint,
+                "end_mint": route.end_mint,
+                "all_in_available": False,
+                "all_in_unavailable_reason": reason,
+                "quote_search_skipped": True,
+                "sample_quotes": [],
+                "maximum_input_raw": 0,
+                "maximum_input": 0.0,
+                "best_size_raw": None,
+                "best_size": None,
+                "amount_in_raw": None,
+                "amount_out_raw": None,
+                "profit_raw": None,
+                "amount_in": None,
+                "amount_out": None,
+                "profit": None,
+                "profit_mint": route.start_mint,
+                "profit_decimals": 0,
+                "return_bps": None,
+                "total_price_impact_bps": None,
+                "freshness_seconds": 0.0,
+                "legs": [],
+                "network_fee_sol": None,
+                "network_fee_lamports": None,
+                "network_priority_fee_lamports": None,
+                "network_costs_excluded": True,
+                "_gross_candidate_quotes": (),
+                "_quote_stage": quote_stage,
+                "_start_mint_price_in_sol": None,
+                "_pool_versions": {
+                    address: snapshot.pool_versions.get(address, 0)
+                    for address in route.pool_addresses
+                },
+                "_computed_monotonic": time.monotonic(),
+            }
+
         for route_id, route in routes:
+            # Count at the point a route actually enters the evaluator loop,
+            # so a later exception in this route or result publication cannot
+            # leave the UI's checked total behind the work already performed.
+            self.stats.route_profitability_funnel_total["checked"] += 1
+            self.stats.route_evaluated_count_last += 1
+            self.stats.route_evaluated_count_total += 1
+            self.stats.route_calculation_count_total += 1
             route_started = time.perf_counter()
             route_cpu_started = time.thread_time()
             route_quote_calls_before = evaluator.quote_call_count
@@ -9429,6 +9724,34 @@ class SolanaDexMarketMonitor:
                 address: evaluator.quote_adapter_ms.get(address, 0.0)
                 for address in route.pool_addresses
             }
+            missing_quote_ready_pools = [
+                address for address in route.pool_addresses
+                if address not in quote_ready_pool_addresses
+            ]
+            if missing_quote_ready_pools:
+                opportunities[route_id] = unavailable_route_row(
+                    route_id,
+                    route,
+                    "route pool state is not quote-ready: "
+                    + ", ".join(missing_quote_ready_pools),
+                )
+                continue
+            pool_version_key = tuple(
+                (address, snapshot.pool_versions.get(address, 0))
+                for address in route.pool_addresses
+            )
+            cached_boundary_failure = self._route_boundary_failure_cache.get(route_id)
+            if cached_boundary_failure is not None:
+                cached_versions, cached_reason = cached_boundary_failure
+                if cached_versions == pool_version_key:
+                    opportunities[route_id] = unavailable_route_row(
+                        route_id,
+                        route,
+                        cached_reason,
+                        quote_stage="no_quoteable_size",
+                    )
+                    continue
+                self._route_boundary_failure_cache.pop(route_id, None)
             quote_depth_ms = network_fee_ms = sample_quote_ms = optimizer_ms = 0.0
             networked_sample_quote_ms = 0.0
             start_market = registry.markets_for_mint(route.start_mint)[0]
@@ -9447,10 +9770,14 @@ class SolanaDexMarketMonitor:
                 and start_token_price_in_sol > 0
             )
             if wallet_budget_available:
+                wallet_budget_sol = wallet_balance_wsol_raw / 1_000_000_000
+                if self._route_max_trade_input_raw is not None:
+                    wallet_budget_sol = min(
+                        wallet_budget_sol,
+                        self._route_max_trade_input_raw / 1_000_000_000,
+                    )
                 wallet_balance_input = math.floor(
-                    wallet_balance_wsol_raw
-                    / 1_000_000_000
-                    / start_token_price_in_sol
+                    wallet_budget_sol / start_token_price_in_sol
                     * unit
                 )
                 sample_inputs = tuple(sorted({
@@ -9521,6 +9848,23 @@ class SolanaDexMarketMonitor:
                     "all_in_unavailable_reason": f"{skip_reason}; quote search skipped",
                     "quote_search_skipped": True,
                     "marginally_unprofitable": marginal_product <= 1.0,
+                    "marginally_profitable": (
+                        math.isfinite(marginal_product) and marginal_product > 1.0
+                    ),
+                    "_quote_stage": "skipped_before_search",
+                    "_skip_stage": (
+                        "wallet_budget" if not wallet_budget_available
+                        else "marginal_prefilter" if marginal_product <= 1.0
+                        else "network_prefilter" if cached_network_cost_raw is not None
+                        else "other"
+                    ),
+                    "_wallet_budget_available": wallet_budget_available,
+                    "_network_prefilter_passed": not (
+                        skip_reason is not None
+                        and cached_network_cost_raw is not None
+                        and max_possible_profit_raw is not None
+                        and max_possible_profit_raw <= cached_network_cost_raw
+                    ),
                     "marginal_rate_product": marginal_product,
                     "marginal_rates": marginal_rates,
                     "maximum_marginal_profit_raw": max_possible_profit_raw,
@@ -9621,10 +9965,12 @@ class SolanaDexMarketMonitor:
                 # pool update shrinks its quoteable depth to zero.
                 maximum_input = 0
             first_pool_maximum_input = maximum_input
-            # We only quote and optimize up to the largest configured trade
-            # sample. Searching the route's full reserve depth here wastes
-            # route quotes on sizes the optimizer will never consider.
-            route_trade_maximum_input = max(sample_inputs)
+            # Search up to the lower of the wallet's balance-based budget and
+            # the configured trade cap. The 95% sample remains a display point,
+            # not the optimization boundary.
+            route_trade_maximum_input = (
+                wallet_balance_input if wallet_budget_available else max(sample_inputs)
+            )
             quote_depth_started = time.perf_counter()
             quote_depth_cpu_started = time.thread_time()
             depth_quote_calls_before = evaluator.quote_call_count
@@ -9638,6 +9984,7 @@ class SolanaDexMarketMonitor:
             depth_probe_cpu_ms = 0.0
             depth_probe_max_ms = 0.0
             depth_probe_errors: Counter[str] = Counter()
+            depth_probe_messages: Counter[str] = Counter()
             depth_probe_slowest: list[dict[str, Any]] = []
 
             def record_depth_probe(
@@ -9658,6 +10005,7 @@ class SolanaDexMarketMonitor:
                 depth_probe_max_ms = max(depth_probe_max_ms, elapsed_ms)
                 if error:
                     depth_probe_errors[error.partition(":")[0]] += 1
+                    depth_probe_messages[error.partition(":")[2].strip()] += 1
                 if (
                     len(depth_probe_slowest) >= 3
                     and elapsed_ms <= depth_probe_slowest[-1]["elapsed_ms"]
@@ -9678,6 +10026,10 @@ class SolanaDexMarketMonitor:
                 )
                 del depth_probe_slowest[3:]
 
+            # The route-size search starts here, before the optional optimizer.
+            # A route can be searched and found to have no quoteable size, so
+            # this must not depend on whether optimize_route later runs.
+            quote_search_attempted = True
             maximum_input = maximum_quoteable_input(
                 evaluator,
                 route,
@@ -9726,6 +10078,24 @@ class SolanaDexMarketMonitor:
             depth_adapter_ms = sum(
                 item["ms"] for item in depth_pool_adapter_timings
             )
+            boundary_error = "DAMM v2 swap exceeds the lower price boundary"
+            if (
+                maximum_input <= 0
+                and depth_probe_count > 0
+                and depth_probe_quoteable_count == 0
+                and depth_probe_messages == Counter({boundary_error: depth_probe_count})
+            ):
+                self._route_boundary_failure_cache[route_id] = (
+                    pool_version_key,
+                    boundary_error,
+                )
+                opportunities[route_id] = unavailable_route_row(
+                    route_id,
+                    route,
+                    f"cached quote failure until pool state changes: {boundary_error}",
+                    quote_stage="no_quoteable_size",
+                )
+                continue
             route_depth_error = (
                 None
                 if maximum_input >= min(sample_inputs)
@@ -9976,6 +10346,35 @@ class SolanaDexMarketMonitor:
                     "network_fee_source": network_estimate.source if network_estimate else None,
                     "network_fee_observed_at": network_observed_at,
                     "network_costs_excluded": network_cost_raw is None,
+                    "marginal_rate_product": marginal_product,
+                    "marginally_profitable": (
+                        math.isfinite(marginal_product) and marginal_product > 1.0
+                    ),
+                    "_quote_stage": (
+                        "quoteable" if maximum_input > 0
+                        else "no_quoteable_size"
+                    ),
+                    "_quoteability_failure_reason": (
+                        (
+                            depth_probe_messages.most_common(1)[0][0]
+                            if depth_probe_messages else None
+                        )
+                        or depth_error
+                        or route_depth_error
+                        if maximum_input <= 0 else None
+                    ),
+                    "_quote_search_attempted": quote_search_attempted,
+                    "_positive_gross_candidate": any(
+                        quote.gross_profit > 0
+                        for quote in (optimized.candidate_quotes if optimized else ())
+                    ),
+                    "_wallet_budget_available": wallet_budget_available,
+                    "_network_prefilter_passed": not (
+                        skip_reason is not None
+                        and cached_network_cost_raw is not None
+                        and max_possible_profit_raw is not None
+                        and max_possible_profit_raw <= cached_network_cost_raw
+                    ),
                     "_gross_candidate_quotes": (
                         optimized.candidate_quotes if optimized is not None else ()
                     ),
@@ -10082,11 +10481,14 @@ class SolanaDexMarketMonitor:
                 "total_price_impact_bps": 0.0,
                 "legs": [],
                 "net_profit_sol": 0.0,
-                "network_fee_usd": 0.0,
-                "network_fee_sol": 0.0,
-                "network_fee_lamports": 0,
-                "network_base_fee_lamports": 0,
-                "network_priority_fee_lamports": 0,
+                # Keep the estimated costs visible even though the selected
+                # action is no-trade. The route funnel uses these fee fields
+                # to check whether gross quote candidates remain profitable.
+                "network_fee_usd": estimate.usd,
+                "network_fee_sol": network_fee_sol,
+                "network_fee_lamports": estimate.lamports,
+                "network_base_fee_lamports": estimate.base_fee_lamports,
+                "network_priority_fee_lamports": estimate.priority_fee_lamports,
                 "network_fee_source": estimate.source,
                 "network_fee_observed_at": estimate.observed_at.isoformat(),
                 "network_costs_excluded": False,
@@ -10199,6 +10601,118 @@ class SolanaDexMarketMonitor:
                     row.get("network_fee_lamports"),
                 )
 
+        funnel = {
+            "quote_ready": 0,
+            "positive_marginal": 0,
+            "after_wallet_budget": 0,
+            "after_network_prefilter": 0,
+            "skipped_wallet_budget": 0,
+            "skipped_marginal_prefilter": 0,
+            "skipped_network_prefilter": 0,
+            "quote_search_started": 0,
+            "quoteable_size_found": 0,
+            "no_quoteable_size": 0,
+            "quote_search_skipped": 0,
+            "quoteable_but_no_positive_gross": 0,
+            "positive_gross": 0,
+            "positive_gross_with_fee": 0,
+            "fee_available": 0,
+            "positive_after_base_fee": 0,
+            "positive_after_priority_fee": 0,
+        }
+        quoteability_blockers: Counter[str] = Counter()
+        for row in computed.values():
+            quote_stage = row.get("_quote_stage")
+            if quote_stage != "not_quote_ready":
+                funnel["quote_ready"] += 1
+            if row.get("marginally_profitable"):
+                funnel["positive_marginal"] += 1
+                if row.get("_wallet_budget_available"):
+                    funnel["after_wallet_budget"] += 1
+                    if row.get("_network_prefilter_passed"):
+                        funnel["after_network_prefilter"] += 1
+            if row.get("_quote_search_attempted"):
+                funnel["quote_search_started"] += 1
+            if quote_stage == "quoteable":
+                funnel["quoteable_size_found"] += 1
+            elif quote_stage == "no_quoteable_size":
+                funnel["no_quoteable_size"] += 1
+                reason = str(
+                    row.get("_quoteability_failure_reason")
+                    or "no complete-route quote within tested input sizes"
+                )[:160]
+                quoteability_blockers[reason] += 1
+            elif quote_stage == "skipped_before_search":
+                funnel["quote_search_skipped"] += 1
+                skip_stage = row.get("_skip_stage")
+                if skip_stage == "wallet_budget":
+                    funnel["skipped_wallet_budget"] += 1
+                elif skip_stage == "marginal_prefilter":
+                    funnel["skipped_marginal_prefilter"] += 1
+                elif skip_stage == "network_prefilter":
+                    funnel["skipped_network_prefilter"] += 1
+            candidates = row.get("_gross_candidate_quotes") or ()
+            positive_gross = any(quote.gross_profit > 0 for quote in candidates)
+            if positive_gross:
+                funnel["positive_gross"] += 1
+            elif row.get("_quote_search_attempted") and quote_stage == "quoteable":
+                funnel["quoteable_but_no_positive_gross"] += 1
+            base_fee = row.get("network_base_fee_lamports")
+            priority_fee = row.get("network_priority_fee_lamports")
+            price = row.get("_start_mint_price_in_sol")
+            decimals = row.get("profit_decimals")
+            if (
+                base_fee is None or priority_fee is None or price is None
+                or price <= 0 or decimals is None or not candidates
+            ):
+                continue
+            unit = 10 ** int(decimals)
+            base_cost_raw = math.ceil(
+                int(base_fee) / 1_000_000_000 / price * unit
+            )
+            total_cost_raw = math.ceil(
+                (int(base_fee) + int(priority_fee))
+                / 1_000_000_000 / price * unit
+            )
+            if positive_gross and row.get("_network_prefilter_passed"):
+                best_gross_profit_raw = max(
+                    max(0, quote.amount_out - quote.amount_in)
+                    for quote in candidates
+                )
+                fee_telemetry = self.stats.route_base_fee_telemetry
+                fee_telemetry["positive_gross_fee_data_count"] += 1
+                fee_telemetry["best_gross_profit_raw_sum"] += best_gross_profit_raw
+                fee_telemetry["best_gross_profit_raw_max"] = max(
+                    fee_telemetry["best_gross_profit_raw_max"],
+                    best_gross_profit_raw,
+                )
+                fee_telemetry["base_fee_lamports_sum"] += int(base_fee)
+                fee_telemetry["base_fee_profit_mint_raw_sum"] += base_cost_raw
+            positive_after_base = any(
+                max(0, quote.amount_out - base_cost_raw) > quote.amount_in
+                for quote in candidates
+            )
+            positive_after_priority = any(
+                max(0, quote.amount_out - total_cost_raw) > quote.amount_in
+                for quote in candidates
+            )
+            if positive_gross and row.get("_network_prefilter_passed"):
+                funnel["fee_available"] += 1
+                funnel["positive_gross_with_fee"] += 1
+            if positive_after_base and row.get("_network_prefilter_passed"):
+                funnel["positive_after_base_fee"] += 1
+            if positive_after_priority and row.get("_network_prefilter_passed"):
+                funnel["positive_after_priority_fee"] += 1
+                row["_positive_after_priority_fee"] = True
+        for stage, count in funnel.items():
+            self.stats.route_profitability_funnel_total[stage] = (
+                self.stats.route_profitability_funnel_total.get(stage, 0) + count
+            )
+        for reason, count in quoteability_blockers.items():
+            self.stats.route_quoteability_blockers_total[reason] = (
+                self.stats.route_quoteability_blockers_total.get(reason, 0) + count
+            )
+
         sorted_rows = sorted(
             self._route_result_cache.values(),
             key=lambda row: (
@@ -10210,9 +10724,6 @@ class SolanaDexMarketMonitor:
         )
         self._route_opportunities = sorted_rows
         self.stats.route_opportunity_count_last = len(self._route_opportunities)
-        self.stats.route_evaluated_count_last = len(computed)
-        self.stats.route_evaluated_count_total += len(computed)
-        self.stats.route_calculation_count_total += len(computed)
         self.stats.route_stale_count = len(self._route_stale_ids)
         return bool(
             computed or snapshot.fee_rescore or stale_versions or snapshot.matrix_rebuilt
@@ -10434,6 +10945,9 @@ class SolanaDexMarketMonitor:
                 self.catalog_refresh_task = asyncio.create_task(self._watch_catalog())
         else:
             logger.warning("Account-update listener disabled by SOLANA_DEX_ONCHAIN")
+        if self.route_calculations_enabled:
+            logger.info("Scheduling initial route matrix build from the catalog cycle graph")
+            self._refresh_route_opportunities(force_all=True)
         try:
             await asyncio.to_thread(self._refresh)
         except Exception as exc:
@@ -10518,14 +11032,16 @@ class SolanaDexMarketMonitor:
     def snapshot(self) -> tuple[list[DexMarketSnapshot], dict[str, Any]]:
         self._sync_liquidity_stats()
         selected_pool_addresses = self._listener_selected_pool_addresses
-        fee_sample = self._recent_priority_fee_cache
+        fee_sample = max(
+            self._recent_priority_fee_cache.values(), key=lambda row: row[0], default=None
+        )
         fee_age = time.monotonic() - fee_sample[0] if fee_sample else None
         fee_enabled = self._network_fee_estimator is not None
         fee_available = fee_enabled and fee_sample is not None and fee_age <= self._network_fee_cache_seconds
         fee_status = {
             "priority_fee_micro_lamports_per_cu": fee_sample[1] if fee_available else None,
-            "priority_fee_observed_at": self._recent_priority_fee_observed_at if fee_available else None,
-            "priority_fee_source": "public Solana RPC, recent fees (75th percentile)" if fee_available else None,
+            "priority_fee_observed_at": fee_sample[2].isoformat() if fee_available else None,
+            "priority_fee_source": fee_sample[3] if fee_available else None,
             "priority_fee_age_seconds": fee_age if fee_available else None,
             "priority_fee_available": fee_available,
         }
@@ -10534,3 +11050,36 @@ class SolanaDexMarketMonitor:
             for market in self._market_values_snapshot()
             if market.pool_address in selected_pool_addresses
         ], {**self.stats.as_dict(), **fee_status}
+
+    def recent_priority_fee_status(
+        self, accounts: Iterable[str] = (), *, max_age_seconds: float | None = None
+    ) -> dict[str, Any]:
+        """Return the age and value of the latest sample for these writable accounts."""
+        account_key = tuple(sorted(set(accounts)))
+        sample = (
+            self._recent_priority_fee_cache.get(account_key)
+            if account_key
+            else max(
+                self._recent_priority_fee_cache.values(),
+                key=lambda row: row[0],
+                default=None,
+            )
+        )
+        age = time.monotonic() - sample[0] if sample is not None else None
+        freshness_limit = (
+            self._network_fee_cache_seconds
+            if max_age_seconds is None
+            else max(0.0, float(max_age_seconds))
+        )
+        available = (
+            sample is not None
+            and age is not None
+            and age <= freshness_limit
+        )
+        return {
+            "available": available,
+            "micro_lamports_per_compute_unit": sample[1] if available else None,
+            "observed_at": sample[2].isoformat() if available else None,
+            "age_seconds": age if available else None,
+            "source": sample[3] if available else None,
+        }

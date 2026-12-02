@@ -105,7 +105,9 @@ def _load_solana_signer_keypair() -> Any:
     """Load the configured Solana CLI keypair without logging its secret bytes."""
     from solders.keypair import Keypair
 
-    configured_path = os.getenv("SOLANA_SIGNER_KEYPAIR")
+    cluster = solana_cluster()
+    prefix = "SOLANA_MAINNET" if cluster == "mainnet-beta" else "SOLANA_DEVNET"
+    configured_path = os.getenv(f"{prefix}_SIGNER_KEYPAIR") or os.getenv("SOLANA_SIGNER_KEYPAIR")
     keypair_path = (
         Path(configured_path).expanduser()
         if configured_path
@@ -177,6 +179,19 @@ class _AutoExecutionLedger:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS auto_executions_route_started_at "
                 "ON auto_executions(route_id, started_at)"
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS wallet_balance_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_at REAL NOT NULL,
+                    wallet TEXT NOT NULL,
+                    cluster TEXT NOT NULL,
+                    wsol_balance_raw INTEGER NOT NULL
+                )"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS wallet_balance_snapshots_recorded_at "
+                "ON wallet_balance_snapshots(recorded_at)"
             )
             columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(auto_executions)")
@@ -545,6 +560,50 @@ class _AutoExecutionLedger:
                     exc_info=True,
                 )
 
+    def record_wallet_balance(
+        self, wallet: str, cluster: str, balance_raw: int, min_interval_seconds: int = 300
+    ) -> None:
+        """Persist periodic wSOL balance samples, limiting repeat polls."""
+        recorded_at = time()
+        with self._connection() as connection:
+            latest = connection.execute(
+                "SELECT recorded_at FROM wallet_balance_snapshots "
+                "WHERE wallet = ? AND cluster = ? ORDER BY recorded_at DESC LIMIT 1",
+                (wallet, cluster),
+            ).fetchone()
+            if latest and recorded_at - float(latest["recorded_at"]) < min_interval_seconds:
+                return
+            connection.execute(
+                "INSERT INTO wallet_balance_snapshots "
+                "(recorded_at, wallet, cluster, wsol_balance_raw) VALUES (?, ?, ?, ?)",
+                (recorded_at, wallet, cluster, int(balance_raw)),
+            )
+
+    def wallet_balance_history(
+        self, wallet: str | None = None, cluster: str | None = None, days: int = 30
+    ) -> list[dict[str, Any]]:
+        cutoff = time() - max(1, min(int(days), 365)) * 86400
+        clauses = ["recorded_at >= ?"]
+        params: list[Any] = [cutoff]
+        if wallet:
+            clauses.append("wallet = ?")
+            params.append(wallet)
+        if cluster:
+            clauses.append("cluster = ?")
+            params.append(cluster)
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT recorded_at, wallet, cluster, wsol_balance_raw "
+                "FROM wallet_balance_snapshots WHERE " + " AND ".join(clauses)
+                + " ORDER BY recorded_at ASC LIMIT 2000",
+                params,
+            ).fetchall()
+        return [{"at": datetime.fromtimestamp(row["recorded_at"], timezone.utc).isoformat(),
+                 "wallet": row["wallet"], "cluster": row["cluster"],
+                 "balance_raw": int(row["wsol_balance_raw"]),
+                 "balance_wsol": int(row["wsol_balance_raw"]) / 1_000_000_000}
+                for row in rows]
+
     def snapshot(self) -> dict[str, Any]:
         now = time()
         success_statuses = "'submitted', 'confirmed', 'finalized'"
@@ -669,7 +728,7 @@ class _AutoExecutionSkipped(RuntimeError):
 def _cached_rooted_routes(
     routes: Iterable[Iterable[str]], markets: Iterable[DexMarketSnapshot], root: str, max_depth: int
 ) -> list[dict[str, Any]]:
-    """Order cached route pool sets into display paths rooted at one mint."""
+    """Expand cached pool sets into every valid display path rooted at one mint."""
     endpoints = {
         market.pool_address: (market.base_mint, market.quote_mint)
         for market in markets
@@ -680,54 +739,27 @@ def _cached_rooted_routes(
         pools = tuple(route)
         if not 2 <= len(pools) <= max_depth or any(pool not in endpoints for pool in pools):
             continue
-        ordered: tuple[str, ...] | None = None
-        mint_path: tuple[str, ...] | None = None
-        # Cached route candidates contain pool identities, not traversal order.
-        # Reconstruct only their display order; do not search the catalog graph.
+        def follow(current: str, remaining: tuple[str, ...], path: tuple[str, ...], mints: tuple[str, ...]) -> None:
+            if not remaining:
+                if current == root:
+                    result.append({"pools": list(path), "mints": list(mints)})
+                return
+            for pool in remaining:
+                left, right = endpoints[pool]
+                if current not in (left, right):
+                    continue
+                following = right if left == current else left
+                # A rooted route returns to the root only after its final pool.
+                if following == root and len(remaining) > 1:
+                    continue
+                follow(following, tuple(item for item in remaining if item != pool), (*path, pool), (*mints, following))
+
         for first in pools:
             left, right = endpoints[first]
             if root not in (left, right):
                 continue
             next_mint = right if left == root else left
-
-            def follow(
-                current: str,
-                remaining: tuple[str, ...],
-                path: tuple[str, ...],
-                mints: tuple[str, ...],
-            ):
-                if not remaining:
-                    return (path, mints) if current == root else None
-                for pool in remaining:
-                    a, b = endpoints[pool]
-                    if current not in (a, b):
-                        continue
-                    following = b if current == a else a
-                    # A wSOL-rooted route may return to wSOL only at its end;
-                    # otherwise concatenated loops are counted as one route.
-                    if following == root and len(remaining) > 1:
-                        continue
-                    found = follow(
-                        following,
-                        tuple(item for item in remaining if item != pool),
-                        (*path, pool),
-                        (*mints, following),
-                    )
-                    if found:
-                        return found
-                return None
-
-            found = follow(
-                next_mint,
-                tuple(pool for pool in pools if pool != first),
-                (first,),
-                (root, next_mint),
-            )
-            if found:
-                ordered, mint_path = found
-                break
-        if ordered and mint_path:
-            result.append({"pools": list(ordered), "mints": list(mint_path)})
+            follow(next_mint, tuple(pool for pool in pools if pool != first), (first,), (root, next_mint))
     result.sort(key=lambda cycle: tuple(cycle["pools"]))
     for index, cycle in enumerate(result, 1):
         cycle["id"] = f"cycle-{index}"
@@ -985,6 +1017,7 @@ class _DashboardState:
         self._websocket_clients: set[asyncio.Queue[Any]] = set()
         self._websocket_pending_markets: dict[asyncio.Queue[Any], dict[str, dict[str, Any]]] = {}
         self._websocket_pending_routes: dict[asyncio.Queue[Any], dict[str, dict[str, Any]]] = {}
+        self._websocket_pending_route_stats: set[asyncio.Queue[Any]] = set()
         self._websocket_pending_snapshots: set[asyncio.Queue[Any]] = set()
         self._auto_simulation_queue: asyncio.Queue[tuple[str, tuple[Any, ...]]] | None = None
         self._auto_simulation_task: asyncio.Task[None] | None = None
@@ -1002,61 +1035,79 @@ class _DashboardState:
             "profitable_after_fees": 0,
             "above_minimum_profit": 0,
             "supported_route_shapes": 0,
+            "would_attempt_if_enabled": 0,
+            "execution_enabled": False,
             "best_route_id": None,
             "best_estimated_net_profit_lamports": None,
         }
+        self._auto_route_scan_totals: dict[str, int] = {
+            "positive_after_priority_fee": 0,
+            "wsol_cycles": 0,
+            "fresh_results": 0,
+            "all_in_quotes": 0,
+            "positive_after_fees": 0,
+            "above_minimum_profit": 0,
+            "supported_route_shapes": 0,
+            "would_queue_if_enabled": 0,
+            "drop_stale_or_superseded": 0,
+            "drop_not_wsol_cycle": 0,
+            "drop_no_all_in_quote": 0,
+            "drop_no_positive_all_in_trade": 0,
+            "drop_missing_net_fee_data": 0,
+            "drop_below_profit_minimum": 0,
+            "drop_unsupported_route_shape": 0,
+        }
         self._route_estimate_events_received = 0
         self._last_route_estimate_event_at: str | None = None
+        cluster = solana_cluster()
+        auto_prefix = "SOLANA_MAINNET_AUTO" if cluster == "mainnet-beta" else "SOLANA_DEVNET_AUTO"
         self.auto_min_profit_lamports = _sol_env_lamports(
-            "SOLANA_DEVNET_AUTO_MIN_NET_PROFIT_SOL", "0.0005"
+            f"{auto_prefix}_MIN_NET_PROFIT_SOL", "0.0005"
+        )
+        self.auto_max_input_lamports = _sol_env_lamports(
+            f"{auto_prefix}_MAX_INPUT_SOL", "0.01" if cluster == "mainnet-beta" else "1"
         )
         self.auto_min_interval_seconds = _positive_int_env(
-            "SOLANA_DEVNET_AUTO_MIN_INTERVAL_SECONDS", 60
+            f"{auto_prefix}_MIN_INTERVAL_SECONDS", 60
         )
         self.auto_route_cooldown_seconds = _positive_int_env(
-            "SOLANA_DEVNET_AUTO_ROUTE_COOLDOWN_SECONDS", 300
+            f"{auto_prefix}_ROUTE_COOLDOWN_SECONDS", 300
         )
         self.auto_max_quote_age_seconds = _positive_int_env(
-            "SOLANA_DEVNET_AUTO_MAX_QUOTE_AGE_SECONDS",
+            f"{auto_prefix}_MAX_QUOTE_AGE_SECONDS",
             int(DEX_OPPORTUNITY_MAX_AGE_SECONDS),
         )
+        self.auto_max_priority_fee_age_seconds = _positive_int_env(
+            f"{auto_prefix}_MAX_PRIORITY_FEE_AGE_SECONDS", 1200
+        )
         self.auto_max_ata_rent_per_trade_lamports = _sol_env_lamports(
-            "SOLANA_DEVNET_AUTO_MAX_ATA_RENT_PER_TRADE_SOL", "0.01"
+            f"{auto_prefix}_MAX_ATA_RENT_PER_TRADE_SOL", "0.01"
         )
         try:
-            self.auto_slippage_bps = int(os.getenv("SOLANA_DEVNET_AUTO_SLIPPAGE_BPS", "50"))
+            self.auto_slippage_bps = int(os.getenv(f"{auto_prefix}_SLIPPAGE_BPS", "50"))
             if not 0 <= self.auto_slippage_bps < 10_000:
                 raise ValueError
         except ValueError:
             self.auto_slippage_bps = 50
-            logger.warning("Invalid SOLANA_DEVNET_AUTO_SLIPPAGE_BPS; using 50")
-        cluster = solana_cluster()
+            logger.warning("Invalid %s_SLIPPAGE_BPS; using 50", auto_prefix)
         executor_program_id = solana_route_executor_program_id()
-        default_auto_execute = cluster == "devnet" and bool(executor_program_id)
+        execute_env = f"{auto_prefix}_EXECUTE"
+        default_auto_execute = False
         requested_auto_execute = _env_flag(
-            "SOLANA_DEVNET_AUTO_EXECUTE", default=default_auto_execute
+            execute_env, default=default_auto_execute
         )
         self.auto_execute_enabled = (
-            requested_auto_execute and cluster == "devnet" and bool(executor_program_id)
+            requested_auto_execute and bool(executor_program_id)
         )
-        if requested_auto_execute and cluster != "devnet":
-            logger.error(
-                "Automatic route submission is disabled: the active Solana cluster is not Devnet"
-            )
-        elif requested_auto_execute and not executor_program_id:
+        if requested_auto_execute and not executor_program_id:
             logger.error(
                 "Automatic route submission is disabled: "
-                "SOLANA_DEVNET_ROUTE_EXECUTOR_PROGRAM_ID is not configured"
+                "cluster-specific route executor program ID is not configured"
             )
-        if cluster == "devnet":
-            ledger_path = Path(
-                os.getenv(
-                    "SOLANA_DEVNET_AUTO_EXECUTION_LEDGER_PATH",
-                    "data/solana_devnet_auto_executions.sqlite3",
-                )
-            )
-        else:
-            ledger_path = Path(f"data/solana_{cluster.replace('-', '_')}_auto_executions.sqlite3")
+        ledger_path = Path(os.getenv(
+            f"{auto_prefix}_EXECUTION_LEDGER_PATH",
+            f"data/solana_{cluster.replace('-', '_')}_auto_executions.sqlite3",
+        ))
         self.auto_execution_ledger: _AutoExecutionLedger | None = _AutoExecutionLedger(ledger_path)
         self._auto_ledger_reconcile_lock = Lock()
         self._auto_ledger_reconcile_last_started = 0.0
@@ -1064,14 +1115,6 @@ class _DashboardState:
         self._ws_pool_rows_coalesced = 0
         self._ws_pool_rows_sent = 0
         self.manager.event_callback = self.notify_websocket_clients
-        ws_urls = solana_websocket_rpc_urls()
-        try:
-            provider_config = json.loads(os.getenv("SOLANA_WS_PROVIDER_CONFIG", "{}"))
-            if not isinstance(provider_config, dict):
-                raise ValueError("must be a JSON object keyed by provider hostname")
-        except (json.JSONDecodeError, ValueError) as exc:
-            logger.warning("Ignoring invalid SOLANA_WS_PROVIDER_CONFIG: %s", exc)
-            provider_config = {}
         configured_chain = os.getenv("CHAIN_PROVIDER", "solana").strip().lower()
         if configured_chain == "base":
             self._default_chain_provider = get_provider(
@@ -1086,6 +1129,14 @@ class _DashboardState:
             )
             self.dex_monitor = None
         elif configured_chain == "solana":
+            ws_urls = solana_websocket_rpc_urls()
+            try:
+                provider_config = json.loads(os.getenv("SOLANA_WS_PROVIDER_CONFIG", "{}"))
+                if not isinstance(provider_config, dict):
+                    raise ValueError("must be a JSON object keyed by provider hostname")
+            except (json.JSONDecodeError, ValueError) as exc:
+                logger.warning("Ignoring invalid SOLANA_WS_PROVIDER_CONFIG: %s", exc)
+                provider_config = {}
             self._default_chain_provider = get_provider(
                 "solana",
                 monitor=SolanaDexMarketMonitor(
@@ -1101,35 +1152,11 @@ class _DashboardState:
                 ),
             )
             self.dex_monitor = self._default_chain_provider.monitor
+            self.dex_monitor.set_route_max_trade_input(self.auto_max_input_lamports)
         else:
             raise ValueError(f"Unsupported CHAIN_PROVIDER: {configured_chain}")
         self._request_chain_provider = ContextVar(f"chain_provider_{id(self)}", default=None)
         self.chain_providers = {self._default_chain_provider.chain_id: self._default_chain_provider}
-        if self._default_chain_provider.chain_id == "solana":
-            self.chain_providers["base"] = get_provider(
-                "base",
-                rpc_url=os.getenv("BASE_EVM_RPC_URL"),
-                timeout=float(os.getenv("EVM_RPC_TIMEOUT", "15")),
-                from_block=int(os.getenv("EVM_DISCOVERY_FROM_BLOCK", "0")) or None,
-                max_blocks=int(os.getenv("EVM_DISCOVERY_MAX_BLOCKS", "20000")),
-                log_block_chunk=int(os.getenv("EVM_LOG_BLOCK_CHUNK", "2000")),
-                refresh_interval=float(os.getenv("EVM_REFRESH_SECONDS", "5")),
-                event_callback=self.notify_websocket_clients,
-            )
-        else:
-            solana_monitor = SolanaDexMarketMonitor(
-                catalog=SolanaDexCatalog(),
-                websocket_url=ws_urls[0],
-                websocket_urls=ws_urls,
-                websocket_provider_config=provider_config,
-                refresh_interval=float(os.getenv("SOLANA_DEX_REFRESH_SECONDS", "5")),
-                rpc_discovery_enabled=False,
-                route_calculations_enabled=True,
-                route_base_mints={WRAPPED_SOL_MINT},
-                event_callback=self.notify_websocket_clients,
-            )
-            self.chain_providers["solana"] = get_provider("solana", monitor=solana_monitor)
-            self.dex_monitor = solana_monitor
         self.dex_task: asyncio.Task[None] | None = None
         if self.auto_execute_enabled:
             logger.warning(
@@ -1165,18 +1192,23 @@ class _DashboardState:
         elif event.get("type") == "route_estimates":
             self._route_estimate_events_received += 1
             self._last_route_estimate_event_at = datetime.now(timezone.utc).isoformat()
+            self._accumulate_execution_funnel(
+                event.get("execution_funnel_candidates", ())
+            )
             routes = (
                 self.chain_provider.get_routes()
                 if self.auto_execute_enabled
                 else event.get("routes", ())
             )
-            self._queue_profitable_route_simulations(routes)
+            if routes:
+                self._queue_profitable_route_simulations(routes)
         for queue in tuple(self._websocket_clients):
             if event is None:
                 self._websocket_pending_snapshots.add(queue)
                 self._websocket_pending_markets[queue].clear()
                 self._websocket_pending_routes[queue].clear()
             elif event.get("type") == "route_estimates":
+                self._websocket_pending_route_stats.add(queue)
                 pending_routes = self._websocket_pending_routes[queue]
                 for route in event.get("routes", ()):
                     route_id = route.get("route_id")
@@ -1199,7 +1231,81 @@ class _DashboardState:
             if queue.empty():
                 queue.put_nowait(None)
 
-    def _queue_profitable_route_simulations(self, routes: Any) -> None:
+    def _accumulate_execution_funnel(self, candidates: Any) -> None:
+        """Count each positive-after-priority evaluation through executor queue gates."""
+        supported_kinds = {
+            "pumpswap:cpmm",
+            "raydium:cpmm",
+            "raydium:clmm",
+            "meteora:dlmm",
+            "meteora:dynamic_amm",
+            "meteora:dynamic_bonding_curve",
+        }
+        candidates = tuple(candidates or ())
+        if not candidates:
+            return
+        for route in candidates:
+            totals = self._auto_route_scan_totals
+            totals["positive_after_priority_fee"] += 1
+
+            if route.get("start_mint") != WRAPPED_SOL_MINT or route.get("end_mint") != WRAPPED_SOL_MINT:
+                totals["drop_not_wsol_cycle"] += 1
+                continue
+            totals["wsol_cycles"] += 1
+
+            if route.get("stale"):
+                totals["drop_stale_or_superseded"] += 1
+                continue
+            totals["fresh_results"] += 1
+
+            if not route.get("all_in_available"):
+                totals["drop_no_all_in_quote"] += 1
+                continue
+            totals["all_in_quotes"] += 1
+
+            profit_raw = int(route.get("profit_raw") or 0)
+            if (
+                route.get("no_trade")
+                or
+                profit_raw <= 0
+            ):
+                totals["drop_no_positive_all_in_trade"] += 1
+                continue
+            if (
+                route.get("network_fee_lamports") is None
+                or route.get("network_costs_excluded")
+            ):
+                totals["drop_missing_net_fee_data"] += 1
+                continue
+            totals["positive_after_fees"] += 1
+
+            if profit_raw < self.auto_min_profit_lamports:
+                totals["drop_below_profit_minimum"] += 1
+                continue
+            totals["above_minimum_profit"] += 1
+
+            legs = route.get("legs") or ()
+            supported = 2 <= len(legs) <= 4 and all(
+                f"{str(leg.get('dex_id') or '').lower()}:{str(leg.get('kind') or '').lower()}"
+                in supported_kinds
+                for leg in legs
+            )
+            if not supported:
+                totals["drop_unsupported_route_shape"] += 1
+                continue
+            totals["supported_route_shapes"] += 1
+            # These are the exact static route gates used before a route enters
+            # the execution queue. Transaction-context, capped-quote, priority
+            # fee freshness, rent, and on-chain simulation checks happen later.
+            totals["would_queue_if_enabled"] += 1
+        # Full snapshots cache these counters, which update independently of
+        # whether the browser received a changed route row.
+        self._full_payload = None
+        self._visible_cache_payload = None
+
+    def _queue_profitable_route_simulations(
+        self, routes: Any, *, queue_candidates: bool = True
+    ) -> None:
         queue = self._auto_simulation_queue
         if queue is None:
             return
@@ -1216,66 +1322,69 @@ class _DashboardState:
             "meteora:dynamic_bonding_curve",
         }
         routes = tuple(routes)
-        if self.auto_execute_enabled:
-            current = [
-                route
-                for route in routes
-                if route.get("all_in_available")
-                and not route.get("stale")
-                and not route.get("no_trade")
-                and route.get("start_mint") == WRAPPED_SOL_MINT
-                and route.get("end_mint") == WRAPPED_SOL_MINT
-            ]
-            profitable = [route for route in current if int(route.get("profit_raw") or 0) > 0]
-            above_minimum = [
-                route
-                for route in profitable
-                if int(route.get("profit_raw") or 0) >= self.auto_min_profit_lamports
-                and route.get("network_fee_lamports") is not None
-                and not route.get("network_costs_excluded")
-            ]
-            supported_shapes = [
-                route
-                for route in above_minimum
-                if route.get("legs")
-                and all(
-                    f"{str(leg.get('dex_id') or '').lower()}:{str(leg.get('kind') or '').lower()}"
-                    in supported_kinds
-                    for leg in route.get("legs") or ()
-                )
-            ]
-            best = max(
-                supported_shapes,
-                key=lambda route: int(route.get("profit_raw") or 0),
-                default=None,
+        current = [
+            route
+            for route in routes
+            if route.get("all_in_available")
+            and not route.get("stale")
+            and not route.get("no_trade")
+            and route.get("start_mint") == WRAPPED_SOL_MINT
+            and route.get("end_mint") == WRAPPED_SOL_MINT
+        ]
+        profitable = [route for route in current if int(route.get("profit_raw") or 0) > 0]
+        above_minimum = [
+            route
+            for route in profitable
+            if int(route.get("profit_raw") or 0) >= self.auto_min_profit_lamports
+            and route.get("network_fee_lamports") is not None
+            and not route.get("network_costs_excluded")
+        ]
+        supported_shapes = [
+            route
+            for route in above_minimum
+            if route.get("legs")
+            and all(
+                f"{str(leg.get('dex_id') or '').lower()}:{str(leg.get('kind') or '').lower()}"
+                in supported_kinds
+                for leg in route.get("legs") or ()
             )
-            now_monotonic = monotonic()
-            self._auto_route_scan_stats = {
-                "scanned_at": datetime.now(timezone.utc).isoformat(),
-                "dashboard_routes": len(routes),
-                "wsol_cycles": len(current),
-                "profitable_after_fees": len(profitable),
-                "above_minimum_profit": len(above_minimum),
-                "supported_route_shapes": len(supported_shapes),
-                "best_route_id": best.get("route_id") if best else None,
-                "best_estimated_net_profit_lamports": (
-                    int(best.get("profit_raw") or 0) if best else None
-                ),
-            }
-            if now_monotonic - self._last_auto_route_scan_log_at >= 60.0:
-                self._last_auto_route_scan_log_at = now_monotonic
-                logger.info(
-                    "Devnet route discovery: dashboard_routes=%d wsol_cycles=%d "
-                    "profitable_after_fees=%d above_minimum=%d executor_route_shapes=%d "
-                    "best_route=%s best_net_profit=%.9f SOL",
-                    len(routes),
-                    len(current),
-                    len(profitable),
-                    len(above_minimum),
-                    len(supported_shapes),
-                    best.get("route_id") if best else "none",
-                    int(best.get("profit_raw") or 0) / 1_000_000_000 if best else 0.0,
-                )
+        ]
+        best = max(
+            supported_shapes,
+            key=lambda route: int(route.get("profit_raw") or 0),
+            default=None,
+        )
+        now_monotonic = monotonic()
+        self._auto_route_scan_stats = {
+            "scanned_at": datetime.now(timezone.utc).isoformat(),
+            "dashboard_routes": len(routes),
+            "wsol_cycles": len(current),
+            "profitable_after_fees": len(profitable),
+            "above_minimum_profit": len(above_minimum),
+            "supported_route_shapes": len(supported_shapes),
+            "would_attempt_if_enabled": len(supported_shapes),
+            "execution_enabled": self.auto_execute_enabled,
+            "best_route_id": best.get("route_id") if best else None,
+            "best_estimated_net_profit_lamports": (
+                int(best.get("profit_raw") or 0) if best else None
+            ),
+        }
+        if now_monotonic - self._last_auto_route_scan_log_at >= 60.0:
+            self._last_auto_route_scan_log_at = now_monotonic
+            logger.info(
+                "Route execution preflight: dashboard_routes=%d wsol_cycles=%d "
+                "profitable_after_fees=%d above_minimum=%d executor_route_shapes=%d "
+                "best_route=%s best_net_profit=%.9f SOL",
+                len(routes),
+                len(current),
+                len(profitable),
+                len(above_minimum),
+                len(supported_shapes),
+                best.get("route_id") if best else "none",
+                int(best.get("profit_raw") or 0) / 1_000_000_000 if best else 0.0,
+            )
+        if not queue_candidates:
+            return
         execution_candidates: list[tuple[int, str, tuple[Any, ...]]] = []
         now_monotonic = monotonic()
         for route in routes:
@@ -1465,10 +1574,8 @@ class _DashboardState:
             raise _AutoExecutionSkipped("automatic execution is disabled")
         if self._auto_execution_shutdown.is_set():
             raise _AutoExecutionSkipped("dashboard is shutting down")
-        if solana_cluster() != "devnet":
-            raise _AutoExecutionSkipped("active Solana cluster is not Devnet")
         if not solana_route_executor_program_id():
-            raise _AutoExecutionSkipped("Devnet route executor program ID is not configured")
+            raise _AutoExecutionSkipped("active cluster route executor program ID is not configured")
 
         opportunity = next(
             (
@@ -1541,6 +1648,7 @@ class _DashboardState:
         input_amount_raw = min(
             optimized_input,
             maximum_input,
+            self.auto_max_input_lamports,
         )
         if input_amount_raw <= 0:
             raise _AutoExecutionSkipped("trade input is below one lamport")
@@ -1553,6 +1661,25 @@ class _DashboardState:
         except (KeyError, ValueError) as exc:
             raise _AutoExecutionSkipped(f"could not refresh the capped trade quote: {exc}") from exc
         sized_opportunity = sized_context["opportunity"]
+        priority_fee_status = self.dex_monitor.recent_priority_fee_status(
+            pool_addresses,
+            max_age_seconds=self.auto_max_priority_fee_age_seconds,
+        )
+        priority_fee_microlamports = priority_fee_status.get(
+            "micro_lamports_per_compute_unit"
+        )
+        priority_fee_age = priority_fee_status.get("age_seconds")
+        if (
+            not priority_fee_status.get("available")
+            or priority_fee_microlamports is None
+            or int(priority_fee_microlamports) <= 0
+            or priority_fee_age is None
+            or float(priority_fee_age) > self.auto_max_priority_fee_age_seconds
+        ):
+            raise _AutoExecutionSkipped(
+                "current competitive priority-fee data is unavailable or older than "
+                f"{self.auto_max_priority_fee_age_seconds}s"
+            )
         sized_output = int(sized_opportunity.get("amount_out_raw") or 0)
         sized_network_fee = sized_opportunity.get("network_fee_lamports")
         if sized_network_fee is None:
@@ -1631,14 +1758,22 @@ class _DashboardState:
                     daemon=True,
                 ).start()
         ledger = self.auto_execution_ledger.snapshot() if self.auto_execution_ledger else None
+        priority_fee_status = (
+            self.dex_monitor.recent_priority_fee_status()
+            if self.dex_monitor is not None
+            else {"available": False}
+        )
         return {
             "enabled": self.auto_execute_enabled,
             "cluster": solana_cluster(),
+            "priority_fee": priority_fee_status,
             "limits": {
                 "minimum_net_profit_lamports": self.auto_min_profit_lamports,
                 "minimum_interval_seconds": self.auto_min_interval_seconds,
                 "route_cooldown_seconds": self.auto_route_cooldown_seconds,
                 "max_quote_age_seconds": self.auto_max_quote_age_seconds,
+                "max_priority_fee_age_seconds": self.auto_max_priority_fee_age_seconds,
+                "max_input_lamports": self.auto_max_input_lamports,
                 "max_ata_rent_per_trade_lamports": self.auto_max_ata_rent_per_trade_lamports,
                 "slippage_bps": self.auto_slippage_bps,
             },
@@ -1660,6 +1795,7 @@ class _DashboardState:
         self._websocket_clients.discard(queue)
         self._websocket_pending_markets.pop(queue, None)
         self._websocket_pending_routes.pop(queue, None)
+        self._websocket_pending_route_stats.discard(queue)
         self._websocket_pending_snapshots.discard(queue)
 
     def initialize(self) -> None:
@@ -1705,6 +1841,19 @@ class _DashboardState:
         markets, health = self.chain_provider.get_markets()
         if self.chain_provider.chain_id != "solana":
             routes = self.chain_provider.get_routes()
+            evm_token_metadata: dict[str, dict[str, str]] = {}
+            catalog_path = getattr(self.chain_provider, "catalog_path", None)
+            if catalog_path:
+                try:
+                    with sqlite3.connect(f"file:{Path(catalog_path).resolve()}?mode=ro", uri=True) as connection:
+                        evm_token_metadata = {
+                            mint.lower(): {"symbol": symbol, "name": name}
+                            for mint, symbol, name in connection.execute(
+                                "SELECT mint, symbol, name FROM token_metadata WHERE symbol IS NOT NULL AND symbol != ''"
+                            )
+                        }
+                except sqlite3.OperationalError:
+                    pass
             pools_by_id = {market.get("id"): market for market in markets}
             graph_nodes = {}
             graph_edges = []
@@ -1716,7 +1865,8 @@ class _DashboardState:
                     (token0, market.get("token0_symbol")),
                     (token1, market.get("token1_symbol")),
                 ):
-                    graph_nodes[token] = {"mint": token, "symbol": symbol or token[:8]}
+                    metadata = evm_token_metadata.get(token.lower(), {})
+                    graph_nodes[token] = {"mint": token, "symbol": metadata.get("symbol") or symbol or token[:8]}
                 graph_edges.append(
                     {
                         "pool": market.get("address"),
@@ -1729,9 +1879,17 @@ class _DashboardState:
                         "quote_ready": True,
                     }
                 )
+            base_mint = (
+                "0x4200000000000000000000000000000000000006"
+                if self.chain_provider.chain_id == "base" else None
+            )
+            if base_mint:
+                graph_nodes.setdefault(base_mint, {"mint": base_mint, "symbol": "wETH"})
             route_graph = {
                 "nodes": list(graph_nodes.values()),
                 "edges": graph_edges,
+                "base_mint": base_mint,
+                "base_symbol": "wETH" if self.chain_provider.chain_id == "base" else None,
                 "cycles": [
                     {
                         "id": route["id"],
@@ -1760,14 +1918,14 @@ class _DashboardState:
                         "pool_address": market.get("address"),
                         "base_mint": market.get("token0"),
                         "quote_mint": market.get("token1"),
-                        "base_symbol": market.get("token0_symbol", "TOKEN"),
-                        "quote_symbol": market.get("token1_symbol", "TOKEN"),
+                        "base_symbol": evm_token_metadata.get(str(market.get("token0", "")).lower(), {}).get("symbol") or market.get("token0_symbol", "TOKEN"),
+                        "quote_symbol": evm_token_metadata.get(str(market.get("token1", "")).lower(), {}).get("symbol") or market.get("token1_symbol", "TOKEN"),
                         "dex_id": market.get("protocol"),
                         "price_native": price_native,
                         "observed_at": market.get("observed_at"),
                         "observed_block": market.get("observed_block"),
                         "freshness_seconds": (
-                            max(0.0, time.time() - market["observed_at"])
+                            max(0.0, time() - market["observed_at"])
                             if market.get("observed_at") is not None else None
                         ),
                         "price_native_unit_mint": market.get("token1"),
@@ -1803,8 +1961,10 @@ class _DashboardState:
         # The initial browser snapshot can contain route opportunities before
         # the first incremental route_estimates event is emitted. Run the same
         # discovery/queue path here so startup candidates are not overlooked.
-        if self.auto_execute_enabled:
-            self._queue_profitable_route_simulations(executable_opportunities)
+        self._queue_profitable_route_simulations(
+            executable_opportunities,
+            queue_candidates=self.auto_execute_enabled,
+        )
         # The map is based on the full finder catalog. Listener selection and live
         # observations are annotations, not filters on graph membership.
         cycle_pool_addresses = _catalog_cycle_pool_addresses(catalog_markets)
@@ -2025,6 +2185,11 @@ class _DashboardState:
                 "account_data_coverage": self.dex_monitor.account_data_coverage(),
                 "route_blocker_counts": self.dex_monitor.route_blocker_counts(),
                 "route_calculations_enabled": self.dex_monitor.route_calculations_enabled,
+                "auto_route_scan": dict(self._auto_route_scan_stats),
+                "auto_route_scan_totals": dict(self._auto_route_scan_totals),
+                "listener_cycle_candidate_count": len(
+                    getattr(self.dex_monitor, "_listener_route_candidates", ())
+                ),
                 "route_quote_ready_pool_count": self.dex_monitor.stats.route_quote_ready_pool_count_last,
                 "route_quote_ready_mint_count": self.dex_monitor.stats.route_quote_ready_mint_count_last,
                 "route_cycles_checked": self.dex_monitor.stats.route_calculation_count_last,
@@ -2036,10 +2201,21 @@ class _DashboardState:
                 "route_evaluated_count_total": self.dex_monitor.stats.route_evaluated_count_total,
                 "route_evaluated_count_last": self.dex_monitor.stats.route_evaluated_count_last,
                 "route_stale_count": self.dex_monitor.stats.route_stale_count,
+                "route_profitability_funnel_total": dict(
+                    self.dex_monitor.stats.route_profitability_funnel_total
+                ),
+                "route_base_fee_telemetry": dict(
+                    self.dex_monitor.stats.route_base_fee_telemetry
+                ),
+                "route_quoteability_blockers_total": dict(
+                    self.dex_monitor.stats.route_quoteability_blockers_total
+                ),
                 "route_opportunity_count_last": self.dex_monitor.stats.route_opportunity_count_last,
                 "route_quote_ready_pool_count_last": self.dex_monitor.stats.route_quote_ready_pool_count_last,
                 "route_quote_ready_mint_count_last": self.dex_monitor.stats.route_quote_ready_mint_count_last,
                 "route_recompute_count": self.dex_monitor.stats.route_recompute_count,
+                "route_refresh_failure_count": self.dex_monitor.stats.route_refresh_failure_count,
+                "route_refresh_last_error": self.dex_monitor.stats.route_refresh_last_error,
                 "stage_ms_total": dict(self.dex_monitor.stats.stage_ms_total),
                 "stage_ms_max": dict(self.dex_monitor.stats.stage_ms_max),
                 "stage_call_count": dict(self.dex_monitor.stats.stage_call_count),
@@ -2234,8 +2410,12 @@ class _DashboardState:
         if self.dex_task is None:
             self.dex_task = asyncio.create_task(
                 self.chain_provider.start(
-                    onchain=os.getenv("SOLANA_DEX_ONCHAIN", "1").strip().lower()
-                    not in {"0", "false", "no"}
+                    onchain=(
+                        os.getenv("SOLANA_DEX_ONCHAIN", "1").strip().lower()
+                        not in {"0", "false", "no"}
+                        if self.chain_provider.family_id == "solana"
+                        else False
+                    )
                 )
             )
         while True:
@@ -2381,7 +2561,11 @@ async def startup() -> None:
         async def run_dex_monitor() -> None:
             try:
                 await state.chain_provider.start(
-                    onchain=_env_flag("SOLANA_DEX_ONCHAIN", default=True)
+                    onchain=(
+                        _env_flag("SOLANA_DEX_ONCHAIN", default=True)
+                        if state.chain_provider.family_id == "solana"
+                        else False
+                    )
                 )
             except asyncio.CancelledError:
                 raise
@@ -2413,7 +2597,10 @@ async def chains() -> dict[str, Any]:
 
     return {
         "default_chain": state.chain_provider.chain_id,
-        "chains": [SOLANA_ADAPTER.metadata(), BASE_ADAPTER.metadata()],
+        "chains": [
+            SOLANA_ADAPTER.metadata() if chain_id == "solana" else BASE_ADAPTER.metadata()
+            for chain_id in state.chain_providers
+        ],
     }
 
 
@@ -2504,9 +2691,26 @@ async def quote_evm_route(
         raise HTTPException(status_code=502, detail=f"Route quote failed: {exc}") from exc
 
 
+@app.get("/api/dex/wallet/history")
+async def dex_wallet_history(days: int = 30) -> dict[str, Any]:
+    ledger = state.auto_execution_ledger
+    if ledger is None:
+        return {"snapshots": []}
+    try:
+        wallet = str(_load_solana_signer_keypair().pubkey())
+    except (ImportError, ValueError):
+        wallet = None
+    snapshots = await asyncio.to_thread(
+        ledger.wallet_balance_history, wallet, solana_cluster(), days
+    )
+    return {"snapshots": snapshots, "interval_seconds": 300}
+
+
 @app.get("/api/dex/wallet")
 async def dex_wallet_status() -> dict[str, Any]:
     """Return the configured signer address and its wrapped SOL token balance."""
+    if state.chain_provider.family_id != "solana" or state.dex_monitor is None:
+        return {"configured": False, "error": "Wallet status is only available in Solana mode"}
     try:
         keypair = _load_solana_signer_keypair()
     except (ImportError, ValueError) as exc:
@@ -2540,6 +2744,11 @@ async def dex_wallet_status() -> dict[str, Any]:
             for account in token_accounts
         )
         state.dex_monitor.set_route_wallet_wsol_balance(balance_raw)
+        if state.auto_execution_ledger is not None:
+            await asyncio.to_thread(
+                state.auto_execution_ledger.record_wallet_balance,
+                address, solana_cluster(), balance_raw,
+            )
         return {
             "configured": True,
             "address": address,
@@ -2773,6 +2982,7 @@ async def quotes(websocket: WebSocket) -> None:
                     await state.snapshot(visible_symbols, prefer_memory_quotes=True)
                 )
                 state._websocket_pending_routes[updates].clear()
+                state._websocket_pending_route_stats.discard(updates)
             if queued_markets:
                 send_started = monotonic()
                 oldest = min(item["queued_at"] for item in queued_markets)
@@ -2868,11 +3078,22 @@ async def quotes(websocket: WebSocket) -> None:
                             "account_data_coverage": state.dex_monitor.account_data_coverage(),
                             "state_lock": state.dex_monitor.state_lock_diagnostics(),
                             "route_blocker_counts": state.dex_monitor.route_blocker_counts(),
+                            "route_profitability_funnel_total": dict(
+                                dex_stats.route_profitability_funnel_total
+                            ),
+                            "route_base_fee_telemetry": dict(
+                                dex_stats.route_base_fee_telemetry
+                            ),
+                            "route_quoteability_blockers_total": dict(
+                                dex_stats.route_quoteability_blockers_total
+                            ),
+                            "auto_route_scan_totals": dict(state._auto_route_scan_totals),
                             "program_messages_per_second": 0,
                             "healthy_subscriptions": dex_stats.healthy_subscriptions,
                             "subscriptions": dex_stats.subscriptions,
                             "healthy_account_subscriptions": dex_stats.healthy_account_subscriptions,
                             "account_subscriptions": dex_stats.account_subscriptions,
+                            "desired_account_subscriptions": dex_stats.desired_account_subscriptions,
                             "last_error": dex_stats.last_error,
                             "program_handler_ms_total": dex_stats.program_handler_ms_total,
                             "program_handler_count": dex_stats.program_handler_count,
@@ -2927,6 +3148,9 @@ async def quotes(websocket: WebSocket) -> None:
                             "route_evaluated_count_total": dex_stats.route_evaluated_count_total,
                             "route_evaluated_count_last": dex_stats.route_evaluated_count_last,
                             "route_stale_count": dex_stats.route_stale_count,
+                            "route_profitability_funnel_total": dex_stats.route_profitability_funnel_total,
+                            "route_base_fee_telemetry": dex_stats.route_base_fee_telemetry,
+                            "route_quoteability_blockers_total": dex_stats.route_quoteability_blockers_total,
                             "route_opportunity_count_last": dex_stats.route_opportunity_count_last,
                             "route_quote_ready_pool_count_last": dex_stats.route_quote_ready_pool_count_last,
                             "route_quote_ready_mint_count_last": dex_stats.route_quote_ready_mint_count_last,
@@ -2940,11 +3164,26 @@ async def quotes(websocket: WebSocket) -> None:
                     }
                 )
             pending_routes = state._websocket_pending_routes.get(updates, {})
-            if pending_routes:
+            route_stats_pending = updates in state._websocket_pending_route_stats
+            state._websocket_pending_route_stats.discard(updates)
+            if pending_routes or route_stats_pending:
                 route_rows = list(pending_routes.values())
                 pending_routes.clear()
                 send_started = monotonic()
-                await websocket.send_json({"type": "route_estimates", "routes": route_rows})
+                await websocket.send_json({
+                    "type": "route_estimates",
+                    "routes": route_rows,
+                    "route_profitability_funnel_total": dict(
+                        state.dex_monitor.stats.route_profitability_funnel_total
+                    ),
+                    "route_base_fee_telemetry": dict(
+                        state.dex_monitor.stats.route_base_fee_telemetry
+                    ),
+                    "route_quoteability_blockers_total": dict(
+                        state.dex_monitor.stats.route_quoteability_blockers_total
+                    ),
+                    "auto_route_scan_totals": dict(state._auto_route_scan_totals),
+                })
                 previous_send_ms = (monotonic() - send_started) * 1000
                 continue
     except WebSocketDisconnect:

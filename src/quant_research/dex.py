@@ -2338,6 +2338,22 @@ def optimize_route(
         amount for amount in sample_values if minimum_input <= amount <= maximum_input
     )
     boundaries = set(fee_tier_boundaries)
+    # Several fee tiers on the same downstream leg (or on multiple downstream
+    # legs with the same prefix) ask for the same prefix output probes. Keep
+    # those route-level results for this optimization pass; the evaluator's
+    # per-leg cache avoids adapter math, while this avoids walking the prefix
+    # and rebuilding its RouteQuote each time.
+    prefix_output_cache: dict[tuple[tuple[str, ...], int], int | None] = {}
+
+    def prefix_output(prefix: SwapRoute, amount: int) -> int | None:
+        key = (prefix.pool_addresses, amount)
+        if key not in prefix_output_cache:
+            try:
+                prefix_output_cache[key] = evaluator.quote(prefix, amount, now=now).amount_out
+            except (KeyError, ValueError):
+                prefix_output_cache[key] = None
+        return prefix_output_cache[key]
+
     current_mint = route.start_mint
     for leg_index, pool_address in enumerate(route.pool_addresses):
         market = evaluator.registry.get(pool_address)
@@ -2350,19 +2366,14 @@ def optimize_route(
                 current_mint,
                 route.pool_addresses[:leg_index],
             )
-            try:
-                max_prefix_output = evaluator.quote(prefix, maximum_input, now=now).amount_out
-            except (KeyError, ValueError):
-                continue
-            if max_prefix_output < tier.minimum_input:
+            max_prefix_output = prefix_output(prefix, maximum_input)
+            if max_prefix_output is None or max_prefix_output < tier.minimum_input:
                 continue
             low, high = minimum_input, maximum_input
             while low < high:
                 midpoint = (low + high) // 2
-                try:
-                    output = evaluator.quote(prefix, midpoint, now=now).amount_out
-                except (KeyError, ValueError):
-                    output = 0
+                output = prefix_output(prefix, midpoint)
+                output = output if output is not None else 0
                 if output >= tier.minimum_input:
                     high = midpoint
                 else:

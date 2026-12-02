@@ -108,11 +108,24 @@
       .history-table th { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; }
       .empty { color: var(--muted); padding: 55px 15px; text-align: center; }
       .dex-panel { margin: 0 22px 20px; border: 1px solid #34527e; border-radius: 10px; background: #101b31; overflow: hidden; }
-      .wallet-panel { margin: 0 0 18px; padding: 18px; border: 1px solid #34527e; border-radius: 14px; background: linear-gradient(120deg, #142542, #10182a 68%); box-shadow: 0 18px 55px #0000001f; }
+      .wallet-panel { margin: 0 0 18px; padding: 20px; border: 1px solid #293b59; border-radius: 16px; background: radial-gradient(ellipse at 8% 0%, #1c3153 0%, #111b2e 48%, #0d1525 100%); box-shadow: 0 18px 55px #00000026; }
       .wallet-panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
-      .wallet-panel-head h2 { font-size: 17px; }
+      .wallet-panel-head h2 { font-size: 18px; letter-spacing: -.02em; }
       .wallet-panel-head p { margin: 5px 0 0; font-size: 12px; }
-      .wallet-stats { }
+      .wallet-stats .dex-stat-grid { grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 9px; }
+      .wallet-stats .dex-stat { min-height: 70px; padding: 13px; border: 1px solid #273650; border-radius: 10px; background: #0c1425b8; }
+      .wallet-stats .dex-stat strong { font-size: 17px; font-variant-numeric: tabular-nums; }
+      .wallet-stats .dex-stat small { margin-top: 5px; line-height: 1.35; }
+      .wallet-activity-chart { margin-top: 14px; padding: 14px 16px; border: 1px solid #273650; border-radius: 12px; background: #0b1322a8; }
+      .wallet-chart-head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+      .wallet-chart-head strong { font-size:12px; }
+      .wallet-chart-head span { color:var(--muted); font-size:11px; }
+      .wallet-chart { display:grid; grid-template-columns: 1fr 1fr; gap:10px; align-items:end; height:82px; }
+      .wallet-chart-period { display:flex; flex-direction:column; justify-content:end; height:100%; gap:5px; color:var(--muted); font-size:10px; }
+      .wallet-chart-value { color:var(--text); font-size:11px; font-variant-numeric:tabular-nums; }
+      .wallet-chart-track { height:42px; display:flex; align-items:end; border-bottom:1px solid #34435c; }
+      .wallet-chart-bar { width:100%; min-height:3px; border-radius:4px 4px 0 0; background:linear-gradient(90deg,#41c99a,#62e0b3); transition:height .25s ease; }
+      .wallet-chart-bar.negative { background:linear-gradient(90deg,#e35f70,#ff8792); }
       .wallet-address { margin-top: 12px; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
       .wallet-stats .dex-stat { padding: 12px; background: #10182a99; }
       .wallet-stats .dex-stat strong { font-size: 18px; }
@@ -173,8 +186,6 @@
       .route-cycle-item.unquoted { border-left:4px solid #53627f; }
       .route-cycle-item small { display:block; margin-top:4px; color:var(--muted); overflow-wrap:anywhere; }
       .route-card { display:grid; gap:5px; }
-      .route-simulate { justify-self:start; margin-left:10px; padding:4px 8px; border:1px solid var(--line); border-radius:5px; background:#17233b; color:var(--text); cursor:pointer; font-size:10px; }
-      .route-simulate:disabled { opacity:.55; cursor:wait; }
       .route-mint-details { display:none; margin:0 8px 10px; padding:10px; border:1px solid var(--line); border-radius:7px; background:#121a2d; font-size:12px; }
       .route-mint-details.open { display:block; }
       .dex-pool-table { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -269,7 +280,7 @@
             <div class="dex-stat"><strong id="trade-tips-24h">—</strong><small>Tips sent · 24h</small></div>
             <div class="dex-stat"><strong id="trade-burned-tips-24h">—</strong><small>Burned tips · 24h</small></div>
             <div class="dex-stat"><strong id="trade-net-5m">—</strong><small id="trade-net-5m-label">Net profit · chain/estimate · 5m</small></div>
-          </div><div id="wallet-address" class="wallet-address">Wallet status loading…</div><div id="trade-data-note" class="wallet-address">Checking transaction history…</div></div>
+          </div><div class="wallet-activity-chart"><div class="wallet-chart-head"><strong>Net profit trend</strong><span>Rolling 5 minute windows · SOL</span></div><div id="wallet-profit-chart" class="wallet-chart" role="img" aria-label="Net profit comparison for current and previous five minute periods"></div></div><div class="wallet-activity-chart"><div class="wallet-chart-head"><strong>wSOL balance history</strong><span>Recorded every 5 minutes · last 30 days</span></div><div id="wallet-balance-chart" style="height:90px;display:flex;align-items:end;gap:2px" role="img" aria-label="Recorded wallet wSOL balance history"></div></div><div id="wallet-address" class="wallet-address">Wallet status loading…</div><div id="trade-data-note" class="wallet-address">Checking transaction history…</div></div>
         </section>
         <section id="dex-section" class="dex-panel">
           <div class="dex-panel-head"><div class="dex-heading"><div><h3>Solana DEX markets</h3><p>Listener capacity is allocated to complete circular routes in the discovered mint-pool graph. Prices are indicative; balances and volume may be unavailable.</p></div></div></div>
@@ -308,8 +319,8 @@
       let routeListLimit = 100;
       let lastRouteListRender = null;
       // Layout uses topology only; market snapshots and edge metrics never enter this computation.
-      function routeTopologyKey(nodes, edges, cycles=[]) {
-        return `${nodes.map(node=>node.mint).sort().join(',')}|${[...new Set(edges.map(edge=>[edge.source,edge.target].sort().join('|')))].sort().join(',')}|${cycles.map(route=>(route.mints||[]).slice().sort().join(',')).sort().join(';')}`;
+      function routeTopologyKey(nodes, edges, root=null) {
+        return `${root||''}|${nodes.map(node=>node.mint).sort().join(',')}|${[...new Set(edges.map(edge=>[edge.source,edge.target].sort().join('|')))].sort().join(',')}`;
       }
       function routeCommunities(mints, edges, root) {
         const members=mints.filter(mint=>mint!==root).sort();
@@ -381,6 +392,7 @@
           account_notification_bytes_per_second: 'account_notification_bytes_per_second',
           healthy_account_subscriptions: 'healthy_account_subscriptions',
           account_subscriptions: 'account_subscriptions',
+          desired_account_subscriptions: 'desired_account_subscriptions',
           account_feeds_by_type: 'account_feeds_by_type',
           account_feeds_by_dex: 'account_feeds_by_dex',
           account_feed_descriptor_count: 'account_feed_descriptor_count',
@@ -406,7 +418,7 @@
           Number(health.selected_pool_count || 0).toLocaleString(),
           Number(health.unique_tokens || 0).toLocaleString(),
           Number(health.account_messages_per_second || 0).toFixed(1),
-          `${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0}`,
+          `${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}`,
         ];
         document.querySelectorAll('#dex-summary .dex-stat strong').forEach((node, index) => {
           if (values[index] !== undefined) node.textContent = values[index];
@@ -540,7 +552,7 @@
         const totalFeeRows = knownFees + (health.pool_fee_unknown || 0);
         const exactQuoteProtocols = (health.protocols_with_exact_quote_adapters || []).map(escapeHtml).join(', ');
         const feeCoverage = Object.entries(health.pool_fee_coverage_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)} ${counts.known}/${counts.pools} (${counts.protocol_decoded} on-chain · ${counts.reported} reported · ${counts.unknown} unknown)`).join(' · ');
-        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>finder pools</small></div><div class="dex-stat"><strong>${(health.listener_eligible_pools || 0).toLocaleString()}</strong><small>cycle-eligible pools</small></div><div class="dex-stat"><strong>${(health.selected_pool_count || rows.length).toLocaleString()}</strong><small>selected pools</small></div><div class="dex-stat"><strong>${(health.unique_tokens || 0).toLocaleString()}</strong><small>mints in cycles</small></div><div class="dex-stat"><strong>${(health.account_messages_per_second || 0).toFixed(1)}</strong><small>account updates / sec</small></div><div class="dex-stat"><strong>${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0}</strong><small>subscriptions acknowledged</small></div></div><details class="dex-data-details"><summary>Data coverage</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Source:</strong> the finder records supported pools. The listener allocates account subscriptions to complete circular routes in the mint-pool graph.</div><div class="dex-source-line"><strong>Limits:</strong> live token balances are shown when reserve snapshots are available; these are token amounts, not USD liquidity. 24h volume and transaction history may be unavailable.</div><div class="dex-source-line"><strong>Pool fees:</strong> ${knownFees} of ${totalFeeRows} shown pools have a fee decoded from subscribed state; unknown fees are left blank.</div><div class="dex-source-line"><strong>Pool programs:</strong> ${Object.entries(health.dexes || {}).map(([name, count]) => `${escapeHtml(name)} ${count}`).join(' · ') || 'waiting for qualifying pools'}</div><div class="dex-source-line"><strong>Route progress:</strong> <span id="route-progress">${formatRouteProgress(health)}</span></div><div class="dex-source-line"><strong>First quote blocker per pool:</strong> <span id="route-blockers">${formatRouteBlockers(health.route_blocker_counts)}</span></div><div class="dex-source-line"><strong>Account feed replies:</strong> <span id="initial-account-data">${formatAccountDataCoverage(health.account_data_coverage)}</span></div><div class="dex-source-line"><strong>Notification data:</strong> <span id="notification-data"> ${health.account_notification_bytes_per_second == null ? 'waiting for measurements' : `${(health.account_notification_bytes_per_second * 8 / 1_000_000).toFixed(2)} Mbit/s (${(health.account_notification_bytes_per_second / 1024).toFixed(1)} KiB/s)`} received from account updates; average ${health.account_messages_per_second > 0 ? `${(health.account_notification_bytes_per_second / health.account_messages_per_second).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.</span></div><div class="dex-source-line"><strong>Connections by provider:</strong> <span id="provider-status">${formatProviderStatus(health.account_provider_status)}</span></div><div class="dex-source-line"><strong>Feed accounting:</strong> <span id="feed-accounting">${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.</span></div><div class="dex-source-line"><strong>Requested feeds by type:</strong> <span id="feed-types">${Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(' · ') || 'waiting for account subscriptions'}</span></div><div class="dex-source-line"><strong>Requested feeds by pool type:</strong> <span id="feed-dex">${Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)}: ${Object.entries(counts).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions'}</span></div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}</div></details>`;
+        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>finder pools</small></div><div class="dex-stat"><strong>${(health.listener_eligible_pools || 0).toLocaleString()}</strong><small>cycle-eligible pools</small></div><div class="dex-stat"><strong>${(health.selected_pool_count || rows.length).toLocaleString()}</strong><small>selected pools</small></div><div class="dex-stat"><strong>${(health.unique_tokens || 0).toLocaleString()}</strong><small>mints in cycles</small></div><div class="dex-stat"><strong>${(health.account_messages_per_second || 0).toFixed(1)}</strong><small>account updates / sec</small></div><div class="dex-stat"><strong>${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}</strong><small>subscriptions acknowledged / requested / desired</small></div></div><details class="dex-data-details"><summary>Data coverage</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Source:</strong> the finder records supported pools. The listener allocates account subscriptions to complete circular routes in the mint-pool graph.</div><div class="dex-source-line"><strong>Limits:</strong> live token balances are shown when reserve snapshots are available; these are token amounts, not USD liquidity. 24h volume and transaction history may be unavailable.</div><div class="dex-source-line"><strong>Pool fees:</strong> ${knownFees} of ${totalFeeRows} shown pools have a fee decoded from subscribed state; unknown fees are left blank.</div><div class="dex-source-line"><strong>Pool programs:</strong> ${Object.entries(health.dexes || {}).map(([name, count]) => `${escapeHtml(name)} ${count}`).join(' · ') || 'waiting for qualifying pools'}</div><div class="dex-source-line"><strong>Route progress:</strong> <span id="route-progress">${formatRouteProgress(health)}</span></div><div class="dex-source-line"><strong>First quote blocker per pool:</strong> <span id="route-blockers">${formatRouteBlockers(health.route_blocker_counts)}</span></div><div class="dex-source-line"><strong>Account feed replies:</strong> <span id="initial-account-data">${formatAccountDataCoverage(health.account_data_coverage)}</span></div><div class="dex-source-line"><strong>Notification data:</strong> <span id="notification-data"> ${health.account_notification_bytes_per_second == null ? 'waiting for measurements' : `${(health.account_notification_bytes_per_second * 8 / 1_000_000).toFixed(2)} Mbit/s (${(health.account_notification_bytes_per_second / 1024).toFixed(1)} KiB/s)`} received from account updates; average ${health.account_messages_per_second > 0 ? `${(health.account_notification_bytes_per_second / health.account_messages_per_second).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.</span></div><div class="dex-source-line"><strong>Connections by provider:</strong> <span id="provider-status">${formatProviderStatus(health.account_provider_status)}</span></div><div class="dex-source-line"><strong>Feed accounting:</strong> <span id="feed-accounting">${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.</span></div><div class="dex-source-line"><strong>Requested feeds by type:</strong> <span id="feed-types">${Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(' · ') || 'waiting for account subscriptions'}</span></div><div class="dex-source-line"><strong>Requested feeds by pool type:</strong> <span id="feed-dex">${Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)}: ${Object.entries(counts).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions'}</span></div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}</div></details>`;
         $('dex-summary').querySelector('.dex-data-details').open = dataCoverageOpen;
         if (!rows.length && !opportunities.length && !indicativeOpportunities.length) {
           $('dex-body').innerHTML = '<div class="empty">No DEX pool observations yet.</div>';
@@ -755,15 +767,6 @@
         const unavailableQuote = row => row?.quote_search_skipped
           ? `Quote skipped · ${escapeHtml(row.all_in_unavailable_reason || 'marginal checks rejected route')}`
           : `Quote unavailable · ${escapeHtml(row?.all_in_unavailable_reason || 'incomplete quote state')}`;
-        const simulationKinds = new Set([
-          'pumpswap:cpmm', 'raydium:cpmm', 'raydium:clmm',
-          'meteora:dlmm', 'meteora:dynamic_amm', 'meteora:dynamic_bonding_curve'
-        ]);
-        const simulateButton = row => row?.route_id && Number(row.profit_raw) > 0
-          && !row.stale
-          && row.legs.every(leg => simulationKinds.has(`${String(leg.dex_id || '').toLowerCase()}:${String(leg.kind || '').toLowerCase()}`))
-          ? `<button type="button" class="route-simulate" data-simulate-route="${escapeHtml(row.route_id)}">Simulate via RPC</button><small data-simulation-result="${escapeHtml(row.route_id)}"></small>`
-          : '';
         const estimateByPools = new Map(estimates.map(row => [(row.pool_addresses || []).join('|'), row]));
         const edgeByPool = new Map((graph.edges || []).map(edge => [edge.pool, edge]));
         const cycleIds = new Set((graph.cycles || []).map(cycle => cycle.id));
@@ -785,7 +788,7 @@
                   : unavailableQuote(estimate);
               const monitoring = cycle.readiness ? `Monitoring · ${cycle.live_pool_count || 0}/${cycle.pools.length} live · ${cycle.quote_ready_pool_count || 0}/${cycle.pools.length} quote-ready · ${escapeHtml(cycle.confidence || 'low')} confidence` : '';
               const blockers = (cycle.blockers || []).join(' · ');
-              return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...cycle.pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(cycle.id)}"><strong>${escapeHtml(path)} · ${cycle.pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${escapeHtml(monitoring)}</small>${blockers ? `<small>Blockers: ${escapeHtml(blockers)}</small>` : ''}<small>${quote}</small><small>${escapeHtml(priorityFeeDetails(estimate))}</small></button>${simulateButton(estimate)}</div>`;
+              return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...cycle.pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(cycle.id)}"><strong>${escapeHtml(path)} · ${cycle.pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${escapeHtml(monitoring)}</small>${blockers ? `<small>Blockers: ${escapeHtml(blockers)}</small>` : ''}<small>${quote}</small><small>${escapeHtml(priorityFeeDetails(estimate))}</small></button></div>`;
             }};
         });
         const estimateCards = estimates.filter(row => !matched.has((row.pool_addresses || []).join('|'))).map((row, index) => {
@@ -816,7 +819,7 @@
               const quote = row.all_in_available
                 ? `Quoted: ${amount(row.best_size)} ${symbols.get(row.start_mint) || 'SOL'} in → ${amount(row.amount_out)} ${symbols.get(row.end_mint) || symbols.get(row.start_mint) || 'SOL'} out · net profit ${solAmount(profit)} (${netBps(row.return_bps)}) · network fee ${solAmount(row.network_fee_sol)}`
                 : unavailableQuote(row);
-              return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(id)}"><strong>${escapeHtml(path || String(row.start_mint || '').slice(0, 8))} · ${pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${quote}</small><small>${escapeHtml(priorityFeeDetails(row))}</small></button>${simulateButton(row)}</div>`;
+              return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(id)}"><strong>${escapeHtml(path || String(row.start_mint || '').slice(0, 8))} · ${pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${quote}</small><small>${escapeHtml(priorityFeeDetails(row))}</small></button></div>`;
             }};
         });
         let cards = [...cycleCards, ...estimateCards];
@@ -858,42 +861,6 @@
           button.addEventListener('pointerenter', () => { routeMapState.hoveredPools = new Set(pools); drawRouteMap(routeMapState.graph); });
           button.addEventListener('pointerleave', () => { routeMapState.hoveredPools = null; drawRouteMap(routeMapState.graph); });
         });
-        list.querySelectorAll('[data-simulate-route]').forEach(button => button.addEventListener('click', async event => {
-          event.stopPropagation();
-          const routeId = button.dataset.simulateRoute;
-          const status = list.querySelector(`[data-simulation-result="${CSS.escape(routeId)}"]`);
-          button.disabled = true;
-          if(status)status.textContent='Simulating…';
-          try {
-            const response = await fetch('/api/dex/routes/simulate', {
-              method:'POST', headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({route_id:routeId})
-            });
-            const result = await response.json();
-            if(!response.ok)throw new Error(result.detail||'Simulation request failed');
-            const simulation=result.simulation||{};
-            if(status) {
-              if(result.success) {
-                status.textContent=`Simulation succeeded · ${simulation.unitsConsumed||'—'} CU`;
-                status.title='';
-              } else {
-                const instructionError=simulation.err?.InstructionError;
-                const instructionIndex=Array.isArray(instructionError)?instructionError[0]:null;
-                const instructionDetail=Array.isArray(instructionError)?instructionError[1]:null;
-                const label=Number.isInteger(instructionIndex)?simulation.instructionLabels?.[instructionIndex]:null;
-                const customCode=instructionDetail&&typeof instructionDetail==='object'?instructionDetail.Custom:null;
-                const programError=(simulation.logs||[]).map(line=>line.match(/Error Code: ([^.]+)\. Error Number: (\d+)\. Error Message: (.*)$/)).find(Boolean);
-                const location=Number.isInteger(instructionIndex)?`instruction ${instructionIndex}${label?` (${label})`:''}`:'transaction';
-                const custom=customCode!==null?` · custom ${customCode}`:'';
-                const decoded=programError?` · ${programError[1]}: ${programError[3]}`:'';
-                status.textContent=`Simulation failed · ${location}${custom}${decoded}`;
-                status.title=(simulation.logs||[]).join('\n');
-              }
-            }
-          } catch(error) {
-            if(status)status.textContent=`Simulation error · ${error.message}`;
-          } finally { button.disabled=false; }
-        }));
         lastRouteListRender = {
           cycles: graph.cycles,
           estimates,
@@ -932,7 +899,7 @@
         $('route-map-status').textContent = `${edges.length.toLocaleString()}${onlySelected?' selected route pools':' relevant cycle pools'} · ${(graph.cycles||[]).length.toLocaleString()} routes · ${nodes.length.toLocaleString()} mints · wSOL base · ≤${$('route-cycle-depth').value} hops`;
         if (!allNodes.length) return;
         let pos;
-        const topologyKey=routeTopologyKey(allNodes,allEdges,graph.cycles||[]);
+        const topologyKey=routeTopologyKey(allNodes,allEdges,graph.base_mint||'So11111111111111111111111111111111111111112');
         if (routeMapState.layoutTopologyKey === topologyKey && routeMapState.layoutPositions) {
           pos = routeMapState.layoutPositions;
         } else {
@@ -973,6 +940,15 @@
         const normalized={}; Object.entries(metrics).forEach(([key,values])=>{const lo=Math.min(...values),hi=Math.max(...values);normalized[key]=values.map(v=>(v-lo)/Math.max(1e-9,hi-lo));});
         const radii=new Map(mints.map((node,i)=>{const score=Object.entries(centralityWeights).reduce((s,[k,w])=>s+w*normalized[k][i],0);return [node.mint,maxRadius-(maxRadius-minRadius)*score];}));
         const communities=routeCommunities(allNodes.map(node=>node.mint),allEdges,root);
+        // Mints whose shortest route from the root is exactly two hops share a
+        // radial family. One-hop spokes and more distant communities stay intact.
+        const twoHopMints=allNodes.map(node=>node.mint).filter(mint=>mint!==root&&distance.get(mint)===2);
+        if(twoHopMints.length>1){
+          const twoHopSet=new Set(twoHopMints),merged=twoHopMints;
+          const remaining=communities.map(group=>group.filter(mint=>!twoHopSet.has(mint))).filter(group=>group.length);
+          communities.splice(0,communities.length,...remaining,merged.sort());
+          communities.sort((a,b)=>a[0].localeCompare(b[0]));
+        }
         const communityOf=new Map(); communities.forEach((group,index)=>group.forEach(mint=>communityOf.set(mint,index)));
         const angularAdj=new Map(mints.map(node=>[node.mint,new Set()]));
         allEdges.forEach(edge=>{if(edge.source!==root&&edge.target!==root){angularAdj.get(edge.source)?.add(edge.target);angularAdj.get(edge.target)?.add(edge.source);}});
@@ -1490,6 +1466,28 @@
         }
       }
 
+      async function loadWalletBalanceHistory() {
+        const chart = $('wallet-balance-chart');
+        if (!chart) return;
+        try {
+          const response = await fetch(apiUrl('/api/dex/wallet/history?days=30'));
+          if (!response.ok) throw new Error(`History request failed (${response.status})`);
+          const {snapshots = []} = await response.json();
+          if (!snapshots.length) {
+            chart.innerHTML = '<span class="muted" style="font-size:11px;align-self:center">Collecting balance history · first sample recorded</span>';
+            return;
+          }
+          const values = snapshots.map(row => Number(row.balance_wsol));
+          const low = Math.min(...values), high = Math.max(...values), span = Math.max(high - low, 1e-9);
+          chart.innerHTML = snapshots.map((row, index) => {
+            const height = Math.max(5, 12 + (values[index] - low) / span * 88);
+            return `<i title="${new Date(row.at).toLocaleString()}: ${values[index].toFixed(6)} wSOL" style="height:${height}%;flex:1;min-width:2px;border-radius:2px 2px 0 0;background:#59cfa7;opacity:.82"></i>`;
+          }).join('');
+        } catch (error) {
+          chart.innerHTML = `<span class="muted" style="font-size:11px">Balance history unavailable: ${escapeHtml(error.message)}</span>`;
+        }
+      }
+
       async function refreshWalletBalance() {
         if (refreshWalletBalance.running) return;
         refreshWalletBalance.running = true;
@@ -1499,6 +1497,7 @@
           const wallet = await walletResponse.json();
           $('wallet-balance').textContent = wallet.balance_wsol == null ? 'Unavailable' : `${wallet.balance_wsol.toFixed(9)} wSOL`;
           $('wallet-address').textContent = wallet.address ? `${wallet.cluster}: ${wallet.address}${wallet.error ? ` · ${wallet.error}` : ''}` : (wallet.error || 'No signer configured');
+          if (wallet.balance_wsol != null) void loadWalletBalanceHistory();
         } catch (error) {
           $('wallet-balance').textContent = 'Unavailable';
           $('wallet-address').textContent = error.message;
@@ -1539,6 +1538,12 @@
           $('trade-tips-24h').textContent = performance ? formatSol(performance.tips_lamports) : '—';
           $('trade-burned-tips-24h').textContent = performance ? formatSol(performance.burned_tips_lamports) : '—';
           $('trade-net-5m').textContent = current5m ? formatSignedSol(current5m.net_profit) : '—';
+          const chart = $('wallet-profit-chart');
+          if (chart) {
+            const values = [Number(previous5m?.net_profit || 0) / 1e9, Number(current5m?.net_profit || 0) / 1e9];
+            const peak = Math.max(...values.map(Math.abs), 0.000001);
+            chart.innerHTML = values.map((value, index) => `<div class="wallet-chart-period"><span class="wallet-chart-value">${value >= 0 ? '+' : '−'}${Math.abs(value).toFixed(6)}</span><div class="wallet-chart-track"><div class="wallet-chart-bar${value < 0 ? ' negative' : ''}" style="height:${Math.max(5, Math.abs(value) / peak * 100)}%"></div></div><span>${index ? 'Current · 5m' : 'Previous · 5m'}</span></div>`).join('');
+          }
           if (current5m && previous5m) {
             const previousProfit = Number(previous5m.net_profit || 0);
             const change = previousProfit === 0

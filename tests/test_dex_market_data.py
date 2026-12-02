@@ -53,6 +53,8 @@ from quant_research.dex_market_data import (
     _decode_concentrated_tick_array,
     _decode_dbc_config,
     _decode_launchlab_config,
+    _route_network_fee_reserve_lamports,
+    _route_priority_fee_lamports,
     _decode_meteora_dynamic_vault_token_account,
     _decode_meteora_bin_array,
     _decode_onchain_pool,
@@ -75,6 +77,33 @@ from quant_research.solana_dex import (
     _base58_decode,
     find_program_address,
 )
+
+
+def test_route_priority_fee_reserve_uses_full_compute_unit_limit():
+    assert _route_priority_fee_lamports(
+        {"priority_fee_micro_lamports_per_cu": 100}
+    ) == 140
+    assert _route_network_fee_reserve_lamports(
+        {
+            "network_fee_lamports": 6_000,
+            "network_base_fee_lamports": 5_000,
+            "priority_fee_micro_lamports_per_cu": 100,
+        }
+    ) == 6_000
+    assert _route_network_fee_reserve_lamports(
+        {
+            "network_fee_lamports": 5_010,
+            "network_base_fee_lamports": 5_000,
+            "priority_fee_micro_lamports_per_cu": 100,
+        }
+    ) == 5_140
+
+
+def test_route_priority_fee_reserve_defaults_missing_samples_to_zero():
+    assert _route_priority_fee_lamports({}) == 0
+    assert _route_network_fee_reserve_lamports(
+        {"network_fee_lamports": 5_000, "network_base_fee_lamports": 5_000}
+    ) == 5_000
 
 
 def _pool_row() -> dict:

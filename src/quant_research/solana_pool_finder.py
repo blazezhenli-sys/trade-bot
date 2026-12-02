@@ -1186,6 +1186,19 @@ def main() -> None:
         help="Ignore saved provider/account snapshots and revalidate discovered pending pools",
     )
     args = parser.parse_args()
+    if args.refresh_discovery:
+        print(
+            "WARNING: --refresh-discovery deletes the saved finder checkpoint and "
+            "restarts provider/account discovery.",
+            flush=True,
+        )
+        try:
+            answer = input("Continue and discard saved discovery progress? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print("Discovery refresh cancelled; saved progress was not changed.", flush=True)
+            return
     if args.chain == "base":
         from .providers import get_provider
 
@@ -1197,6 +1210,8 @@ def main() -> None:
             max_blocks=int(os.getenv("EVM_DISCOVERY_MAX_BLOCKS", "20000")),
             log_block_chunk=int(os.getenv("EVM_LOG_BLOCK_CHUNK", "2000")),
         )
+        if args.refresh_discovery:
+            provider.reset_discovery_checkpoints()
         provider.refresh()
         markets, health = provider.get_markets()
         routes = provider.get_routes()
@@ -1217,19 +1232,6 @@ def main() -> None:
         if not health.get("ready"):
             raise SystemExit(1)
         return
-    if args.refresh_discovery:
-        print(
-            "WARNING: --refresh-discovery deletes the saved finder checkpoint and "
-            "restarts provider discovery and account validation.",
-            flush=True,
-        )
-        try:
-            answer = input("Continue and discard saved discovery progress? [y/N] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer not in {"y", "yes"}:
-            print("Discovery refresh cancelled; saved progress was not changed.", flush=True)
-            return
     try:
         asyncio.run(
             SolanaPoolFinder(

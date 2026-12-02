@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from quant_research.providers import get_provider, list_providers
 from quant_research.providers.evm.provider import (
-    AerodromeAdapter, AerodromeSlipstreamAdapter, EvmProvider, JsonRpcClient,
+    AerodromeAdapter, AerodromeSlipstreamAdapter, BASE_WETH, EvmProvider, JsonRpcClient,
     UniswapV2Adapter, UniswapV3Adapter, UniswapV4Adapter,
 )
 
@@ -224,8 +224,8 @@ def test_evm_route_graph_finds_cycles_and_quotes_each_hop(tmp_path) -> None:
 
     provider = EvmProvider(rpc=Rpc(), adapters=[], catalog_path=str(tmp_path / "base.sqlite3"))
     provider._markets = [
-        {"id": "p1", "protocol": "mock", "token0": "0xaa", "token1": "0xbb"},
-        {"id": "p2", "protocol": "mock", "token0": "0xbb", "token1": "0xaa"},
+        {"id": "p1", "protocol": "mock", "token0": BASE_WETH, "token1": "0xbb"},
+        {"id": "p2", "protocol": "mock", "token0": "0xbb", "token1": BASE_WETH},
     ]
     provider.adapters = [
         type(
@@ -242,7 +242,8 @@ def test_evm_route_graph_finds_cycles_and_quotes_each_hop(tmp_path) -> None:
     ]
     provider._routes = provider._calculate_routes()
     assert provider._routes
-    quote = provider.quote_route(provider._routes[0]["id"], "0xaa", 100)
+    assert all(route["tokens"][0] == BASE_WETH == route["tokens"][-1] for route in provider._routes)
+    quote = provider.quote_route(provider._routes[0]["id"], BASE_WETH, 100)
     assert quote["status"] == "quoted"
     assert quote["amount_out"] == 120
     assert quote["profitable"] is True
@@ -258,15 +259,15 @@ def test_evm_simulation_returns_minimum_output_without_submission(tmp_path) -> N
 
     provider = EvmProvider(rpc=Rpc(), adapters=[], catalog_path=str(tmp_path / "base.sqlite3"))
     provider._markets = [
-        {"id": "p1", "protocol": "mock", "token0": "0xaa", "token1": "0xbb"},
-        {"id": "p2", "protocol": "mock", "token0": "0xbb", "token1": "0xaa"},
+        {"id": "p1", "protocol": "mock", "token0": BASE_WETH, "token1": "0xbb"},
+        {"id": "p2", "protocol": "mock", "token0": "0xbb", "token1": BASE_WETH},
     ]
     provider.adapters = [type("MockAdapter", (), {
         "protocol_id": "mock", "quote": lambda self, pool, token, amount, rpc:
         {"status": "quoted", "amount_out": amount + 10}
     })()]
     provider._routes = provider._calculate_routes()
-    result = provider.simulate_route(provider._routes[0]["id"], token_in="0xaa", amount_in_raw=100)
+    result = provider.simulate_route(provider._routes[0]["id"], token_in=BASE_WETH, amount_in_raw=100)
     assert result["success"] is True
     assert result["quote"]["minimum_amount_out"] == 119
     assert result["transaction_submitted"] is False

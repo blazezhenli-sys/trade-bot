@@ -61,6 +61,23 @@ def solana_http_rpc_url() -> str:
     return _HTTP_RPC_URLS[cluster]
 
 
+def solana_priority_fee_rpc_urls() -> tuple[str, ...]:
+    """Return HTTP endpoints used only for priority-fee sampling."""
+    cluster = solana_cluster()
+    prefix = f"SOLANA_{cluster.upper().replace('-', '_')}_PRIORITY_FEE_RPC_URLS"
+    configured = os.getenv(prefix) or os.getenv("SOLANA_PRIORITY_FEE_RPC_URLS")
+    if configured:
+        urls = tuple(dict.fromkeys(
+            value.strip() for value in configured.split(",") if value.strip()
+        ))
+        if urls:
+            return urls
+    primary = solana_http_rpc_url()
+    if cluster == "mainnet-beta":
+        return tuple(dict.fromkeys((primary, "https://solana-rpc.publicnode.com")))
+    return (primary,)
+
+
 def solana_websocket_rpc_urls() -> tuple[str, ...]:
     """Return WebSocket RPC endpoints scoped to the selected cluster."""
     cluster = solana_cluster()
