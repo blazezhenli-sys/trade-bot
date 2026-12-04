@@ -31,7 +31,8 @@ dev = [
 ]
 
 [project.scripts]
-crypto-dashboard = "quant_research.web_dashboard:main"
+dex-api = "quant_research.dashboard_server:main"
+crypto-fee-cache-warm = "quant_research.priority_fee_cache_warm:main"
 solana-pool-finder = "quant_research.solana_pool_finder:main"
 pool-finder = "quant_research.solana_pool_finder:main"
 

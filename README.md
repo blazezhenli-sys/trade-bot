@@ -6,15 +6,16 @@ Install [uv](https://docs.astral.sh/uv/) and create the environment with `uv syn
 
 ## Beginner dashboard
 
-If you prefer buttons and charts, start the local dashboard:
+Start the Python API backend and Node frontend in separate terminals:
 
 ```bash
-uv run crypto-dashboard
+FRONTEND_ORIGINS=http://localhost:5173 uv run dex-api
+npm --prefix frontend start
 ```
 
-Open `http://localhost:8501`. The dashboard listens only to account updates for pools already in the persisted local catalog. It subscribes to each known pool account to load its current state, then follows related accounts used by the supported decoders. Run `uv run pool-finder` to discover pools for `CHAIN_PROVIDER` (Solana by default, or Base). Solana performs a batched `getProgramAccounts` scan, validates pools, updates its catalog, and exits. Base uses `BASE_EVM_RPC_URL` to scan configured factory logs, upserts discovered pools into `data/base_evm_catalog.sqlite3`, and prints a JSON summary. The dashboard reads the same catalog. Use `uv run pool-finder --chain base` to select Base explicitly. Set `BASE_EVM_CATALOG_PATH` in both processes to move the Base catalog; the default path is anchored to the repository, so launching either process from another working directory still uses the same database. The listener allocates account subscriptions only to active Solana pools that participate in circular routes.
+Open `http://localhost:5173`. The Python service provides the dashboard API and WebSocket only; it does not serve frontend pages. The dashboard listens only to account updates for pools already in the persisted local catalog. It subscribes to each known pool account to load its current state, then follows related accounts used by the supported decoders. Run `uv run pool-finder` to discover pools for `CHAIN_PROVIDER` (Solana by default, or Base). Solana performs a batched `getProgramAccounts` scan, validates pools, updates its catalog, and exits. Base uses `BASE_EVM_RPC_URL` to scan configured factory logs, upserts discovered pools into `data/base_evm_catalog.sqlite3`, and prints a JSON summary. The dashboard reads the same catalog. Use `uv run pool-finder --chain base` to select Base explicitly. Set `BASE_EVM_CATALOG_PATH` in both processes to move the Base catalog; the default path is anchored to the repository, so launching either process from another working directory still uses the same database. The listener allocates account subscriptions only to active Solana pools that participate in circular routes.
 
-For a minimal WebSocket diagnostic page, open `http://localhost:8501/diagnostics`. It connects to the same `/ws/quotes` endpoint as the main dashboard and counts each received message frame.
+For a minimal WebSocket diagnostic page, open `http://localhost:5173/diagnostics.html`. It connects to the same `/ws/quotes` endpoint as the main dashboard and counts each received message frame.
 
 The local catalog is persisted in `data/solana_dex_catalog.sqlite3`. Both processes use this path; set `SOLANA_DEX_CATALOG_PATH` in both environments to move it. Set `SOLANA_WS_URL` to select one WebSocket RPC endpoint, or `SOLANA_WS_URLS` to a comma-separated list; account shards are distributed across the listed endpoints. For example, use PublicNode, Helius (`wss://mainnet.helius-rpc.com/?api-key=...`) and Alchemy (`wss://solana-mainnet.streaming.alchemy.com/v2/...`). Keep provider keys in local environment configuration and do not commit them. Use `SOLANA_WS_PROVIDER_CONFIG` for per-host limits and enablement, for example `SOLANA_WS_PROVIDER_CONFIG={"solana.api.onfinality.io":{"enabled":true,"connections":1,"subscriptions_per_connection":80,"subscribe_delay":1.5},"api.helius.xyz":{"enabled":false}}`. Provider `enabled` defaults to `true`; setting it to `false` excludes that host from subscriptions. `connections` is the number of WebSocket connections; `subscriptions_per_connection` is the cap for each connection; `subscribe_delay` is the minimum gap between account subscription requests sent to that provider across all of its connections. Account addresses are assigned to shards in proportion to each connection’s configured subscription capacity, and route allocation uses those same per-shard limits. Unlisted hosts use the global shard, subscription, and delay settings. The listener uses 5 deterministic account shards with up to 80 targets each. Pool subscriptions are allocated to complete circular routes in the discovered mint-pool graph. Route ranking uses finder-observed program-account update frequency over the last 24 hours, reliable liquidity when available, and marginal account cost; shared accounts can serve multiple routes. Ten percent of each shard’s account capacity is reserved for exploration. Rankings refresh every 5 minutes, or at most once a minute after catalog growth. Update frequency is an activity proxy, not a transaction or trade count. Tune `SOLANA_ACCOUNT_SHARDS` and `SOLANA_ACCOUNT_SUBSCRIPTION_LIMIT` to change the shard limits.
 
@@ -25,7 +26,8 @@ Select Devnet for both the finder and dashboard with `SOLANA_CLUSTER=devnet`:
 ```bash
 export SOLANA_CLUSTER=devnet
 uv run solana-pool-finder
-uv run crypto-dashboard
+FRONTEND_ORIGINS=http://localhost:5173 uv run dex-api
+npm --prefix frontend start
 ```
 
 Devnet defaults to `https://api.devnet.solana.com` and `wss://api.devnet.solana.com`. It uses `data/solana_dex_catalog_devnet.sqlite3`; the finder checkpoint is stored beside that database. Mainnet remains the default and continues to use `data/solana_dex_catalog.sqlite3`. The dashboard health response includes the selected cluster and catalog path.

@@ -11,7 +11,9 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import timezone
 from enum import Enum
+from functools import cached_property
 from time import perf_counter, thread_time
 from typing import Callable, Iterable, Mapping, Protocol
 
@@ -218,7 +220,7 @@ class PoolMetadata:
         if self.liquidity_usd is not None and self.liquidity_usd < 0:
             raise ValueError("pool liquidity cannot be negative")
 
-    @property
+    @cached_property
     def mints(self) -> frozenset[str]:
         return frozenset((self.token_a.mint, self.token_b.mint))
 
@@ -775,6 +777,12 @@ class MeteoraRustQuoteAdapter:
 
 
 def _utc(timestamp: object) -> pd.Timestamp:
+    if (
+        isinstance(timestamp, pd.Timestamp)
+        and timestamp.tzinfo is not None
+        and timestamp.tz == timezone.utc
+    ):
+        return timestamp
     value = pd.Timestamp(timestamp)
     if value.tzinfo is None:
         return value.tz_localize("UTC")
@@ -1111,6 +1119,34 @@ class MeteoraDammV2QuoteAdapter:
         curve_factor = 1.0 - fee if fee_on_input else 1.0
         output_factor = 1.0 if fee_on_input else 1.0 - fee
         return reserve_out * curve_factor * output_factor, reserve_in, curve_factor
+
+    def fee_free_marginal_rate(
+        self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
+    ) -> float | None:
+        """Conservative fee-free spot bound for supported DAMM v2 curves."""
+        if (pool.protocol != DexProtocol.METEORA or pool.kind != PoolKind.DYNAMIC_AMM
+                or not isinstance(state.state, MeteoraDammV2CompoundingState)
+                or token_in not in pool.mints):
+            return None
+        s = state.state
+        a_to_b = token_in == pool.token_a.mint
+        if s.collect_fee_mode in (0, 1):
+            if s.liquidity <= 0 or s.current_sqrt_price_x64 <= 0:
+                return None
+            q64 = 1 << 64
+            # Exact spot ratio from the protocol's active sqrt price. Use a
+            # nextafter-up bound so float rounding cannot reject a route.
+            rate = ((s.current_sqrt_price_x64 / q64) ** 2
+                    if a_to_b else (q64 / s.current_sqrt_price_x64) ** 2)
+        elif s.collect_fee_mode == 2:
+            rin, rout = ((s.reserve_a, s.reserve_b) if a_to_b
+                         else (s.reserve_b, s.reserve_a))
+            if rin <= 0 or rout <= 0:
+                return None
+            rate = rout / rin
+        else:
+            return None
+        return math.nextafter(rate, math.inf) if math.isfinite(rate) and rate > 0 else None
 
     def maximum_input(
         self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
@@ -2087,6 +2123,27 @@ class DexPoolRegistry:
 
     def __init__(self) -> None:
         self._pools: dict[str, PoolMarket] = {}
+        self._pool_addresses_by_mint: dict[str, tuple[str, ...]] = {}
+
+    def replace_snapshot(
+        self,
+        markets: Iterable[PoolMarket],
+        *,
+        mint_index: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> None:
+        """Install one immutable pool-state view, optionally reusing its topology index."""
+        pools = {market.metadata.address: market for market in markets}
+        self._pools = pools
+        if mint_index is None:
+            addresses_by_mint: dict[str, list[str]] = {}
+            for market in pools.values():
+                for mint in market.metadata.mints:
+                    addresses_by_mint.setdefault(mint, []).append(market.metadata.address)
+            self._pool_addresses_by_mint = {
+                mint: tuple(addresses) for mint, addresses in addresses_by_mint.items()
+            }
+        else:
+            self._pool_addresses_by_mint = dict(mint_index)
 
     def upsert(self, market: PoolMarket) -> bool:
         if market.metadata.address != market.metadata.address.strip():
@@ -2095,6 +2152,16 @@ class DexPoolRegistry:
         if previous is not None and market.state.slot < previous.state.slot:
             return False
         self._pools[market.metadata.address] = market
+        # Mutable registries are used during discovery. Rebuild the small topology
+        # index only when pool membership or token identities change.
+        if previous is None or previous.metadata.mints != market.metadata.mints:
+            addresses_by_mint: dict[str, list[str]] = {}
+            for pool in self._pools.values():
+                for mint in pool.metadata.mints:
+                    addresses_by_mint.setdefault(mint, []).append(pool.metadata.address)
+            self._pool_addresses_by_mint = {
+                mint: tuple(addresses) for mint, addresses in addresses_by_mint.items()
+            }
         return True
 
     def get(self, address: str) -> PoolMarket:
@@ -2107,7 +2174,11 @@ class DexPoolRegistry:
         return tuple(self._pools.values())
 
     def markets_for_mint(self, mint: str) -> tuple[PoolMarket, ...]:
-        return tuple(market for market in self._pools.values() if mint in market.metadata.mints)
+        return tuple(
+            self._pools[address]
+            for address in self._pool_addresses_by_mint.get(mint, ())
+            if address in self._pools
+        )
 
 
 @dataclass(frozen=True)
@@ -2121,8 +2192,8 @@ class SwapRoute:
     def __post_init__(self) -> None:
         if not self.start_mint or not self.end_mint:
             raise ValueError("route start and end mints are required")
-        if len(self.pool_addresses) < 2:
-            raise ValueError("a round-trip route requires at least two pools")
+        if not self.pool_addresses:
+            raise ValueError("a route requires at least one pool")
 
 
 @dataclass(frozen=True)
@@ -2532,15 +2603,21 @@ class RouteEvaluator:
         self._leg_quote_cache: OrderedDict[
             tuple[str, str, int, int], tuple[PoolMarket, SwapQuote]
         ] = OrderedDict()
-        self._marginal_rate_cache: dict[tuple[str, str], float | None] = {}
+        self._marginal_rate_cache: dict[tuple[str, str, int, bool], float | None] = {}
 
     def marginal_exchange_rate(
         self, pool_address: str, token_in: str, *, now: object | None = None,
+        fee_free_damm: bool = False,
     ) -> float | None:
         """Return the fee-aware zero-size rate, cached for this snapshot."""
-        key = (pool_address, token_in)
+        market = self.registry.get(pool_address)
+        key = (pool_address, token_in, id(market.state), fee_free_damm)
         if key not in self._marginal_rate_cache:
-            market = self.registry.get(pool_address)
+            if fee_free_damm and isinstance(market.adapter, MeteoraDammV2QuoteAdapter):
+                self._marginal_rate_cache[key] = market.adapter.fee_free_marginal_rate(
+                    market.metadata, market.state, token_in
+                )
+                return self._marginal_rate_cache[key]
             coefficient_fn = getattr(market.adapter, "swap_coefficients", None)
             coefficients = (
                 coefficient_fn(market.metadata, market.state, token_in, now=now)

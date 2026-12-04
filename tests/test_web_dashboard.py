@@ -81,11 +81,12 @@ def test_family_factory_can_serve_multiple_network_ids() -> None:
     assert "evm" in list_families()
 
 
-def test_unimplemented_family_reports_clear_error() -> None:
+def test_evm_family_has_a_registered_provider() -> None:
     register_chain("test-future-network", "evm")
+    provider = get_provider("test-future-network")
 
-    with pytest.raises(ValueError, match="No provider implementation registered for family: evm"):
-        get_provider("test-future-network")
+    assert provider.family_id == "evm"
+    assert provider.chain_id == "test-future-network"
 
 
 def test_opportunity_uses_connected_quiet_quote() -> None:

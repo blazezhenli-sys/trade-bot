@@ -17,7 +17,8 @@ def test_overlapping_routes_and_incremental_updates():
     routes = [("a", "b"), ("a", "c"), ("b", "c")]
     selected, covered, *_ = optimize(routes, {}, budget=2)
     assert len(selected) == 2
-    assert covered == 3
+    # Two monitored pools complete one of the three two-pool routes.
+    assert covered == 1
 
 
 def test_multiple_missing_pool_weights_and_duplicate_routes():

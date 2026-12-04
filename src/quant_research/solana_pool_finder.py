@@ -212,7 +212,7 @@ class SolanaPoolIndexDiscovery:
                 params = {
                     "sort": "marketCap",
                     "size": 100,
-                    "includeNsfw": "false",
+                    "includeNsfw": "true",
                     "platformId": "PlatformWhiteList",
                 }
                 if cursor:
@@ -280,7 +280,13 @@ class SolanaPoolIndexDiscovery:
 class SolanaPoolFinder:
     """Write newly decoded pool identities to the shared catalog."""
 
-    def __init__(self, *, full_rpc_scan: bool = False, refresh_discovery: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        full_rpc_scan: bool = False,
+        refresh_discovery: bool = False,
+        dexp_external_pool_file: Path | None = None,
+    ) -> None:
         self.catalog = SolanaDexCatalog()
         markets, _observations, _checkpoints = self.catalog.load()
         pending_markets = self.catalog.load_pending_markets()
@@ -301,6 +307,7 @@ class SolanaPoolFinder:
         # pools. On devnet, scan the selected RPC directly instead.
         self.full_rpc_scan = full_rpc_scan
         self.refresh_discovery = refresh_discovery
+        self.dexp_external_pool_file = dexp_external_pool_file
         self._markets = {market.pool_address: market for market in markets}
         self._candidates = {market.pool_address: market for market in (*markets, *pending_markets)}
         self._mint_account_cache = {}
@@ -409,6 +416,25 @@ class SolanaPoolFinder:
             save_provider_results,
             providers=providers,
         )
+        if self.dexp_external_pool_file is not None:
+            external_data = json.loads(self.dexp_external_pool_file.read_text())
+            external_pools = []
+            # Accept both the WSOL scan shape (pools[]) and mint audit shape
+            # (results[mint].pools[]).
+            external_pools.extend(external_data.get("pools", []))
+            for mint_result in external_data.get("results", {}).values():
+                external_pools.extend(mint_result.get("pools", []))
+            external_addresses = list(dict.fromkeys(
+                pool.get("id") for pool in external_pools
+                if isinstance(pool, dict) and pool.get("id")
+            ))
+            if external_addresses:
+                by_dex.setdefault("dexpaprika", []).extend(external_addresses)
+                by_dex["dexpaprika"] = list(dict.fromkeys(by_dex["dexpaprika"]))
+            logger.info(
+                "DexPaprika supplemental discovery: pools=%d file=%s",
+                len(external_addresses), self.dexp_external_pool_file,
+            )
         for dex_id, addresses in sorted(by_dex.items()):
             logger.info("Native DEX index results: dex=%s pools=%d", dex_id, len(addresses))
         pool_addresses = list(
@@ -1185,6 +1211,11 @@ def main() -> None:
         action="store_true",
         help="Ignore saved provider/account snapshots and revalidate discovered pending pools",
     )
+    parser.add_argument(
+        "--dexpaprika-pool-file",
+        type=Path,
+        help="supplement provider indexes with pool IDs from a DexPaprika JSON export; accounts are still validated on-chain",
+    )
     args = parser.parse_args()
     if args.refresh_discovery:
         print(
@@ -1237,6 +1268,7 @@ def main() -> None:
             SolanaPoolFinder(
                 full_rpc_scan=args.full_rpc_scan,
                 refresh_discovery=args.refresh_discovery,
+                dexp_external_pool_file=args.dexpaprika_pool_file,
             ).run()
         )
     except KeyboardInterrupt:

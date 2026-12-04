@@ -27,6 +27,7 @@ _WEBSOCKET_RPC_URLS = {
 }
 
 SOLANA_DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+SOLANA_MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 
 _DEVNET_PROGRAM_IDS = {
     "raydium-amm-v4": "DRaya7Kj3aMWQSy19kSjvmuwq9docCHofyP9kanQGaav",
@@ -118,13 +119,16 @@ def solana_catalog_path() -> Path:
 def solana_route_executor_program_id() -> str | None:
     """Return a route-executor ID scoped to the selected cluster."""
     cluster = solana_cluster()
+    if cluster == "mainnet-beta":
+        return (
+            os.getenv("SOLANA_MAINNET_ROUTE_EXECUTOR_PROGRAM_ID")
+            or os.getenv("SOLANA_ROUTE_EXECUTOR_PROGRAM_ID")
+        )
     scoped = os.getenv(
         f"SOLANA_{cluster.upper().replace('-', '_')}_ROUTE_EXECUTOR_PROGRAM_ID"
     )
     if scoped:
         return scoped
-    if cluster == "mainnet-beta":
-        return os.getenv("SOLANA_ROUTE_EXECUTOR_PROGRAM_ID")
     return None
 
 

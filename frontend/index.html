@@ -30,7 +30,7 @@
       p { color: var(--muted); line-height: 1.55; }
       .eyebrow { margin: 0 0 7px; color: var(--blue); font-size: 12px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
       .connection { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; white-space: nowrap; }
-      .settings-button { border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); color: var(--text); padding: 8px 12px; }
+      .settings-button { display: inline-block; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); color: var(--text); padding: 8px 12px; text-decoration: none; }
       dialog { width: min(560px, calc(100% - 28px)); border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--text); padding: 22px; }
       dialog::backdrop { background: #050914cc; }
       dialog label { display: block; color: var(--muted); margin: 12px 0 5px; }
@@ -141,12 +141,15 @@
       .dex-summary { padding: 10px 14px; color: var(--muted); font-size: 12px; }
       .dex-stat-grid { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 8px; }
       .route-funnel-grid { display: flex; gap: 8px; overflow-x: auto; padding: 4px 0 8px; }
-      .route-funnel-grid .dex-stat { flex: 0 0 135px; }
+      .route-funnel-grid .dex-stat { flex: 0 0 112px; }
+      .dex-route-funnel { margin-top: 12px; padding: 0; border: 0; background: transparent; }
+      .dex-route-funnel > strong { display: inline; }
       .dex-stat { border: 1px solid var(--line); border-radius: 8px; background: #18223a66; padding: 8px 10px; }
       .dex-stat strong { display: block; color: var(--text); font-size: 16px; font-variant-numeric: tabular-nums; }
       .dex-stat small { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; }
       .dex-source-line { margin-top: 9px; line-height: 1.5; }
       .dex-source-line strong { color: #c9d8f7; }
+      .dex-route-reasons { padding: 8px 10px; border-left: 3px solid #f0b44d; background: rgba(240, 180, 77, 0.08); }
       .dex-data-details { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 9px; }
       .dex-data-details summary { color: var(--muted); }
       .dex-data-body { padding-top: 8px; }
@@ -217,7 +220,10 @@
         .history-controls { grid-template-columns: 1fr 1fr; padding-left: 14px; padding-right: 14px; }
         .dex-stat-grid { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
         .dex-heading { align-items: stretch; flex-direction: column; }
-        .dex-opportunity-row { grid-template-columns: minmax(190px, 1.5fr) repeat(2, minmax(95px, 1fr)); }
+        .connection { flex-wrap: wrap; white-space: normal; }
+        .dex-opportunity-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .dex-opportunity-route { grid-column: 1 / -1; }
+        .dex-opportunity-metric { overflow-wrap: anywhere; }
         .dex-opportunity-row .dex-opportunity-metric:nth-of-type(n+4) { display: none; }
         .dex-coin-head { grid-template-columns: minmax(150px, 1.5fr) repeat(3, minmax(80px, 1fr)) 22px; }
         .dex-coin-head .dex-coin-stat:nth-of-type(n+5) { display: none; }
@@ -226,6 +232,136 @@
         .search { width: 100%; }
         .coin-summary { grid-template-columns: minmax(130px, 1fr) 95px 95px 55px 18px; gap: 7px; padding: 10px 8px; }
         .pair-header, .market-row { grid-template-columns: 125px minmax(90px, 1fr) 64px minmax(90px, 1fr) 70px; }
+      }
+
+      /* Quiet, consistent surfaces keep attention on the live numbers. */
+      :root {
+        --bg: #080d18;
+        --panel: #101827;
+        --panel-2: #172337;
+        --line: #29374c;
+        --text: #f1f5fb;
+        --muted: #9aa9bd;
+        --green: #56d9a5;
+        --red: #ff7887;
+        --blue: #80b7ff;
+      }
+      body {
+        min-height: 100vh;
+        background:
+          radial-gradient(ellipse at 8% -8%, #1c3555 0, transparent 36rem),
+          radial-gradient(ellipse at 100% 28%, #15223a 0, transparent 34rem),
+          var(--bg);
+        letter-spacing: -.005em;
+      }
+      .page { width: min(1500px, calc(100% - 48px)); padding-top: 34px; }
+      .topbar { align-items: center; margin-bottom: 30px; }
+      .eyebrow { color: #7db8ff; }
+      h1 { font-size: clamp(30px, 4vw, 44px); letter-spacing: -.045em; }
+      #app-description { margin: 8px 0 0; font-size: 14px; }
+      .connection {
+        flex-wrap: wrap;
+        padding: 7px;
+        border: 1px solid #29374c;
+        border-radius: 13px;
+        background: #0c1422cc;
+        box-shadow: 0 8px 24px #0003;
+      }
+      .connection #connection-text { padding: 0 5px 0 1px; }
+      .settings-button { border-color: #35445c; border-radius: 8px; background: #172337; transition: background .16s ease, border-color .16s ease, transform .16s ease; }
+      .settings-button:hover { border-color: #5b789e; background: #20314a; transform: translateY(-1px); }
+      .tabs { gap: 5px; width: fit-content; padding: 4px; border: 1px solid #233149; border-radius: 11px; background: #0c1421; }
+      .tab { border-color: transparent; border-radius: 8px; padding: 9px 14px; transition: color .16s ease, background .16s ease; }
+      .tab.active { border-color: #314763; background: #1b2a40; box-shadow: 0 2px 8px #0003; }
+      .tab:hover:not(.active) { background: #131e2e; }
+      .panel { border-color: #27364b; border-radius: 17px; background: linear-gradient(160deg, #111b2beF, #0d1522f5 62%); box-shadow: 0 24px 70px #0004; }
+      .panel-head { padding: 24px 26px 15px; }
+      .panel-head p { margin-top: 9px; font-size: 13px; }
+      .metrics { gap: 12px; padding: 0 26px 20px; }
+      .metric { border-color: #27364b; border-radius: 12px; background: #141f30; padding: 15px 16px; }
+      .metric-value { font-size: 25px; }
+      .notice { border: 1px solid #263d5a; border-left: 3px solid var(--blue); border-radius: 0 10px 10px 0; background: #10203a99; }
+      .chart-shell { border-color: #29384e; border-radius: 13px; background: #0b1320; }
+      .chart-toolbar { background: #141f30; }
+      .wallet-panel { border-color: #30445e; border-radius: 17px; background: radial-gradient(ellipse at 5% 0%, #1b3550 0, #111d2d 44%, #0c1421 100%); box-shadow: inset 0 1px #ffffff0a, 0 18px 50px #0003; }
+      .wallet-panel-head { align-items: center; }
+      .wallet-panel-head h2 { font-size: 19px; }
+      .wallet-stats .dex-stat { border-color: #2b3b52; border-radius: 11px; background: #0b1421aa; }
+      .wallet-stats .dex-stat strong { letter-spacing: -.025em; }
+      .wallet-activity-chart { border-color: #2a3a50; border-radius: 12px; background: #0a1320aa; }
+      .dex-panel { border-color: #2b405b; border-radius: 14px; background: #101a29; }
+      .dex-panel-head { padding: 19px 20px 16px; background: linear-gradient(100deg, #16263b, #111b2a); }
+      .dex-panel-head h3 { font-size: 16px; letter-spacing: -.02em; }
+      .dex-panel-head p { max-width: 850px; line-height: 1.55; }
+      .dex-summary { padding: 14px 18px; }
+      .dex-stat { border-color: #2a394f; border-radius: 10px; background: #172235; }
+      .dex-stat strong { letter-spacing: -.02em; }
+      .dex-opportunities { border-color: #31574f; border-radius: 12px; background: linear-gradient(120deg, #112b2a, #101d27); }
+      .dex-opportunities-head { padding: 13px 15px; }
+      .dex-opportunity-row { padding: 13px 15px; }
+      .dex-opportunity-row + .dex-opportunity-row { border-top-color: #263d43; }
+      .dex-opportunity-route strong { line-height: 1.45; }
+      .dex-opportunity-metric strong { font-size: 13px; }
+      .route-map { margin: 14px 18px 18px; border-color: #2a394f; border-radius: 12px; background: #0a1220; }
+      .route-map-toolbar { gap: 9px; padding: 10px; background: #111c2b; }
+      .route-map-toolbar + .route-map-toolbar { border-top: 1px solid #25344a; }
+      .route-map canvas { height: 440px; }
+      .route-cycle-list { gap: 7px; padding: 0 10px 12px; }
+      .route-cycle-item { border-color: #2a394f; border-radius: 8px; background: #111b2a; padding: 10px 12px; transition: border-color .15s ease, background .15s ease; }
+      .route-cycle-item:hover { border-color: #516b8b; background: #172437; }
+      .dex-coin-card { border-color: #2a394f; border-radius: 11px; background: #121d2d; }
+      .dex-coin-card[open] { border-color: #496486; }
+      .dex-coin-head { padding: 13px 14px; }
+      .dex-coin-head:hover { background: #172437; }
+      .recent-pools { margin: 0 18px 18px; overflow: hidden; border: 1px solid #2a394f; border-radius: 12px; background: #0d1624; }
+      .recent-pools-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 16px; border-bottom: 1px solid #26354a; background: #131f30; }
+      .recent-pools-head h4 { margin: 0; font-size: 14px; }
+      .recent-pools-head p { margin: 4px 0 0; font-size: 11px; }
+      .recent-pools-count { flex: 0 0 auto; border: 1px solid #344760; border-radius: 999px; padding: 4px 9px; color: #b9c8dd; font-size: 11px; font-variant-numeric: tabular-nums; }
+      .recent-pool-feed { max-height: 360px; overflow: auto; }
+      .recent-pool-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: center; padding: 10px 16px; border-top: 1px solid #202e41; }
+      .recent-pool-row:first-child { border-top: 0; }
+      .recent-pool-main { min-width: 0; }
+      .recent-pool-pair { display: block; overflow: hidden; color: var(--text); font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+      .recent-pool-meta { display: block; overflow: hidden; margin-top: 3px; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+      .recent-pool-delta { display: block; overflow: hidden; margin-top: 4px; color: #7bd6b2; font-size: 11px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+      .recent-pool-time { color: #b4c4d9; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      .recent-pool-row:hover { background: #142237; }
+      .dex-pool-table th { background: #172438; }
+      .dex-pool-table tbody tr:hover { background: #1b2b40; }
+      .history-chart { border-color: #29384e; border-radius: 12px; }
+      .history-table { border-radius: 10px; overflow: hidden; }
+      button, select, input, textarea { accent-color: #73b4ff; }
+      button, select, input, textarea { transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease; }
+      button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible {
+        outline: 2px solid #80b7ff;
+        outline-offset: 2px;
+      }
+      .primary { border-color: #5795ed; border-radius: 9px; background: linear-gradient(180deg, #3979d2, #2e64b3); box-shadow: 0 5px 14px #1e5ca344; }
+      .primary:hover { background: linear-gradient(180deg, #4a8ae4, #3973c5); }
+      .empty { padding: 64px 20px; }
+      @media (max-width: 850px) {
+        .page { width: min(100% - 24px, 1500px); padding-top: 22px; }
+        .topbar { margin-bottom: 22px; }
+        .panel-head { padding: 19px 16px 13px; }
+        .metrics { padding-right: 16px; padding-left: 16px; }
+        .wallet-panel { padding: 16px; }
+        .dex-panel-head { padding: 16px; }
+        .route-map { margin-right: 12px; margin-left: 12px; }
+        .route-map-toolbar { flex-wrap: wrap; }
+        .recent-pools { margin-right: 12px; margin-left: 12px; }
+      }
+      @media (max-width: 520px) {
+        .page { width: calc(100% - 20px); padding-top: 16px; }
+        .topbar { margin-bottom: 18px; }
+        .connection { gap: 7px; padding: 6px; }
+        .connection #connection-text { flex: 1 1 150px; white-space: normal; }
+        .tabs { max-width: 100%; }
+        .tab { padding: 8px 10px; font-size: 12px; }
+        .wallet-panel-head { display: block; }
+        .wallet-panel-head > span { display: block; margin-top: 8px; }
+        .wallet-stats .dex-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .route-map canvas { height: 330px; }
       }
     </style>
   </head>
@@ -237,7 +373,7 @@
           <h1>Crypto Market Explorer</h1>
           <p id="app-description">Live state for supported Solana DEX pools.</p>
         </div>
-        <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-text">Starting data feed…</span><button id="settings-open" class="settings-button" type="button">Providers</button></div>
+        <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-text">Starting data feed…</span><a class="settings-button" href="/diagnostics.html">Diagnostics</a><button id="settings-open" class="settings-button" type="button">Providers</button></div>
       </header>
 
       <nav class="tabs" aria-label="Dashboard views">
@@ -295,7 +431,11 @@
           <div id="dex-summary" class="dex-summary">Discovering Solana pools…</div>
           <div id="dex-opportunities" class="dex-opportunities" hidden></div>
           <div id="dex-indicative-opportunities" class="dex-opportunities" hidden></div>
-          <div class="route-map"><div class="route-map-toolbar"><button id="route-zoom-in" class="toolbar-control small" type="button" aria-label="Zoom in">+</button><button id="route-zoom-out" class="toolbar-control small" type="button" aria-label="Zoom out">−</button><button id="route-reset" class="toolbar-control" type="button">Fit graph</button><span id="route-map-status" class="muted"></span><span class="muted">Drag to move · scroll to zoom · click a mint or pool line for details.</span></div><div class="route-map-toolbar"><span class="toolbar-control">Route base: wSOL</span><label>Edge color <select id="route-edge-color" class="toolbar-control"><option value="monitoring">Monitoring</option><option value="dex">DEX</option><option value="activity">Activity</option><option value="liquidity">Liquidity</option><option value="profitability">Profitability</option><option value="freshness">Freshness</option></select></label><label>Max cycle hops <input id="route-cycle-depth" class="toolbar-control small" type="number" min="2" max="4" value="4"></label><label class="toolbar-control"><input id="route-only-selected" type="checkbox"> Show only selected route</label><label>Sort routes <select id="route-list-sort" class="toolbar-control"><option value="route">Route order</option><option value="quoted">Quoted first</option><option value="profit">Most profitable first</option><option value="hops">Fewest hops first</option></select></label></div><canvas id="route-map-canvas" aria-label="wSOL-rooted cycle eligible pool graph"></canvas><div id="route-cycle-list" class="route-cycle-list"></div><div id="route-list-more" class="muted" style="padding:0 8px 10px"></div><div id="route-mint-details" class="route-mint-details"></div></div>
+          <section class="recent-pools" aria-labelledby="recent-pools-title">
+            <header class="recent-pools-head"><div><h4 id="recent-pools-title">Recent pool updates</h4><p>Live account updates · delta vs previous pool state · initial snapshot excluded</p></div><span id="recent-pools-count" class="recent-pools-count">0 / 100 updates</span></header>
+            <div id="recent-pool-feed" class="recent-pool-feed" aria-live="off"><div class="empty">Waiting for live pool updates…</div></div>
+          </section>
+          <div class="route-map"><div class="route-map-toolbar"><button id="route-zoom-in" class="toolbar-control small" type="button" aria-label="Zoom in">+</button><button id="route-zoom-out" class="toolbar-control small" type="button" aria-label="Zoom out">−</button><button id="route-reset" class="toolbar-control" type="button">Fit graph</button><span id="route-map-status" class="muted"></span><span class="muted">Drag to move · scroll to zoom · click a mint or pool line for details.</span></div><div class="route-map-toolbar"><span class="toolbar-control">Route base: wSOL</span><label>Edge color <select id="route-edge-color" class="toolbar-control"><option value="monitoring">Monitoring</option><option value="dex">DEX</option><option value="activity">Activity</option><option value="liquidity">Liquidity</option><option value="profitability">Profitability</option><option value="freshness">Freshness</option></select></label><label class="toolbar-control"><input id="route-only-selected" type="checkbox"> Show only selected route</label><label>Sort routes <select id="route-list-sort" class="toolbar-control"><option value="route">Route order</option><option value="quoted">Quoted first</option><option value="profit">Most profitable first</option><option value="hops">Fewest hops first</option></select></label></div><canvas id="route-map-canvas" aria-label="wSOL-rooted cycle eligible pool graph"></canvas><div id="route-cycle-list" class="route-cycle-list"></div><div id="route-list-more" class="muted" style="padding:0 8px 10px"></div><div id="route-mint-details" class="route-mint-details"></div></div>
           <div id="dex-body" class="dex-groups"><div class="empty">No DEX pool observations yet.</div></div>
           <details id="dex-discrepancies-panel" class="dex-discrepancies" hidden><summary>Cross-market comparisons</summary><div id="dex-discrepancies" class="dex-summary"></div></details>
         </section>
@@ -335,6 +475,21 @@
         if (!provider?.metadata?.id) return url;
         return `${url}${url.includes('?') ? '&' : '?'}chain_id=${encodeURIComponent(provider.metadata.id)}`;
       };
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      async function fetchJsonWhenReady(url, label) {
+        let lastError;
+        while (true) {
+          try {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`${label} failed (${response.status})`);
+            return await response.json();
+          } catch (error) {
+            lastError = error;
+            setConnection('', `Waiting for backend: ${lastError.message}`);
+            await sleep(1500);
+          }
+        }
+      }
       const socketUrl = (path, provider) => {
         if (provider?.wsUrl) return provider.wsUrl.replace(/\/$/, '') + path;
         const apiBase = provider?.apiBase || configuredApiBase;
@@ -344,6 +499,113 @@
         return `${url.origin}${path}`;
       };
       const state = { config: null, opportunities: [], socket: null, historyRows: [], lastPayload: null, visibleSymbols: new Set(), visibilityObserver: null, sortOrder: [], sortKey: '', lastSortedAt: 0, pendingDexMarkets: new Map(), dexRenderScheduled: false };
+      const recentPoolUpdates = [];
+      const mintSymbols = new Map();
+      const poolPreviousState = new Map();
+      let recentPoolSequence = 0;
+      function rememberMintSymbol(mint, symbol) {
+        if (!mint || !symbol) return;
+        const label = String(symbol).trim();
+        if (!label || label === mint || (label.length >= 5 && mint.startsWith(label))) return;
+        mintSymbols.set(mint, label);
+      }
+      function rememberMintSymbolsFromRows(rows) {
+        rows.forEach(row => {
+          rememberMintSymbol(row.base_mint, row.base_symbol);
+          rememberMintSymbol(row.quote_mint, row.quote_symbol);
+        });
+      }
+      function poolUpdateKey(row) {
+        return row.pool_address || row.market_id?.split(':').pop();
+      }
+      function seedPoolUpdateBaseline(rows) {
+        rows.forEach(row => {
+          const pool = poolUpdateKey(row);
+          if (pool) poolPreviousState.set(pool, row);
+        });
+      }
+      function describePoolDelta(previous, current) {
+        if (!previous) return 'First live sample';
+        const changes = [];
+        const beforePrice = Number(previous.price_native);
+        const afterPrice = Number(current.price_native);
+        if (previous.price_native != null && current.price_native != null && Number.isFinite(beforePrice) && Number.isFinite(afterPrice) && beforePrice > 0 && beforePrice !== afterPrice) {
+          const changePct = (afterPrice / beforePrice - 1) * 100;
+          const amount = Math.abs(changePct) < 0.005 ? '<0.01%' : `${Math.abs(changePct).toFixed(2)}%`;
+          changes.push(`price ${changePct >= 0 ? '+' : '−'}${amount}`);
+        }
+        const beforeReserves = previous.liquidity_validation || {};
+        const afterReserves = current.liquidity_validation || {};
+        const reserveChanges = ['a', 'b'].flatMap(side => {
+          const key = `reserve_${side}_amount`;
+          const before = Number(beforeReserves[key]);
+          const after = Number(afterReserves[key]);
+          if (beforeReserves[key] == null || afterReserves[key] == null || !Number.isFinite(before) || !Number.isFinite(after) || before === after) return [];
+          const reserveMint = afterReserves[`reserve_${side}_mint`] || beforeReserves[`reserve_${side}_mint`];
+          const reserveLabel = afterReserves[`reserve_${side}_symbol`] || beforeReserves[`reserve_${side}_symbol`];
+          const symbol = mintSymbol(reserveMint, reserveLabel);
+          const change = after - before;
+          return [`${change > 0 ? '+' : '−'}${Math.abs(change).toLocaleString(undefined, {maximumFractionDigits: 6})} ${symbol}`];
+        });
+        if (reserveChanges.length) changes.push(`reserves ${reserveChanges.join(' / ')}`);
+        if (previous.pool_fee_bps != null && current.pool_fee_bps != null && Number(previous.pool_fee_bps) !== Number(current.pool_fee_bps)) {
+          const feeChange = Number(current.pool_fee_bps) - Number(previous.pool_fee_bps);
+          changes.push(`fee ${feeChange > 0 ? '+' : '−'}${Math.abs(feeChange).toFixed(2)} bps`);
+        }
+        const beforeLiquidity = Number(previous.liquidity_usd);
+        const afterLiquidity = Number(current.liquidity_usd);
+        if (previous.liquidity_usd != null && current.liquidity_usd != null && Number.isFinite(beforeLiquidity) && Number.isFinite(afterLiquidity) && beforeLiquidity !== afterLiquidity) {
+          const change = afterLiquidity - beforeLiquidity;
+          changes.push(`liquidity ${change > 0 ? '+' : '−'}$${Math.abs(change).toLocaleString(undefined, {maximumFractionDigits: 2})}`);
+        }
+        return changes.slice(0, 3).join(' · ') || 'No displayed change';
+      }
+      function mintSymbol(mint, fallback) {
+        if (mintSymbols.has(mint)) return mintSymbols.get(mint);
+        if (fallback && fallback !== mint && !(fallback.length >= 5 && mint?.startsWith(fallback))) return fallback;
+        return 'Unknown token';
+      }
+      function renderRecentPoolFeed() {
+        const feed = $('recent-pool-feed');
+        if (!feed) return;
+        const rows = recentPoolUpdates;
+        $('recent-pools-count').textContent = `${rows.length} / 100 updates`;
+        if (!rows.length) {
+          feed.innerHTML = '<div class="empty">Waiting for live pool updates…</div>';
+          return;
+        }
+        feed.innerHTML = rows.map(({pool, market, updatedAt, delta}) => {
+          const base = mintSymbol(market.base_mint, market.base_symbol);
+          const quote = mintSymbol(market.quote_mint, market.quote_symbol);
+          const pair = `${base} / ${quote}`;
+          const dex = market.dex_id || market.dex || 'Unknown DEX';
+          const time = new Date(updatedAt);
+          const isoTime = time.toISOString();
+          return `<article class="recent-pool-row"><div class="recent-pool-main"><strong class="recent-pool-pair" title="${escapeHtml(pair)}">${escapeHtml(pair)}</strong><span class="recent-pool-meta" title="${escapeHtml(pool)}">${escapeHtml(dex)} · ${escapeHtml(pool.slice(0, 7))}…${escapeHtml(pool.slice(-5))}</span><span class="recent-pool-delta">${escapeHtml(delta)}</span></div><time class="recent-pool-time" datetime="${isoTime}" title="${time.toLocaleString()}">${time.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'})}</time></article>`;
+        }).join('');
+      }
+      function recordRecentPoolUpdates(markets) {
+        const receivedAt = Date.now();
+        rememberMintSymbolsFromRows(markets);
+        markets.forEach(market => {
+          const pool = poolUpdateKey(market);
+          if (!pool) return;
+          const previous = poolPreviousState.get(pool);
+          const current = {...(previous || {}), ...market};
+          const sourceTime = Date.parse(market.onchain_last_update_at || market.observed_at || '');
+          recentPoolUpdates.push({
+            pool,
+            market: current,
+            updatedAt: Number.isFinite(sourceTime) ? sourceTime : receivedAt,
+            delta: describePoolDelta(previous, current),
+            sequence: ++recentPoolSequence,
+          });
+          poolPreviousState.set(pool, current);
+        });
+        recentPoolUpdates.sort((a, b) => b.updatedAt - a.updatedAt || b.sequence - a.sequence);
+        if (recentPoolUpdates.length > 100) recentPoolUpdates.length = 100;
+        renderRecentPoolFeed();
+      }
       const colors = ['#77a8ff', '#38d39f', '#ffb86b', '#c48bff', '#ff7182', '#52d5dd', '#f6d365', '#a6e3a1'];
       let routeListLimit = 100;
       let lastRouteListRender = null;
@@ -386,6 +648,27 @@
         : `${health.route_quote_ready_pool_count || 0} quote-ready pools · ${health.route_quote_ready_mint_count || 0} start mints checked · ${health.route_cycles_checked || 0} cycles checked · ${health.route_estimates_found || 0} estimates found.`;
       const renderRouteFunnel = funnel => {
         const values = funnel || {};
+        const bestMarginal = document.getElementById('route-funnel-best-marginal');
+        if (bestMarginal && Object.hasOwn(values, 'best_marginal_rate_product')) {
+          const product = Number(values.best_marginal_rate_product || 0);
+          const route = String(values.best_marginal_rate_route || '');
+          bestMarginal.textContent = product > 0
+            ? `highest product ${product.toPrecision(8)}${route ? ` · route ${route}` : ''}`
+            : 'highest product unavailable (no finite marginal products recorded)';
+        }
+        const bestGross = document.getElementById('route-funnel-best-gross');
+        if (bestGross) {
+          if (!Object.hasOwn(values, 'best_profit_candidate_return_bps')) {
+            bestGross.textContent = 'diagnostic not in server data; restart app and reload dashboard';
+          } else {
+          const bps = values.best_profit_candidate_return_bps;
+          bestGross.textContent = bps == null
+            ? 'waiting for candidate quotes'
+            : `profit ${values.best_profit_candidate_profit_raw} raw (${Number(bps).toFixed(2)} bps) · route ${values.best_profit_candidate_route || 'unknown'} · input ${values.best_profit_candidate_input_raw} raw → output ${values.best_profit_candidate_output_raw} raw`;
+          }
+        }
+        const dropoffs = document.getElementById('route-funnel-dropoffs');
+        if (dropoffs) dropoffs.textContent = `not quote-ready ${Math.max(0, Number(values.checked || 0) - Number(values.quote_ready || 0)).toLocaleString()} · no wallet budget ${Number(values.skipped_wallet_budget || 0).toLocaleString()} · marginal prefilter ${Number(values.skipped_marginal_prefilter || 0).toLocaleString()} · cached-fee prefilter ${Number(values.skipped_network_prefilter || 0).toLocaleString()} · DAMM direction prefilter ${Number(values.damm_direction_prefilter_drops || 0).toLocaleString()} · no quoteable size ${Number(values.no_quoteable_size || 0).toLocaleString()} · quote search skipped ${Number(values.quote_search_skipped || 0).toLocaleString()} · quoteable but no positive gross ${Number(values.quoteable_but_no_positive_gross || 0).toLocaleString()}`;
         for (const [id, key] of Object.entries({
           'route-funnel-checked': 'checked',
           'route-funnel-ready': 'quote_ready',
@@ -398,6 +681,7 @@
           'route-funnel-search': 'quote_search_started',
           'route-funnel-quoteable': 'quoteable_size_found',
           'route-funnel-no-depth': 'no_quoteable_size',
+          'route-funnel-damm-drop': 'damm_direction_prefilter_drops',
           'route-funnel-skipped': 'quote_search_skipped',
           'route-funnel-no-gross': 'quoteable_but_no_positive_gross',
           'route-funnel-gross': 'positive_gross',
@@ -439,7 +723,6 @@
         for (const [id, key] of Object.entries({
           'auto-route-priority': 'positive_after_priority_fee',
           'auto-route-wsol': 'wsol_cycles',
-          'auto-route-fresh': 'fresh_results',
           'auto-route-all-in': 'all_in_quotes',
           'auto-route-minimum': 'above_minimum_profit',
           'auto-route-supported': 'supported_route_shapes',
@@ -452,14 +735,17 @@
         if (mode) mode.textContent = 'Cumulative evaluation counts · since startup';
         const drops = document.getElementById('auto-route-drops');
         if (drops) drops.textContent = [
-          ['stale or superseded', 'drop_stale_or_superseded'],
-          ['not a wSOL cycle', 'drop_not_wsol_cycle'],
           ['no full-cost route result', 'drop_no_all_in_quote'],
           ['all-in quote but no profitable trade', 'drop_no_positive_all_in_trade'],
           ['missing all-in fee data', 'drop_missing_net_fee_data'],
           ['below profit minimum', 'drop_below_profit_minimum'],
           ['unsupported swap shape', 'drop_unsupported_route_shape'],
         ].map(([label, key]) => `${label} ${Number(values[key] || 0).toLocaleString()}`).join(' · ');
+        const reasons = Object.entries(values.all_in_unavailable_reasons || {}).sort((a, b) => Number(b[1]) - Number(a[1]));
+        const reasonNode = document.getElementById('auto-route-all-in-reasons');
+        if (reasonNode) reasonNode.textContent = reasons.length
+          ? reasons.map(([reason, count]) => `${reason} ${Number(count).toLocaleString()}`).join(' · ')
+          : 'no unavailable all-in results recorded';
       };
       const formatAccountDataCoverage = coverage => Object.entries(coverage || {})
         .map(([kind, counts]) => {
@@ -490,6 +776,25 @@
 
       function updateDexSummaryFromDiagnostics(diagnostics, payload) {
         if (!diagnostics || !payload?.dex) return;
+        const edgeStatuses = diagnostics.route_graph_edge_status || {};
+        for (const edge of payload.dex.route_graph?.edges || routeMapState.graph.edges || []) {
+          const status = edgeStatuses[edge.pool];
+          if (!status) continue;
+          edge.selected = Boolean(status.selected);
+          edge.live = Boolean(status.live);
+          edge.quote_ready = Boolean(status.quote_ready);
+        }
+        if (payload.dex.route_graph) routeMapState.graph = payload.dex.route_graph;
+        const readyByPool = new Map((routeMapState.graph.edges || []).map(edge => [edge.pool, edge.quote_ready]));
+        const previousEstimateCount = routeMapState.estimates.length;
+        routeMapState.estimates = routeMapState.estimates.filter(route =>
+          !(route.pool_addresses || []).some(pool => readyByPool.get(pool) === false));
+        if (routeMapState.estimates.length !== previousEstimateCount) {
+          payload.dex = {...payload.dex, opportunities: routeMapState.estimates};
+          payload.dex_opportunities = routeMapState.estimates;
+          renderRouteCycles(routeMapState.graph, routeMapState.estimates);
+        }
+        drawRouteMap(routeMapState.graph);
         const health = {...(payload.dex.health || {})};
         const fields = {
           catalog_pool_count: 'discovered_pools',
@@ -545,11 +850,18 @@
         const bytesPerSecond = Number(health.account_notification_bytes_per_second || 0);
         const updatesPerSecond = Number(health.account_messages_per_second || 0);
         const notificationData = `${(bytesPerSecond * 8 / 1_000_000).toFixed(2)} Mbit/s (${(bytesPerSecond / 1024).toFixed(1)} KiB/s) received from account updates; average ${updatesPerSecond > 0 ? `${(bytesPerSecond / updatesPerSecond).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.`;
+        const bestProduct = Number(health.route_profitability_funnel_total?.best_marginal_rate_product);
+        const bestRoute = String(health.route_profitability_funnel_total?.best_marginal_rate_route || '');
+        const bestMarginalText = Number.isFinite(bestProduct) && bestProduct > 0
+          ? `highest product ${bestProduct.toPrecision(8)}${bestRoute ? ` · route ${bestRoute}` : ''}`
+          : null;
         const textUpdates = { 'provider-status': providerStatus, 'route-progress': routeProgress, 'route-blockers': formatRouteBlockers(health.route_blocker_counts), 'initial-account-data': accountDataCoverage, 'feed-accounting': feedAccounting, 'feed-types': feedTypes, 'feed-dex': feedDex, 'notification-data': notificationData };
         Object.entries(textUpdates).forEach(([id, value]) => { const node = document.getElementById(id); if (node) node.textContent = value; });
+        if (bestMarginalText) { const node = document.getElementById('route-funnel-best-marginal'); if (node) node.textContent = bestMarginalText; }
         renderRouteFunnel(health.route_profitability_funnel_total);
         renderBaseFeeTelemetry(health.route_profitability_funnel_total, health.route_base_fee_telemetry);
         renderQuoteabilityBlockers(health.route_quoteability_blockers_total);
+        renderRouteFunnel(health.route_profitability_funnel_total);
         renderAutoRouteScan(health.auto_route_scan_totals);
       }
 
@@ -648,6 +960,36 @@
         const opportunities = dex.opportunities || payload.dex_opportunities || [];
         const indicativeOpportunities = dex.indicative_opportunities || payload.dex_indicative_opportunities || [];
         const routeGraph = dex.route_graph || {nodes: [], edges: [], cycles: []};
+        if (Array.isArray(routeGraph.cycle_pool_addresses) && Array.isArray(routeGraph.cycle_mint_addresses)) {
+          routeGraph.cycles = (routeGraph.cycles || []).map((cycle, index) => ({
+            id: `cycle-${index + 1}`,
+            pools: (cycle[0] || []).map(poolId => routeGraph.cycle_pool_addresses[poolId]),
+            mints: Array.isArray(cycle[1])
+              ? cycle[1].map(mintId => routeGraph.cycle_mint_addresses[mintId])
+              : (() => {
+                  let current = routeGraph.cycle_mint_addresses[cycle[1]];
+                  const path = current ? [current] : [];
+                  for (const poolId of cycle[0] || []) {
+                    const endpoints = routeGraph.cycle_pool_mints?.[poolId];
+                    if (!endpoints) break;
+                    const left = routeGraph.cycle_mint_addresses[endpoints[0]];
+                    const right = routeGraph.cycle_mint_addresses[endpoints[1]];
+                    const next = current === left ? right : current === right ? left : null;
+                    if (!next) break;
+                    path.push(next);
+                    current = next;
+                  }
+                  return path;
+                })(),
+          }));
+          delete routeGraph.cycle_pool_addresses;
+          delete routeGraph.cycle_mint_addresses;
+          delete routeGraph.cycle_pool_mints;
+        }
+        (routeGraph.nodes || []).forEach(node => rememberMintSymbol(node.mint, node.symbol));
+        (routeGraph.mint_options || []).forEach(node => rememberMintSymbol(node.mint, node.symbol));
+        rememberMintSymbolsFromRows(rows);
+        seedPoolUpdateBaseline(rows);
         renderRouteCycles(routeGraph, opportunities);
         drawRouteMap(routeGraph);
         const age = value => value === null || value === undefined ? null : Math.max(0, Number(value));
@@ -670,13 +1012,20 @@
         const exactQuoteProtocols = (health.protocols_with_exact_quote_adapters || []).map(escapeHtml).join(', ');
         const feeCoverage = Object.entries(health.pool_fee_coverage_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)} ${counts.known}/${counts.pools} (${counts.protocol_decoded} on-chain · ${counts.reported} reported · ${counts.unknown} unknown)`).join(' · ');
         const routeFunnelScrollLeft = $('dex-summary').querySelector('.route-funnel-grid')?.scrollLeft || 0;
-        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>finder pools</small></div><div class="dex-stat"><strong>${(health.listener_eligible_pools || 0).toLocaleString()}</strong><small>cycle-eligible pools</small></div><div class="dex-stat"><strong>${(health.selected_pool_count || rows.length).toLocaleString()}</strong><small>selected pools</small></div><div class="dex-stat"><strong>${(health.unique_tokens || 0).toLocaleString()}</strong><small>mints in cycles</small></div><div class="dex-stat"><strong>${(health.account_messages_per_second || 0).toFixed(1)}</strong><small>account updates / sec</small></div><div class="dex-stat"><strong>${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}</strong><small>subscriptions acknowledged / requested / desired</small></div></div><div class="dex-route-funnel"><strong>Route profitability · cumulative since startup</strong><div class="dex-stat-grid route-funnel-grid"><div class="dex-stat"><strong id="route-funnel-checked">${Number(health.route_profitability_funnel_total?.checked || 0).toLocaleString()}</strong><small>routes checked</small></div><div class="dex-stat"><strong id="route-funnel-ready">${Number(health.route_profitability_funnel_total?.quote_ready || 0).toLocaleString()}</strong><small>quote-ready</small></div><div class="dex-stat"><strong id="route-funnel-marginal">${Number(health.route_profitability_funnel_total?.positive_marginal || 0).toLocaleString()}</strong><small>positive marginal</small></div><div class="dex-stat"><strong id="route-funnel-budget">${Number(health.route_profitability_funnel_total?.after_wallet_budget || 0).toLocaleString()}</strong><small>budget available</small></div><div class="dex-stat"><strong id="route-funnel-prefilter">${Number(health.route_profitability_funnel_total?.after_network_prefilter || 0).toLocaleString()}</strong><small>not rejected by cached-fee prefilter</small></div><div class="dex-stat"><strong id="route-funnel-search">${Number(health.route_profitability_funnel_total?.quote_search_started || 0).toLocaleString()}</strong><small>quote searches started</small></div><div class="dex-stat"><strong id="route-funnel-quoteable">${Number(health.route_profitability_funnel_total?.quoteable_size_found || 0).toLocaleString()}</strong><small>had quoteable size</small></div><div class="dex-stat"><strong id="route-funnel-gross">${Number(health.route_profitability_funnel_total?.positive_gross || 0).toLocaleString()}</strong><small>positive gross quote</small></div><div class="dex-stat"><strong id="route-funnel-fees">${Number(health.route_profitability_funnel_total?.fee_available || 0).toLocaleString()}</strong><small>positive gross + fee data</small></div><div class="dex-stat"><strong id="route-funnel-base">${Number(health.route_profitability_funnel_total?.positive_after_base_fee || 0).toLocaleString()}</strong><small>positive after base fee</small></div><div class="dex-stat"><strong id="route-funnel-priority">${Number(health.route_profitability_funnel_total?.positive_after_priority_fee || 0).toLocaleString()}</strong><small>positive after priority fee</small></div></div></div><div class="dex-source-line"><strong>Route funnel drop-offs:</strong> not quote-ready ${Math.max(0, Number(health.route_profitability_funnel_total?.checked || 0) - Number(health.route_profitability_funnel_total?.quote_ready || 0)).toLocaleString()} · no wallet budget ${Number(health.route_profitability_funnel_total?.skipped_wallet_budget || 0).toLocaleString()} · marginal prefilter ${Number(health.route_profitability_funnel_total?.skipped_marginal_prefilter || 0).toLocaleString()} · cached-fee prefilter ${Number(health.route_profitability_funnel_total?.skipped_network_prefilter || 0).toLocaleString()} · no quoteable size ${Number(health.route_profitability_funnel_total?.no_quoteable_size || 0).toLocaleString()} · quote search skipped ${Number(health.route_profitability_funnel_total?.quote_search_skipped || 0).toLocaleString()} · quoteable but no positive gross ${Number(health.route_profitability_funnel_total?.quoteable_but_no_positive_gross || 0).toLocaleString()}</div><div class="dex-source-line"><strong>Base-fee impact:</strong> <span id="route-base-fee-telemetry">waiting for positive-gross quotes with fee data</span></div><div class="dex-source-line"><strong>Quote-size failures:</strong> <span id="route-quoteability-blockers">waiting for failed complete-route quote searches</span></div><div class="dex-route-funnel"><strong>Execution eligibility · continuation of positive-after-priority routes</strong> <span id="auto-route-mode">Cumulative evaluation counts · since startup</span><div class="dex-stat-grid"><div class="dex-stat"><strong id="auto-route-priority">0</strong><small>positive after priority fee</small></div><div class="dex-stat"><strong id="auto-route-wsol">0</strong><small>wSOL cycles</small></div><div class="dex-stat"><strong id="auto-route-fresh">0</strong><small>fresh results</small></div><div class="dex-stat"><strong id="auto-route-all-in">0</strong><small>full-cost route result available</small></div><div class="dex-stat"><strong id="auto-route-minimum">0</strong><small>meet configured profit minimum</small></div><div class="dex-stat"><strong id="auto-route-supported">0</strong><small>supported swap shapes</small></div><div class="dex-stat"><strong id="auto-route-attempt">0</strong><small>would enter execution queue</small></div></div><div class="dex-source-line"><strong>First failed gate:</strong> <span id="auto-route-drops">waiting for route evaluations</span></div><div class="dex-source-line">Queue eligibility is the static route check. Live account and token-program checks, priority-fee freshness, capped-size re-quote, rent limits, and transaction simulation happen after queueing.</div></div><details class="dex-data-details"><summary>Data coverage</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Source:</strong> the finder records supported pools. The listener allocates account subscriptions to complete circular routes in the mint-pool graph.</div><div class="dex-source-line"><strong>Limits:</strong> live token balances are shown when reserve snapshots are available; these are token amounts, not USD liquidity. 24h volume and transaction history may be unavailable.</div><div class="dex-source-line"><strong>Pool fees:</strong> ${knownFees} of ${totalFeeRows} shown pools have a fee decoded from subscribed state; unknown fees are left blank.</div><div class="dex-source-line"><strong>Pool programs:</strong> ${Object.entries(health.dexes || {}).map(([name, count]) => `${escapeHtml(name)} ${count}`).join(' · ') || 'waiting for qualifying pools'}</div><div class="dex-source-line"><strong>Route progress:</strong> <span id="route-progress">${formatRouteProgress(health)}</span></div><div class="dex-source-line"><strong>First quote blocker per pool:</strong> <span id="route-blockers">${formatRouteBlockers(health.route_blocker_counts)}</span></div><div class="dex-source-line"><strong>Account feed replies:</strong> <span id="initial-account-data">${formatAccountDataCoverage(health.account_data_coverage)}</span></div><div class="dex-source-line"><strong>Notification data:</strong> <span id="notification-data"> ${health.account_notification_bytes_per_second == null ? 'waiting for measurements' : `${(health.account_notification_bytes_per_second * 8 / 1_000_000).toFixed(2)} Mbit/s (${(health.account_notification_bytes_per_second / 1024).toFixed(1)} KiB/s)`} received from account updates; average ${health.account_messages_per_second > 0 ? `${(health.account_notification_bytes_per_second / health.account_messages_per_second).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.</span></div><div class="dex-source-line"><strong>Connections by provider:</strong> <span id="provider-status">${formatProviderStatus(health.account_provider_status)}</span></div><div class="dex-source-line"><strong>Feed accounting:</strong> <span id="feed-accounting">${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.</span></div><div class="dex-source-line"><strong>Requested feeds by type:</strong> <span id="feed-types">${Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(' · ') || 'waiting for account subscriptions'}</span></div><div class="dex-source-line"><strong>Requested feeds by pool type:</strong> <span id="feed-dex">${Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)}: ${Object.entries(counts).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions'}</span></div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}</div></details>`;
-        renderAutoRouteScan(health.auto_route_scan_totals);
-        renderBaseFeeTelemetry(health.route_profitability_funnel_total, health.route_base_fee_telemetry);
-        renderQuoteabilityBlockers(health.route_quoteability_blockers_total);
+        if (!$('dex-summary').querySelector('#route-funnel-checked')) {
+        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>finder pools</small></div><div class="dex-stat"><strong>${(health.listener_eligible_pools || 0).toLocaleString()}</strong><small>cycle-eligible pools</small></div><div class="dex-stat"><strong>${(health.selected_pool_count || rows.length).toLocaleString()}</strong><small>selected pools</small></div><div class="dex-stat"><strong>${(health.unique_tokens || 0).toLocaleString()}</strong><small>mints in cycles</small></div><div class="dex-stat"><strong>${(health.account_messages_per_second || 0).toFixed(1)}</strong><small>account updates / sec</small></div><div class="dex-stat"><strong>${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}</strong><small>subscriptions acknowledged / requested / desired</small></div></div><div class="dex-route-funnel"><strong>Route profitability · cumulative since startup</strong><div class="dex-stat-grid route-funnel-grid"><div class="dex-stat"><strong id="route-funnel-checked">0</strong><small>routes checked</small></div><div class="dex-stat"><strong id="route-funnel-ready">0</strong><small>quote-ready</small></div><div class="dex-stat"><strong id="route-funnel-marginal">0</strong><small>positive marginal</small></div><div class="dex-stat"><strong id="route-funnel-budget">0</strong><small>budget available</small></div><div class="dex-stat"><strong id="route-funnel-prefilter">0</strong><small>after cached-fee prefilter</small></div><div class="dex-stat"><strong id="route-funnel-search">0</strong><small>quote searches</small></div><div class="dex-stat"><strong id="route-funnel-quoteable">0</strong><small>quoteable size</small></div><div class="dex-stat"><strong id="route-funnel-gross">0</strong><small>positive gross</small></div><div class="dex-stat"><strong id="route-funnel-fees">0</strong><small>gross + fee data</small></div><div class="dex-stat"><strong id="route-funnel-base">0</strong><small>positive after base fee</small></div><div class="dex-stat"><strong id="route-funnel-priority">0</strong><small>positive after priority fee</small></div><div class="dex-stat"><strong id="auto-route-all-in">0</strong><small>full-cost result</small></div><div class="dex-stat"><strong id="auto-route-minimum">0</strong><small>meet profit minimum</small></div><div class="dex-stat"><strong id="auto-route-supported">0</strong><small>supported swap shape</small></div><div class="dex-stat"><strong id="auto-route-attempt">0</strong><small>would enter execution queue</small></div></div><div class="dex-source-line dex-route-reasons"><strong>Why no full-cost quote?</strong> <span id="auto-route-all-in-reasons">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Execution funnel drop-offs:</strong> <span id="auto-route-drops">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Best profit candidate:</strong> <span id="route-funnel-best-gross">waiting for candidate quotes</span></div></div><details class="dex-data-details"><summary>Data coverage</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Source:</strong> the finder records supported pools. The listener allocates account subscriptions to complete circular routes in the mint-pool graph.</div><div class="dex-source-line"><strong>Limits:</strong> live token balances are shown when reserve snapshots are available; these are token amounts, not USD liquidity. 24h volume and transaction history may be unavailable.</div><div class="dex-source-line"><strong>Pool fees:</strong> ${knownFees} of ${totalFeeRows} shown pools have a fee decoded from subscribed state; unknown fees are left blank.</div><div class="dex-source-line"><strong>Pool programs:</strong> ${Object.entries(health.dexes || {}).map(([name, count]) => `${escapeHtml(name)} ${count}`).join(' · ') || 'waiting for qualifying pools'}</div><div class="dex-source-line"><strong>Route progress:</strong> <span id="route-progress">${formatRouteProgress(health)}</span></div><div class="dex-source-line"><strong>First quote blocker per pool:</strong> <span id="route-blockers">${formatRouteBlockers(health.route_blocker_counts)}</span></div><div class="dex-source-line"><strong>Account feed replies:</strong> <span id="initial-account-data">${formatAccountDataCoverage(health.account_data_coverage)}</span></div><div class="dex-source-line"><strong>Notification data:</strong> <span id="notification-data"> ${health.account_notification_bytes_per_second == null ? 'waiting for measurements' : `${(health.account_notification_bytes_per_second * 8 / 1_000_000).toFixed(2)} Mbit/s (${(health.account_notification_bytes_per_second / 1024).toFixed(1)} KiB/s)`} received from account updates; average ${health.account_messages_per_second > 0 ? `${(health.account_notification_bytes_per_second / health.account_messages_per_second).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.</span></div><div class="dex-source-line"><strong>Connections by provider:</strong> <span id="provider-status">${formatProviderStatus(health.account_provider_status)}</span></div><div class="dex-source-line"><strong>Feed accounting:</strong> <span id="feed-accounting">${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.</span></div><div class="dex-source-line"><strong>Requested feeds by type:</strong> <span id="feed-types">${Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(' · ') || 'waiting for account subscriptions'}</span></div><div class="dex-source-line"><strong>Requested feeds by pool type:</strong> <span id="feed-dex">${Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)}: ${Object.entries(counts).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions'}</span></div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}</div></details>`;
+        } else {
+          const values = [health.discovered_pools, health.listener_eligible_pools, health.selected_pool_count ?? rows.length, health.unique_tokens, health.account_messages_per_second, `${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}`];
+          $('dex-summary').querySelectorAll('.dex-stat-grid:first-child .dex-stat strong').forEach((node, index) => { if (values[index] !== undefined && values[index] !== null) node.textContent = index === 4 ? Number(values[index]).toFixed(1) : typeof values[index] === 'number' ? values[index].toLocaleString() : values[index]; });
+          renderRouteFunnel(health.route_profitability_funnel_total);
+        }
+        if (health.auto_route_scan_totals) renderAutoRouteScan(health.auto_route_scan_totals);
+        if (health.route_profitability_funnel_total || health.route_base_fee_telemetry) renderBaseFeeTelemetry(health.route_profitability_funnel_total, health.route_base_fee_telemetry);
+        if (health.route_quoteability_blockers_total) renderQuoteabilityBlockers(health.route_quoteability_blockers_total);
         const routeFunnelGrid = $('dex-summary').querySelector('.route-funnel-grid');
         if (routeFunnelGrid) routeFunnelGrid.scrollLeft = routeFunnelScrollLeft;
-        $('dex-summary').querySelector('.dex-data-details').open = dataCoverageOpen;
+        const dataDetails = $('dex-summary').querySelector('.dex-data-details');
+        if (dataDetails) dataDetails.open = dataCoverageOpen;
         if (!rows.length && !opportunities.length && !indicativeOpportunities.length) {
           $('dex-body').innerHTML = '<div class="empty">No DEX pool observations yet.</div>';
           $('dex-opportunities').innerHTML = '';
@@ -905,7 +1254,10 @@
               const path = (cycle.mints || []).map(mint => symbols.get(mint) || mint.slice(0, 8)).join(' → ');
               const poolList = cycle.pools.map(pool => pool.slice(0, 8) + '…').join(' · ');
               const colorClass = !estimate || !estimate.all_in_available ? 'unquoted' : profit > 0 ? 'profitable' : 'unprofitable';
-              const quote = !estimate ? 'No quote estimate for this cycle'
+              const waitingForPoolState = cycle.pools.some(pool => edgeByPool.get(pool)?.quote_ready === false);
+              const quote = !estimate ? waitingForPoolState
+                ? 'Waiting for route pools to become quote-ready'
+                : 'No quote estimate for this cycle'
                 : estimate.evm_quote ? `Indicative quote: ${Number(estimate.amount_in).toLocaleString()} ${escapeHtml(estimate.token_symbol)} in → ${Number(estimate.amount_out).toLocaleString()} ${escapeHtml(estimate.token_symbol)} out · ${Number(estimate.profit_pct) >= 0 ? '+' : ''}${Number(estimate.profit_pct).toFixed(4)}% before gas`
                 : estimate.all_in_available
                   ? `Quoted: ${amount(estimate.best_size)} ${symbols.get(cycle.mints[0]) || 'SOL'} in → ${amount(estimate.amount_out)} ${symbols.get(cycle.mints[cycle.mints.length - 1]) || 'SOL'} out · net profit ${solAmount(profit)} (${netBps(estimate.return_bps)}) · network fee ${solAmount(estimate.network_fee_sol)}`
@@ -1020,7 +1372,7 @@
         const nodes=allNodes.filter(node=>!visibleMintSet||visibleMintSet.has(node.mint)), edges=allEdges.filter(edge=>!visiblePoolSet||visiblePoolSet.has(edge.pool));
         const baseSymbol=graph.base_symbol||'wSOL';
         const baseLabel=$('route-base-label'); if(baseLabel)baseLabel.textContent=`Route base: ${baseSymbol}`;
-        $('route-map-status').textContent = `${edges.length.toLocaleString()}${onlySelected?' selected route pools':' relevant cycle pools'} · ${(graph.cycles||[]).length.toLocaleString()} routes · ${nodes.length.toLocaleString()} mints · ${baseSymbol} base · ≤${$('route-cycle-depth').value} hops`;
+        $('route-map-status').textContent = `${edges.length.toLocaleString()}${onlySelected?' selected route pools':' relevant cycle pools'} · ${(graph.cycles||[]).length.toLocaleString()} routes · ${nodes.length.toLocaleString()} mints · ${baseSymbol} base`;
         if (!allNodes.length) return;
         let pos;
         const topologyKey=routeTopologyKey(allNodes,allEdges,graph.base_mint||'So11111111111111111111111111111111111111112');
@@ -1063,16 +1415,16 @@
         const metrics={core:mints.map(n=>core.get(n.mint)||0),neighbors:mints.map(n=>[...(adjacency.get(n.mint)||[])].filter(m=>m!==root).length),pools:mints.map(n=>Math.log1p(poolCounts.get(n.mint)||0)),routes:mints.map(n=>Math.log1p(routeCounts.get(n.mint)||0))};
         const normalized={}; Object.entries(metrics).forEach(([key,values])=>{const lo=Math.min(...values),hi=Math.max(...values);normalized[key]=values.map(v=>(v-lo)/Math.max(1e-9,hi-lo));});
         const radii=new Map(mints.map((node,i)=>{const score=Object.entries(centralityWeights).reduce((s,[k,w])=>s+w*normalized[k][i],0);return [node.mint,maxRadius-(maxRadius-minRadius)*score];}));
-        const communities=routeCommunities(allNodes.map(node=>node.mint),allEdges,root);
-        // Mints whose shortest route from the root is exactly two hops share a
-        // radial family. One-hop spokes and more distant communities stay intact.
-        const twoHopMints=allNodes.map(node=>node.mint).filter(mint=>mint!==root&&distance.get(mint)===2);
-        if(twoHopMints.length>1){
-          const twoHopSet=new Set(twoHopMints),merged=twoHopMints;
-          const remaining=communities.map(group=>group.filter(mint=>!twoHopSet.has(mint))).filter(group=>group.length);
-          communities.splice(0,communities.length,...remaining,merged.sort());
-          communities.sort((a,b)=>a[0].localeCompare(b[0]));
-        }
+        // A mint can have a direct SOL pool and still belong to a two-hop family
+        // through a one-hop intermediary such as USDC. Group those with all other
+        // mints at shortest distance two; isolated direct spokes share one family.
+        const twoHopMints=mints.map(node=>node.mint).filter(mint=>
+          distance.get(mint)===2 || (distance.get(mint)===1&&[...(adjacency.get(mint)||[])].some(neighbor=>neighbor!==root&&distance.get(neighbor)===1))
+        ).sort();
+        const isolatedSpokes=mints.map(node=>node.mint).filter(mint=>distance.get(mint)===1&&(adjacency.get(mint)?.size||0)===1).sort();
+        const connectedSpokes=mints.map(node=>node.mint).filter(mint=>distance.get(mint)===1&&!twoHopMints.includes(mint)&&!isolatedSpokes.includes(mint)).sort();
+        const fartherMints=mints.map(node=>node.mint).filter(mint=>(distance.get(mint)||0)>2).sort();
+        const communities=[...connectedSpokes.map(mint=>[mint]),isolatedSpokes,twoHopMints,fartherMints].filter(group=>group.length);
         const communityOf=new Map(); communities.forEach((group,index)=>group.forEach(mint=>communityOf.set(mint,index)));
         const angularAdj=new Map(mints.map(node=>[node.mint,new Set()]));
         allEdges.forEach(edge=>{if(edge.source!==root&&edge.target!==root){angularAdj.get(edge.source)?.add(edge.target);angularAdj.get(edge.target)?.add(edge.source);}});
@@ -1216,8 +1568,7 @@
         });
         ctx.restore();
       }
-      (()=>{const c=$('route-map-canvas');let drag=null,frame=0,moved=false;const paint=()=>{if(frame)return;frame=requestAnimationFrame(()=>{frame=0;drawRouteMap(routeMapState.graph);});};const zoom=(factor,px=c.clientWidth/2,py=c.clientHeight/2)=>{const s=routeMapState.scale,next=Math.max(.25,Math.min(8,s*factor)),ratio=next/s;routeMapState.x=px-(px-routeMapState.x)*ratio;routeMapState.y=py-(py-routeMapState.y)*ratio;routeMapState.scale=next;paint();};const showMint=mint=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedPool=null;routeMapState.selectedMint=routeMapState.selectedMint===mint?null:mint;const node=routeMapState.graph.nodes.find(n=>n.mint===mint);const connected=routeMapState.graph.edges.filter(e=>e.source===mint||e.target===mint);const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.mints?.includes(mint));const label=node?.symbol||mint;const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(label)}</strong> · ${connected.length} connected pool${connected.length===1?'':'s'}<div class="muted" style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(mint)}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>escapeHtml(cycle.id)).join(', '):'none'}</div>${connected.slice(0,50).map(e=>`<div>${escapeHtml(e.dex)} · ${escapeHtml(e.pool)} · ${e.quote_ready?'quote-ready':e.live?'subscription acknowledged':e.selected?'selected':'not selected'} · ${cycles.filter(cycle=>cycle.pools.includes(e.pool)).map(cycle=>escapeHtml(cycle.id)).join(', ')||'no route'}</div>`).join('')}${connected.length>50?`<div class="muted">Showing first 50 pools</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};const showPool=pool=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedMint=null;routeMapState.selectedPool=routeMapState.selectedPool===pool?null:pool;pool=routeMapState.selectedPool||pool;const edge=routeMapState.graph.edges.find(item=>item.pool===pool);if(!edge)return;routeMapState.selectedPool=pool;routeMapState.selectedMint=null;const row=routeMapState.marketRows.find(item=>item.pool_address===pool)||{};const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.pools.includes(pool));const reasons=[edge.quote_blocker,row.quote_unavailable_reason].filter(Boolean);const uniqueReasons=[...new Set(reasons)];const relatedRoutes=routeMapState.estimates.filter(route=>(route.pool_addresses||[]).includes(pool));const availableRouteCount=relatedRoutes.filter(route=>route.all_in_available).length;const routeReasons=[...new Set(relatedRoutes.filter(route=>!route.all_in_available).map(route=>route.all_in_unavailable_reason).filter(Boolean))];const status=edge.quote_ready?'quote-ready':edge.live?'subscription acknowledged':edge.selected?'selected for monitoring':'not selected';const nodeMap=new Map((routeMapState.graph.nodes||[]).map(node=>[node.mint,node.symbol||node.mint.slice(0,8)]));const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(edge.dex||row.dex_id||'Pool')}</strong> · ${escapeHtml(status)}<div style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(pool)}</div><div>${escapeHtml(nodeMap.get(edge.source)||edge.source)} ↔ ${escapeHtml(nodeMap.get(edge.target)||edge.target)}</div><div><strong>Fee:</strong> ${(edge.pool_fee_bps??row.pool_fee_bps)==null?'unknown':`${Number(edge.pool_fee_bps??row.pool_fee_bps).toFixed(2)} bps${(edge.pool_fee_source||row.pool_fee_source)?' · '+escapeHtml(edge.pool_fee_source||row.pool_fee_source):''}`}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>escapeHtml(cycle.id)).join(', '):'none'}</div><div><strong>Direct pool quote:</strong> ${uniqueReasons.length?uniqueReasons.map(escapeHtml).join(' · '):edge.quote_ready?'checks passed':edge.selected?(edge.live?'waiting for account snapshot or other quote inputs':'waiting for subscription acknowledgement'):'not selected for monitoring'}</div><div><strong>Available route estimates:</strong> ${availableRouteCount}</div>${routeReasons.length?`<div><strong>Route estimate blockers:</strong> ${routeReasons.map(escapeHtml).join(' · ')}</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};c.addEventListener('wheel',e=>{e.preventDefault();const r=c.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);},{passive:false});c.addEventListener('pointerdown',e=>{if(e.button!==0)return;drag={x:e.clientX-routeMapState.x,y:e.clientY-routeMapState.y,startX:e.clientX,startY:e.clientY};moved=false;c.classList.add('dragging');c.setPointerCapture(e.pointerId);});c.addEventListener('pointermove',e=>{if(!drag)return;if(Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)moved=true;routeMapState.x=e.clientX-drag.x;routeMapState.y=e.clientY-drag.y;paint();});c.addEventListener('pointerup',e=>{if(drag&&!moved){const r=c.getBoundingClientRect(),x=(e.clientX-r.left-routeMapState.x)/routeMapState.scale,y=(e.clientY-r.top-routeMapState.y)/routeMapState.scale;let nearestMint=null,mintDistance=10/routeMapState.scale;routeMapState.positions.forEach((p,mint)=>{const d=Math.hypot(p.x-x,p.y-y);if(d<mintDistance){nearestMint=mint;mintDistance=d;}});if(nearestMint)showMint(nearestMint);else{const pointDistance=(p,a,b)=>{const dx=b.x-a.x,dy=b.y-a.y,length=dx*dx+dy*dy;if(!length)return Math.hypot(p.x-a.x,p.y-a.y);const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/length));return Math.hypot(p.x-(a.x+t*dx),p.y-(a.y+t*dy));};let nearestPool=null,distance=6/routeMapState.scale;routeMapState.edgeSegments.forEach(segment=>{let d;if(segment.control){let previous=segment.start;d=Infinity;for(let step=1;step<=16;step++){const t=step/16,u=1-t,current={x:u*u*segment.start.x+2*u*t*segment.control.x+t*t*segment.end.x,y:u*u*segment.start.y+2*u*t*segment.control.y+t*t*segment.end.y};d=Math.min(d,pointDistance({x,y},previous,current));previous=current;}}else d=pointDistance({x,y},segment.start,segment.end);if(d<distance){nearestPool=segment.pool;distance=d;}});if(nearestPool)showPool(nearestPool);}}drag=null;moved=false;c.classList.remove('dragging');});c.addEventListener('pointercancel',()=>{drag=null;moved=false;c.classList.remove('dragging');});$('route-zoom-in').onclick=()=>zoom(1.25);$('route-zoom-out').onclick=()=>zoom(.8);$('route-reset').onclick=()=>{routeMapState.scale=1;routeMapState.x=0;routeMapState.y=0;paint();};window.addEventListener('resize',paint);})();
-      $('route-cycle-depth').addEventListener('change',e=>{const depth=Math.max(2,Math.min(4,Number(e.target.value)||4));e.target.value=depth;localStorage.setItem('routeCycleDepth',String(depth));if(state.socket?.readyState===WebSocket.OPEN)state.socket.send(JSON.stringify({type:'route_cycle_depth',depth}));});
+      (()=>{const c=$('route-map-canvas');let drag=null,frame=0,moved=false;const paint=()=>{if(frame)return;frame=requestAnimationFrame(()=>{frame=0;drawRouteMap(routeMapState.graph);});};const zoom=(factor,px=c.clientWidth/2,py=c.clientHeight/2)=>{const s=routeMapState.scale,next=Math.max(.25,Math.min(8,s*factor)),ratio=next/s;routeMapState.x=px-(px-routeMapState.x)*ratio;routeMapState.y=py-(py-routeMapState.y)*ratio;routeMapState.scale=next;paint();};const showMint=mint=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedPool=null;routeMapState.selectedMint=routeMapState.selectedMint===mint?null:mint;const node=routeMapState.graph.nodes.find(n=>n.mint===mint);const connected=routeMapState.graph.edges.filter(e=>e.source===mint||e.target===mint);const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.mints?.includes(mint));const label=node?.symbol||mint;const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(label)}</strong> · ${connected.length} connected pool${connected.length===1?'':'s'}<div class="muted" style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(mint)}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>escapeHtml(cycle.id)).join(', '):'none'}</div>${connected.slice(0,50).map(e=>`<div>${escapeHtml(e.dex)} · ${escapeHtml(e.pool)} · ${e.quote_ready?'quote-ready':e.live?'subscription acknowledged':e.selected?'selected':'not selected'} · ${cycles.filter(cycle=>cycle.pools.includes(e.pool)).map(cycle=>escapeHtml(cycle.id)).join(', ')||'no route'}</div>`).join('')}${connected.length>50?`<div class="muted">Showing first 50 pools</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};const showPool=pool=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedMint=null;routeMapState.selectedPool=routeMapState.selectedPool===pool?null:pool;pool=routeMapState.selectedPool||pool;const edge=routeMapState.graph.edges.find(item=>item.pool===pool);if(!edge)return;routeMapState.selectedPool=pool;routeMapState.selectedMint=null;const row=routeMapState.marketRows.find(item=>item.pool_address===pool)||{};const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.pools.includes(pool));const reasons=[edge.quote_blocker,edge.quote_ready?null:row.quote_unavailable_reason].filter(Boolean);const uniqueReasons=[...new Set(reasons)];const relatedRoutes=routeMapState.estimates.filter(route=>(route.pool_addresses||[]).includes(pool));const availableRouteCount=relatedRoutes.filter(route=>route.all_in_available).length;const routeReasons=[...new Set(relatedRoutes.filter(route=>!route.all_in_available).map(route=>route.all_in_unavailable_reason).filter(Boolean))];const status=edge.quote_ready?'quote-ready':edge.live?'subscription acknowledged':edge.selected?'selected for monitoring':'not selected';const nodeMap=new Map((routeMapState.graph.nodes||[]).map(node=>[node.mint,node.symbol||node.mint.slice(0,8)]));const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(edge.dex||row.dex_id||'Pool')}</strong> · ${escapeHtml(status)}<div style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(pool)}</div><div>${escapeHtml(nodeMap.get(edge.source)||edge.source)} ↔ ${escapeHtml(nodeMap.get(edge.target)||edge.target)}</div><div><strong>Fee:</strong> ${(edge.pool_fee_bps??row.pool_fee_bps)==null?'unknown':`${Number(edge.pool_fee_bps??row.pool_fee_bps).toFixed(2)} bps${(edge.pool_fee_source||row.pool_fee_source)?' · '+escapeHtml(edge.pool_fee_source||row.pool_fee_source):''}`}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>escapeHtml(cycle.id)).join(', '):'none'}</div><div><strong>Direct pool quote:</strong> ${uniqueReasons.length?uniqueReasons.map(escapeHtml).join(' · '):edge.quote_ready?'checks passed':edge.selected?(edge.live?'waiting for account snapshot or other quote inputs':'waiting for subscription acknowledgement'):'not selected for monitoring'}</div><div><strong>Available route estimates:</strong> ${availableRouteCount}</div>${routeReasons.length?`<div><strong>Route estimate blockers:</strong> ${routeReasons.map(escapeHtml).join(' · ')}</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};c.addEventListener('wheel',e=>{e.preventDefault();const r=c.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);},{passive:false});c.addEventListener('pointerdown',e=>{if(e.button!==0)return;drag={x:e.clientX-routeMapState.x,y:e.clientY-routeMapState.y,startX:e.clientX,startY:e.clientY};moved=false;c.classList.add('dragging');c.setPointerCapture(e.pointerId);});c.addEventListener('pointermove',e=>{if(!drag)return;if(Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)moved=true;routeMapState.x=e.clientX-drag.x;routeMapState.y=e.clientY-drag.y;paint();});c.addEventListener('pointerup',e=>{if(drag&&!moved){const r=c.getBoundingClientRect(),x=(e.clientX-r.left-routeMapState.x)/routeMapState.scale,y=(e.clientY-r.top-routeMapState.y)/routeMapState.scale;let nearestMint=null,mintDistance=10/routeMapState.scale;routeMapState.positions.forEach((p,mint)=>{const d=Math.hypot(p.x-x,p.y-y);if(d<mintDistance){nearestMint=mint;mintDistance=d;}});if(nearestMint)showMint(nearestMint);else{const pointDistance=(p,a,b)=>{const dx=b.x-a.x,dy=b.y-a.y,length=dx*dx+dy*dy;if(!length)return Math.hypot(p.x-a.x,p.y-a.y);const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/length));return Math.hypot(p.x-(a.x+t*dx),p.y-(a.y+t*dy));};let nearestPool=null,distance=6/routeMapState.scale;routeMapState.edgeSegments.forEach(segment=>{let d;if(segment.control){let previous=segment.start;d=Infinity;for(let step=1;step<=16;step++){const t=step/16,u=1-t,current={x:u*u*segment.start.x+2*u*t*segment.control.x+t*t*segment.end.x,y:u*u*segment.start.y+2*u*t*segment.control.y+t*t*segment.end.y};d=Math.min(d,pointDistance({x,y},previous,current));previous=current;}}else d=pointDistance({x,y},segment.start,segment.end);if(d<distance){nearestPool=segment.pool;distance=d;}});if(nearestPool)showPool(nearestPool);}}drag=null;moved=false;c.classList.remove('dragging');});c.addEventListener('pointercancel',()=>{drag=null;moved=false;c.classList.remove('dragging');});$('route-zoom-in').onclick=()=>zoom(1.25);$('route-zoom-out').onclick=()=>zoom(.8);$('route-reset').onclick=()=>{routeMapState.scale=1;const rect=c.getBoundingClientRect(),root=routeMapState.graph.base_mint||'So11111111111111111111111111111111111111112',position=routeMapState.positions.get(root);routeMapState.x=position?rect.width/2-position.x:0;routeMapState.y=position?rect.height/2-position.y:0;paint();};window.addEventListener('resize',paint);})();
       $('route-only-selected').addEventListener('change',()=>drawRouteMap(routeMapState.graph));
       $('route-edge-color').addEventListener('change',()=>drawRouteMap(routeMapState.graph));
       $('route-list-sort').addEventListener('change',()=>renderRouteCycles(routeMapState.graph, routeMapState.estimates));
@@ -1228,7 +1579,16 @@
         routeMapState.marketRows=rows;
         routeMapState.drawCache=null;
         const latestByPool=new Map(rows.map(row=>[row.pool_address,row]));
-        (dex.route_graph?.edges||[]).forEach(edge=>{const latest=latestByPool.get(edge.pool);if(latest)edge.live=latest.source==='solana-account-notification';});
+        (dex.route_graph?.edges||[]).forEach(edge=>{
+          const latest=latestByPool.get(edge.pool);
+          if(!latest)return;
+          if(latest.selected!==undefined)edge.selected=Boolean(latest.selected);
+          // Incremental market rows can omit `source`; preserve the graph's last
+          // known live state unless the update explicitly carries one.
+          if(latest.live!==undefined)edge.live=Boolean(latest.live);
+          else if(latest.source!==undefined)edge.live=latest.source==='solana-account-notification';
+          if(latest.quote_ready!==undefined)edge.quote_ready=Boolean(latest.quote_ready);
+        });
         renderRouteCycles(dex.route_graph||routeMapState.graph, dex.opportunities || payload.dex_opportunities || []);
         drawRouteMap(dex.route_graph||routeMapState.graph);
         const groups = new Map([...affectedMints].map(mint => [mint, {mint, symbol: mint.slice(0, 8), pools: []}]));
@@ -1452,24 +1812,33 @@
       let freshnessStartupBatchPending = false;
       function connectQuotes(provider = providers.get(activeProviderId)) {
         if (!provider) return;
+        const connection = providerConnections.get(provider.id) || {provider};
+        if (
+          connection.socket &&
+          (connection.socket.readyState === WebSocket.OPEN ||
+            connection.socket.readyState === WebSocket.CONNECTING)
+        ) return;
         if (quoteReconnectTimer !== null) {
           clearTimeout(quoteReconnectTimer);
           quoteReconnectTimer = null;
         }
         const wsBase = socketUrl('/ws/quotes', provider);
         const socket = new WebSocket(`${wsBase}${wsBase.includes('?') ? '&' : '?'}chain_id=${encodeURIComponent(provider.id)}`);
-        const connection = providerConnections.get(provider.id) || {provider};
         connection.socket = socket;
         providerConnections.set(provider.id, connection);
         if (provider.id === activeProviderId) state.socket = socket;
         const label = state.config?.centralized_enabled === false ? 'DEX market monitor connected' : 'Live exchange feed connected';
-        socket.onopen = () => { if (provider.id !== activeProviderId) return; freshnessStartupBatchPending = true; setConnection('live', label); sendVisibleSymbols(); const savedDepth=Math.max(2,Math.min(4,Number(localStorage.getItem('routeCycleDepth')||$('route-cycle-depth').value))); $('route-cycle-depth').value=savedDepth; socket.send(JSON.stringify({type:'route_base_mints',mints:null})); socket.send(JSON.stringify({type:'route_cycle_depth',depth:savedDepth})); };
+        socket.onopen = () => { connection.initialPoolBatchPending = true; if (provider.id !== activeProviderId) return; freshnessStartupBatchPending = true; setConnection('live', label); sendVisibleSymbols(); socket.send(JSON.stringify({type:'route_base_mints',mints:null})); };
         socket.onmessage = event => {
           connection.lastMessage = JSON.parse(event.data);
+          const message = connection.lastMessage;
+          const hasMarkets = ['dex_markets', 'dashboard_update'].includes(message.type) && (message.markets || []).length > 0;
+          const isInitialPoolSnapshot = Boolean(connection.initialPoolBatchPending && hasMarkets);
+          if (!message.type && Array.isArray(message.dex_markets)) connection.initialPoolBatchPending = false;
+          if (hasMarkets) connection.initialPoolBatchPending = false;
           if (provider.id !== activeProviderId) return;
           setConnection('live', label);
-          const message = connection.lastMessage;
-          if (message.type === 'route_estimates') {
+          if (message.type === 'route_estimates' || message.type === 'dashboard_update') {
             if (state.lastPayload?.dex?.health) {
               const health = {...state.lastPayload.dex.health};
               if (message.route_profitability_funnel_total) {
@@ -1490,26 +1859,60 @@
               }
               state.lastPayload.dex = {...state.lastPayload.dex, health};
             }
-            if (!(message.routes || []).length) return;
-            const byId = new Map(routeMapState.estimates.map(route => [route.route_id, route]));
-            (message.routes || []).forEach(route => byId.set(route.route_id, {...route, stale: false}));
-            routeMapState.estimates = [...byId.values()];
-            if (state.lastPayload) {
-              state.lastPayload.dex = {...(state.lastPayload.dex || {}), opportunities: routeMapState.estimates};
-              state.lastPayload.dex_opportunities = routeMapState.estimates;
+            if ((message.routes || []).length) {
+              const byId = new Map(routeMapState.estimates.map(route => [route.route_id, route]));
+              const poolAddresses = message.route_pool_addresses || [];
+              const startMints = message.route_start_mints || [];
+              const unavailableReasons = message.route_unavailable_reasons || [];
+              (message.routes || []).forEach(encoded => {
+                const route = {
+                  pool_addresses: (encoded[0] || []).map(poolId => poolAddresses[poolId]),
+                  start_mint: startMints[encoded[1]],
+                  all_in_available: encoded[2],
+                  all_in_unavailable_reason: encoded[3] == null ? null : unavailableReasons[encoded[3]],
+                  amount_in_raw: encoded[4],
+                  best_size: encoded[5],
+                  amount_out: encoded[6],
+                  net_profit_sol: encoded[7],
+                  return_bps: encoded[8],
+                  network_fee_sol: encoded[9],
+                  network_priority_fee_lamports: encoded[10],
+                  priority_fee_micro_lamports_per_cu: encoded[11],
+                  priority_fee_compute_units: encoded[12],
+                  sample_quotes: encoded[13] ? [{available: true}] : [],
+                };
+                const routeId = route.route_id || `${route.start_mint}:${(route.pool_addresses || []).join('>')}`;
+                byId.set(routeId, {...route, route_id: routeId, stale: false});
+              });
+              routeMapState.estimates = [...byId.values()];
+              if (state.lastPayload) {
+                state.lastPayload.dex = {...(state.lastPayload.dex || {}), opportunities: routeMapState.estimates};
+                state.lastPayload.dex_opportunities = routeMapState.estimates;
+              }
+              renderRouteCycles(routeMapState.graph, routeMapState.estimates);
+              drawRouteMap(routeMapState.graph);
             }
-            renderRouteCycles(routeMapState.graph, routeMapState.estimates);
-            drawRouteMap(routeMapState.graph);
-            return;
+            if (message.type === 'route_estimates') return;
           }
-          if (message.type === 'dex_markets') {
+          if (message.type === 'dex_markets' || message.type === 'dashboard_update') {
+            if (message.account_subscription_status && state.lastPayload?.dex?.route_graph) {
+              const statuses = message.account_subscription_status;
+              for (const edge of state.lastPayload.dex.route_graph.edges || []) {
+                const status = statuses[edge.pool];
+                if (status) edge.live = Boolean(status.live);
+              }
+              routeMapState.graph = state.lastPayload.dex.route_graph;
+              drawRouteMap(routeMapState.graph);
+            }
             // The first queued batch after connecting can contain startup state; keep it stale.
-            const isStartupBatch=freshnessStartupBatchPending;
-            freshnessStartupBatchPending=false;
+            if (message.type === 'dashboard_update' && !hasMarkets && !message.diagnostics) return;
+            const isStartupBatch=freshnessStartupBatchPending && hasMarkets;
+            if (hasMarkets) freshnessStartupBatchPending=false;
+            if (hasMarkets && !isInitialPoolSnapshot) recordRecentPoolUpdates(message.markets);
             if (state.lastPayload) {
               updateDexSummaryFromDiagnostics(message.diagnostics, state.lastPayload);
             }
-            message.markets.forEach(market => {
+            (message.markets || []).forEach(market => {
               state.pendingDexMarkets.set(market.market_id, market);
               const pool = market.pool_address || market.market_id?.split(':').pop();
               if (pool) {
@@ -1551,9 +1954,12 @@
           state.lastPayload = message;
           renderLive(message);
         };
-        socket.onerror = () => { if (provider.id === activeProviderId) setConnection('error', 'Feed connection problem'); };
+        socket.onerror = () => {
+          if (provider.id === activeProviderId) setConnection('error', 'Feed connection problem; reconnecting…');
+          if (socket.readyState !== WebSocket.CLOSED) socket.close();
+        };
         socket.onclose = () => {
-          if (provider.id !== activeProviderId) return;
+          if (provider.id !== activeProviderId || connection.socket !== socket) return;
           setConnection('', 'Feed disconnected; reconnecting…');
           quoteReconnectTimer = setTimeout(() => { quoteReconnectTimer = null; connectQuotes(provider); }, 1500);
         };
@@ -1614,6 +2020,7 @@
         }
       }
 
+      let walletBalanceHistoryLastLoadedAt = 0;
       async function loadWalletBalanceHistory() {
         const chart = $('wallet-balance-chart');
         if (!chart) return;
@@ -1621,6 +2028,7 @@
           const response = await fetch(apiUrl('/api/dex/wallet/history?days=30'));
           if (!response.ok) throw new Error(`History request failed (${response.status})`);
           const {snapshots = []} = await response.json();
+          walletBalanceHistoryLastLoadedAt = Date.now();
           if (!snapshots.length) {
             chart.innerHTML = '<span class="muted" style="font-size:11px;align-self:center">Collecting balance history · first sample recorded</span>';
             return;
@@ -1645,7 +2053,10 @@
           const wallet = await walletResponse.json();
           $('wallet-balance').textContent = wallet.balance_wsol == null ? 'Unavailable' : `${wallet.balance_wsol.toFixed(9)} wSOL`;
           $('wallet-address').textContent = wallet.address ? `${wallet.cluster}: ${wallet.address}${wallet.error ? ` · ${wallet.error}` : ''}` : (wallet.error || 'No signer configured');
-          if (wallet.balance_wsol != null) void loadWalletBalanceHistory();
+          if (
+            wallet.balance_wsol != null &&
+            Date.now() - walletBalanceHistoryLastLoadedAt >= 300_000
+          ) void loadWalletBalanceHistory();
         } catch (error) {
           $('wallet-balance').textContent = 'Unavailable';
           $('wallet-address').textContent = error.message;
@@ -1707,7 +2118,6 @@
           $('trade-data-note').textContent = day
             ? `RPC reconciled ${day.chain_net_count} of ${day.submitted} submitted trades in the last 24h; estimates fill gaps. Trade signer is read from each transaction and may differ from the current wallet.`
             : 'No execution ledger for the selected cluster.';
-          void refreshWalletBalance();
         } catch (error) {
           $('trade-data-note').textContent = `Trade stats could not be refreshed: ${error.message}`;
         } finally {
@@ -1726,6 +2136,13 @@
       $('load-history').addEventListener('click', loadHistory);
       function selectProvider(providerId) {
         if (!providers.has(providerId)) return;
+        if (activeProviderId !== providerId) {
+          recentPoolUpdates.length = 0;
+          mintSymbols.clear();
+          poolPreviousState.clear();
+          recentPoolSequence = 0;
+          renderRecentPoolFeed();
+        }
         activeProviderId = providerId;
         const provider = providers.get(providerId);
         document.querySelectorAll('#provider-tabs .tab').forEach(tab => tab.classList.toggle('active', tab.dataset.provider === providerId));
@@ -1753,8 +2170,7 @@
       (async function start() {
         try {
           const primaryBase = configuredApiBase;
-          const chainResponse = await fetch(apiUrl('/api/chains', {apiBase:primaryBase}));
-          const chainData = await chainResponse.json();
+          const chainData = await fetchJsonWhenReady(apiUrl('/api/chains', {apiBase:primaryBase}), 'Chain list');
           const extra = Array.isArray(window.MARKET_EXPLORER_PROVIDERS) ? window.MARKET_EXPLORER_PROVIDERS : [];
           (chainData.chains || []).forEach(chain => registerProvider(chain, primaryBase, chain.websocket_url));
           extra.forEach(item => registerProvider({id:item.id, label:item.label, capabilities:item.capabilities || {}}, item.apiBase, item.wsUrl));
@@ -1763,15 +2179,15 @@
           const firstProvider = providers.get(chainData.default_chain) || providers.values().next().value;
           activeProviderId = firstProvider.id;
           const configResults = await Promise.all([...providers.values()].map(async provider => {
-            const response = await fetch(apiUrl('/api/config', provider));
-            if (!response.ok) throw new Error(`${provider.label} configuration failed (${response.status})`);
-            provider.config = await response.json();
+            provider.config = await fetchJsonWhenReady(apiUrl('/api/config', provider), `${provider.label} configuration`);
             return provider;
           }));
           populateConfig(firstProvider.config);
           selectProvider(firstProvider.id);
           loadWalletStats();
           setInterval(loadWalletStats, 5000);
+          refreshWalletBalance();
+          setInterval(refreshWalletBalance, 5000);
           configResults.forEach(provider => connectQuotes(provider));
         } catch (error) {
           setConnection('error', `Could not load configuration: ${error.message}`);

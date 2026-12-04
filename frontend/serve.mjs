@@ -9,9 +9,13 @@ const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 createServer(async (req, res) => {
   try {
     const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
-    const file = normalize(join(root, pathname === '/' ? 'index.html' : pathname));
+    const file = normalize(join(root, pathname === '/' ? 'index.html' : `.${pathname}`));
     if (!file.startsWith(root)) throw new Error('invalid path');
+    const body = await readFile(file);
     res.writeHead(200, { 'Content-Type': types[extname(file)] || 'application/octet-stream' });
-    res.end(await readFile(file));
-  } catch { res.writeHead(404); res.end('Not found'); }
+    res.end(body);
+  } catch {
+    if (!res.headersSent) res.writeHead(404);
+    res.end('Not found');
+  }
 }).listen(port, '0.0.0.0', () => console.log(`Frontend available at http://localhost:${port}`));

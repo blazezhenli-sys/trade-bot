@@ -64,11 +64,15 @@
       <div class="row"><span>Last listener error</span><span id="error">—</span></div>
     </section>
   </div>
+  <script src="./config.js"></script>
   <script>
     const $ = selector => document.querySelector(selector);
-    const endpoint = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/quotes`;
+    const runtimeConfig = (() => { try { return JSON.parse(localStorage.getItem('marketExplorerConfig') || '{}'); } catch { return {}; } })();
+    const apiBase = String(runtimeConfig.apiBase ?? window.MARKET_EXPLORER_API_BASE ?? 'http://localhost:8501').replace(/\/$/, '');
+    const backend = new URL(apiBase);
+    const endpoint = `${backend.protocol === 'https:' ? 'wss:' : 'ws:'}//${backend.host}/ws/quotes`;
     $('#endpoint').textContent = endpoint;
-    fetch('/api/config', { cache: 'no-store' })
+    fetch(`${apiBase}/api/config`, { cache: 'no-store' })
       .then(response => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.json();

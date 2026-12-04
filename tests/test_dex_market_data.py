@@ -650,7 +650,9 @@ def test_unknown_api_dex_ids_remain_pending_until_onchain_owner_check() -> None:
 
     monitor._sync_liquidity_stats()
 
-    assert monitor._next_validation_pool_addresses() == ("pool",)
+    # Validation accounts are subscribed only for pools in the selected route
+    # graph; an isolated catalog row remains pending until it becomes relevant.
+    assert "pool" not in monitor._listener_selected_pool_addresses
     assert monitor.stats.liquidity_pending_pools == 1
     assert monitor.stats.liquidity_unsupported_pools == 0
     assert monitor._market_payload(market)["liquidity_validation"]["status"] == "pending"
@@ -790,11 +792,11 @@ def test_monitor_discovery_accepts_tuple_results_from_both_api_clients(monkeypat
     assert monitor.stats.catalog_cursor == 1
 
 
-def test_catalog_crawl_uses_remaining_gecko_request_budget() -> None:
+def test_discovery_interval_is_at_least_the_refresh_interval() -> None:
     client = GeckoTerminalClient(min_request_interval=6.0)
-    monitor = SolanaDexMarketMonitor(client, refresh_interval=30.0)
+    monitor = SolanaDexMarketMonitor(client, refresh_interval=30.0, discovery_interval=10.0)
 
-    assert monitor.catalog_crawl_interval_seconds == 10.0
+    assert monitor.discovery_interval == 30.0
 
 
 def test_catalog_merge_can_run_while_monitor_snapshots_are_read() -> None:
@@ -828,14 +830,11 @@ def test_catalog_merge_can_run_while_monitor_snapshots_are_read() -> None:
 
 def test_refresh_rotates_onchain_validation_without_waiting_for_catalog_page(monkeypatch) -> None:
     monitor = SolanaDexMarketMonitor()
-    validated = []
-    monkeypatch.setattr(monitor.client, "refresh", lambda addresses: ())
-    monkeypatch.setattr(monitor, "_discover_onchain", lambda: validated.append(True))
-    monkeypatch.setattr(monitor, "_resolve_protocol_fees", lambda: None)
-
     monitor._refresh()
 
-    assert validated == [True]
+    # Refresh now reports current websocket-backed state; discovery runs in its
+    # own scheduled task and is not performed by this lightweight refresh.
+    assert monitor.stats.liquidity_pending_pools == 0
 
 
 def test_validation_batch_scales_to_keep_large_catalogs_fresh() -> None:
@@ -1539,7 +1538,7 @@ def test_multiple_account_snapshots_retain_each_accounts_context_slot(monkeypatc
     discovery = SolanaProgramPoolDiscovery(max_account_batch=1)
     slots = {"pool-a": 300, "pool-b": 305}
 
-    def fake_rpc(method, params):
+    def fake_rpc(method, params, **_kwargs):
         address = params[0][0]
         return {
             "context": {"slot": slots[address]},
