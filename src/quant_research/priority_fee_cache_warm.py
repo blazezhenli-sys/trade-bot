@@ -39,9 +39,19 @@ def main() -> None:
         help="init includes configured Alchemy; default uses the two public RPC APIs",
     )
     parser.add_argument("--max-hops", type=int, default=4)
+    parser.add_argument(
+        "--missing-only", action="store_true",
+        help="refresh only route sets with no entry in the cache",
+    )
+    parser.add_argument(
+        "--stale-only", action="store_true",
+        help="refresh only route sets with an existing but expired cache entry",
+    )
     parser.add_argument("--write-every", type=int, default=10,
                         help="persist cache after this many RPC attempts")
     args = parser.parse_args()
+    if args.missing_only and args.stale_only:
+        parser.error("--missing-only and --stale-only cannot be used together")
     if args.write_every < 1:
         parser.error("--write-every must be at least 1")
     cache_path = solana_catalog_path().with_suffix(".priority-fees.json")
@@ -100,6 +110,32 @@ def main() -> None:
                 refreshed[accounts] = row
         except (KeyError, TypeError):
             continue
+    all_account_sets = account_sets
+    if args.missing_only:
+        account_sets = [accounts for accounts in account_sets if accounts not in refreshed]
+        if not account_sets:
+            print(f"No missing route sets; cache: {cache_path}", flush=True)
+            return
+    elif args.stale_only:
+        freshness_seconds = max(15.0, float(os.getenv("SOLANA_NETWORK_FEE_CACHE_SECONDS", "14400")))
+        now = datetime.now(timezone.utc)
+
+        def entry_is_stale(accounts: tuple[str, ...]) -> bool:
+            row = refreshed.get(accounts)
+            if row is None:
+                return False
+            try:
+                observed_at = datetime.fromisoformat(str(row["observed_at"]).replace("Z", "+00:00"))
+                if observed_at.tzinfo is None:
+                    observed_at = observed_at.replace(tzinfo=timezone.utc)
+                return (now - observed_at).total_seconds() > freshness_seconds
+            except (KeyError, TypeError, ValueError):
+                return True
+
+        account_sets = [accounts for accounts in account_sets if entry_is_stale(accounts)]
+        if not account_sets:
+            print(f"No stale route sets; cache: {cache_path}", flush=True)
+            return
     def fetch(index: int, accounts: tuple[str, ...]):
         discovery = discoveries[(index - 1) % len(discoveries)]
         try:
@@ -153,15 +189,22 @@ def main() -> None:
         temporary = cache_path.with_suffix(cache_path.suffix + ".tmp")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps({
-            "current_index": index % len(account_sets),
+            "current_index": (
+                int(saved_index) % len(all_account_sets)
+                if (args.missing_only or args.stale_only) and all_account_sets
+                else index % len(account_sets)
+            ),
             "entries": list(refreshed.values()),
         }, separators=(",", ":")))
         temporary.replace(cache_path)
 
-    print(f"Continuously crawling {len(account_sets)} route pool sets; cache: {cache_path}", flush=True)
+    print(
+        f"{'Warming missing' if args.missing_only else 'Refreshing stale' if args.stale_only else 'Continuously crawling'} "
+        f"{len(account_sets)} route pool sets; cache: {cache_path}", flush=True
+    )
     attempts = 0
     try:
-        index = int(saved_index) % len(account_sets)
+        index = 0 if args.missing_only else int(saved_index) % len(account_sets)
     except (TypeError, ValueError):
         index = 0
     executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_FETCHES)
@@ -171,17 +214,30 @@ def main() -> None:
     def submit_available() -> None:
         nonlocal index
         while len(pending) < MAX_CONCURRENT_FETCHES:
-            selected = None
-            for _ in range(len(account_sets)):
+            if args.missing_only and index >= len(account_sets):
+                return
+            if args.missing_only:
                 route_index = index
-                index = (index + 1) % len(account_sets)
                 provider_index = route_index % len(discoveries)
                 if (
-                    provider_limits[provider_index] is None
-                    or in_flight_by_provider[provider_index] == 0
+                    provider_limits[provider_index] is not None
+                    and in_flight_by_provider[provider_index] > 0
                 ):
-                    selected = (route_index, provider_index)
-                    break
+                    return
+                index += 1
+                selected = (route_index, provider_index)
+            else:
+                selected = None
+                for _ in range(len(account_sets)):
+                    route_index = index
+                    index = (index + 1) % len(account_sets)
+                    provider_index = route_index % len(discoveries)
+                    if (
+                        provider_limits[provider_index] is None
+                        or in_flight_by_provider[provider_index] == 0
+                    ):
+                        selected = (route_index, provider_index)
+                        break
             if selected is None:
                 return
             route_index, provider_index = selected
@@ -196,6 +252,8 @@ def main() -> None:
     try:
         submit_available()
         while True:
+            if args.missing_only and not pending and index >= len(account_sets):
+                break
             completed, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in completed:
                 route_index, accounts, row, error = future.result()

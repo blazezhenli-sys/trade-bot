@@ -612,8 +612,23 @@ class RaydiumAmmV4Builder:
         raw = market.get("data")
         if state is None or state.dex_id != "raydium-amm-v4":
             raise TransactionBuildError("Raydium AMM v4 pool state is missing")
-        if not all((state.market, state.market_program, state.open_orders, raw)):
-            raise TransactionBuildError("Raydium AMM v4 market account data is incomplete")
+        missing_market_fields = [
+            name
+            for name, value in (
+                ("market address", state.market),
+                ("market program", state.market_program),
+                ("open orders account", state.open_orders),
+                ("market account data", raw),
+            )
+            if not value
+        ]
+        if missing_market_fields:
+            market_address = state.market or "unknown"
+            raise TransactionBuildError(
+                "Raydium AMM v4 transaction data missing "
+                f"{', '.join(missing_market_fields)} for pool {pool.get('pool_address')} "
+                f"(market={market_address})"
+            )
         market_owner = market.get("owner")
         # Some Devnet AMM v4 pool states leave marketProgramId zeroed even
         # though their referenced Serum/OpenBook market is initialized. In

@@ -3649,6 +3649,10 @@ class DexMonitorStats:
         "best_profit_candidate_input_raw": None,
         "best_profit_candidate_output_raw": None,
         "best_profit_candidate_profit_raw": None,
+        "best_profit_candidate_base_fee_lamports": None,
+        "best_profit_candidate_priority_fee_lamports": None,
+        "best_profit_candidate_swap_fees": [],
+        "best_quoteable_last_batch": None,
         "quote_ready": 0,
         "positive_marginal": 0,
         "after_wallet_budget": 0,
@@ -4842,6 +4846,7 @@ class SolanaDexMarketMonitor:
         self._account_descriptors: dict[str, str] = {}
         self._account_roles: dict[str, tuple[str, str]] = {}
         self._listener_selected_pool_addresses: set[str] = set()
+        self._route_pool_subscriptions_ready = False
         self._listener_plan_cache_at = 0.0
         self._listener_plan_cache_topology_version = -1
         self._listener_cycle_pool_addresses: set[str] = set()
@@ -4871,8 +4876,15 @@ class SolanaDexMarketMonitor:
         self._pool_program_owners: dict[str, str] = {}
         self._account_data_addresses: set[str] = set()
         self._account_empty_addresses: set[str] = set()
+        self._account_snapshot_seeded_addresses: set[str] = set()
         # Preserve exact confirmed bytes for transaction construction.
         self._account_raw_data: dict[str, tuple[bytes, int, pd.Timestamp]] = {}
+        self._account_owners: dict[str, str] = {}
+        self._wallet_address: str | None = None
+        self._wallet_token_accounts: dict[str, str] = {}
+        self._wallet_wsol_accounts: set[str] = set()
+        self._wallet_token_amounts: dict[str, int] = {}
+        self._route_aux_token_accounts: dict[str, str] = {}
         self._onchain_candidates: dict[str, OnchainPoolState] = {}
         self._tick_arrays: dict[str, ConcentratedTickArray] = {}
         self._tick_array_addresses_by_pool: dict[str, set[str]] = defaultdict(set)
@@ -4910,6 +4922,7 @@ class SolanaDexMarketMonitor:
         self._last_route_blockers: dict[str, int] = {}
         self._last_pool_quote_blockers: dict[str, str] = {}
         self._last_pool_quote_ready_addresses: set[str] = set()
+        self._route_unacknowledged_accounts_logged: set[str] = set()
         self.route_base_mints: set[str] | None = (
             None
             if route_base_mints is None
@@ -5084,6 +5097,9 @@ class SolanaDexMarketMonitor:
             state.curve_config,
             state.config_address,
             state.fee_config_address,
+            state.market,
+            state.market_program,
+            state.open_orders,
             state.tick_spacing,
             state.active_id // METEORA_BINS_PER_ARRAY if state.active_id is not None else None,
             tick_arrays,
@@ -5845,6 +5861,19 @@ class SolanaDexMarketMonitor:
                 self._refresh_account_descriptors_impl()
         finally:
             self._record_stage("account_subscriptions", started)
+        required_feeds = set(self._account_descriptors_snapshot())
+        accepted, _notified = self._live_account_feed_addresses()
+        if (
+            required_feeds
+            and required_feeds.issubset(accepted)
+            and not self._route_pool_subscriptions_ready
+        ):
+            self._route_pool_subscriptions_ready = True
+            logger.warning(
+                "All %d required account feeds are acknowledged; enabling route refresh",
+                len(required_feeds),
+            )
+            self._refresh_route_opportunities(force_all=True)
 
     def _refresh_account_descriptors_impl(self) -> None:
         """Prepare auxiliary account descriptors for every known pool."""
@@ -5874,6 +5903,24 @@ class SolanaDexMarketMonitor:
                 desired[market.pool_address] = "base64"
                 roles[market.pool_address] = ("pool_state", market.pool_address)
             if state is not None:
+                if state.dex_id == "raydium-amm-v4" and state.market:
+                    desired[state.market] = "base64"
+                    roles[state.market] = ("raydium_v4_market", market.pool_address)
+                if state.dex_id == "raydium-clmm":
+                    try:
+                        from solders.pubkey import Pubkey
+
+                        bitmap_address = str(Pubkey.find_program_address(
+                            [b"pool_tick_array_bitmap_extension", bytes(Pubkey.from_string(market.pool_address))],
+                            Pubkey.from_string(solana_program_id(
+                                "raydium-clmm", "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+                            )),
+                        )[0])
+                    except (ImportError, ValueError):
+                        bitmap_address = ""
+                    if bitmap_address:
+                        desired[bitmap_address] = "base64"
+                        roles[bitmap_address] = ("raydium_bitmap_extension", market.pool_address)
                 if state.dex_id == "raydium-launchlab" and state.curve_config:
                     desired[state.curve_config] = "base64"
                     roles[state.curve_config] = ("launchlab_config", state.curve_config)
@@ -5924,6 +5971,23 @@ class SolanaDexMarketMonitor:
                 if mint not in desired:
                     desired[mint] = "base64"
                     roles[mint] = ("mint", mint)
+                if self._wallet_address and mint in self._mint_programs:
+                    try:
+                        from solders.pubkey import Pubkey
+
+                        token_program = self._mint_programs[mint]
+                        wallet_ata = str(Pubkey.find_program_address(
+                            [bytes(Pubkey.from_string(self._wallet_address)),
+                             bytes(Pubkey.from_string(token_program)),
+                             bytes(Pubkey.from_string(mint))],
+                            Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
+                        )[0])
+                    except (ImportError, ValueError):
+                        wallet_ata = ""
+                    if wallet_ata:
+                        desired[wallet_ata] = "base64"
+                        roles[wallet_ata] = ("wallet_token_account", mint)
+                        self._wallet_token_accounts[wallet_ata] = mint
             if (
                 state is not None
                 and state.dex_id in {"raydium-cpmm", "raydium-clmm", "pancakeswap-clmm"}
@@ -5962,6 +6026,13 @@ class SolanaDexMarketMonitor:
             if state.dex_id == "meteora-dbc" and state.config_address:
                 desired[state.config_address] = "base64"
                 roles[state.config_address] = ("dbc_config", pool_address)
+        for address in self._wallet_wsol_accounts:
+            desired[address] = "base64"
+            roles[address] = ("wallet_token_account", WRAPPED_SOL_MINT)
+            self._wallet_token_accounts[address] = WRAPPED_SOL_MINT
+        for address, mint in self._route_aux_token_accounts.items():
+            desired[address] = "base64"
+            roles[address] = ("route_aux_token_account", mint)
         self._record_stage("descriptor_account_build", stage_started)
 
         provider_layout = self._account_provider_layout(len(desired))
@@ -6005,6 +6076,11 @@ class SolanaDexMarketMonitor:
             if address in selected_account_addresses
         }
         roles = {address: role for address, role in roles.items() if address in desired}
+        if (
+            selected_pool_addresses != self._listener_selected_pool_addresses
+            or set(desired) != set(self._account_descriptors)
+        ):
+            self._route_pool_subscriptions_ready = False
         self._listener_selected_pool_addresses = selected_pool_addresses
         self.stats.monitored_pools = len(selected_pool_addresses)
         logger.debug(
@@ -6022,6 +6098,23 @@ class SolanaDexMarketMonitor:
             for address, value in self._account_raw_data.items()
             if address in desired
         }
+        self._account_owners = {
+            address: owner for address, owner in self._account_owners.items()
+            if address in desired
+        }
+        self._wallet_token_accounts = {
+            address: mint for address, mint in self._wallet_token_accounts.items()
+            if address in desired
+        }
+        self._wallet_token_amounts = {
+            address: amount for address, amount in self._wallet_token_amounts.items()
+            if address in desired
+        }
+        self._route_aux_token_accounts = {
+            address: mint for address, mint in self._route_aux_token_accounts.items()
+            if address in desired
+        }
+        self._account_snapshot_seeded_addresses.intersection_update(desired)
         active_tick_array_expected_starts = {
             address: tick_array_expected_starts[address]
             for address, role in roles.items()
@@ -6573,6 +6666,7 @@ class SolanaDexMarketMonitor:
                 *self._account_roles.keys(),
             )
             if address in self._account_descriptors
+            and address not in self._account_snapshot_seeded_addresses
         )
         addresses = tuple(dict.fromkeys(addresses))
         if not addresses:
@@ -6610,7 +6704,8 @@ class SolanaDexMarketMonitor:
                     "data": [base64.b64encode(account.data).decode("ascii"), "base64"],
                 }
                 slot = self.onchain_discovery.last_account_slots.get(address, 0)
-                await self._account_update_impl(address, slot, payload)
+                await self._account_update(address, slot, payload)
+            self._account_snapshot_seeded_addresses.add(address)
             if index == 1 or index % 50 == 0 or index == len(addresses):
                 logger.info(
                     "Applied selected account snapshot: %d/%d in %.1fs",
@@ -6619,6 +6714,12 @@ class SolanaDexMarketMonitor:
                     time.monotonic() - apply_started,
                 )
         self._refresh_account_descriptors()
+        if self._wallet_address:
+            self._route_wallet_wsol_raw = sum(
+                self._wallet_token_amounts.get(address, 0)
+                for address, mint in self._wallet_token_accounts.items()
+                if mint == WRAPPED_SOL_MINT
+            )
         # Fee calculation can run while the individual startup snapshots are
         # still being applied. Recompute once vaults and mint supplies are all
         # present so quiet pools do not wait for a future account change.
@@ -6739,11 +6840,24 @@ class SolanaDexMarketMonitor:
             if raw is not None:
                 with self._state_lock:
                     self._account_raw_data[address] = (raw, slot, _utc_now())
+                    self._account_owners[address] = str(data.get("owner") or "")
         else:
             self._account_empty_addresses.add(address)
             with self._state_lock:
                 self._account_raw_data.pop(address, None)
+                self._account_owners.pop(address, None)
+                self._wallet_token_amounts.pop(address, None)
         role = self._account_roles.get(address, ("unknown", ""))[0]
+        if role == "wallet_token_account" and address not in self._account_raw_data:
+            wallet_role = self._account_roles.get(address)
+            if wallet_role and wallet_role[1] == WRAPPED_SOL_MINT:
+                with self._state_lock:
+                    self._route_wallet_wsol_raw = sum(
+                        self._wallet_token_amounts.get(account, 0)
+                        for account, mint in self._wallet_token_accounts.items()
+                        if mint == WRAPPED_SOL_MINT
+                    )
+                self._refresh_route_opportunities(force_all=True)
         started = time.perf_counter()
         try:
             await self._account_update_impl(address, slot, data, received_at_ms)
@@ -6765,6 +6879,22 @@ class SolanaDexMarketMonitor:
         if role is None:
             return
         kind, key = role
+        if kind == "wallet_token_account":
+            raw = self._raw_account_data(data)
+            if self._account_owners.get(address) != self._mint_programs.get(key):
+                return
+            amount = _u64(raw, 64) if raw is not None and len(raw) >= 72 else None
+            if amount is not None:
+                with self._state_lock:
+                    self._wallet_token_amounts[address] = amount
+                    if key == WRAPPED_SOL_MINT:
+                        self._route_wallet_wsol_raw = sum(
+                            self._wallet_token_amounts.get(account, 0)
+                            for account, mint in self._wallet_token_accounts.items()
+                            if mint == WRAPPED_SOL_MINT
+                        )
+                self._refresh_route_opportunities(force_all=True)
+            return
         if kind == "tick_array":
             raw = self._raw_account_data(data)
             account_owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
@@ -7077,6 +7207,7 @@ class SolanaDexMarketMonitor:
                 if len(raw) >= 44:
                     self._mint_supplies[key] = _u64(raw, 36)
                 owner = str(data.get("owner") or "") if isinstance(data, dict) else ""
+                old_owner = self._mint_programs.get(key)
                 if owner:
                     self._mint_programs[key] = owner
                 if owner == SPL_TOKEN_PROGRAM_ID:
@@ -7115,6 +7246,8 @@ class SolanaDexMarketMonitor:
                     if key in {state.mint_a, state.mint_b}
                 }
                 self._refresh_route_opportunities(affected_pools)
+            if owner and owner != old_owner and self._wallet_address:
+                self._refresh_account_descriptors()
             return
         if kind != "vault":
             return
@@ -7259,6 +7392,7 @@ class SolanaDexMarketMonitor:
                     "slot": slot,
                     "observed_at": observed_at.isoformat(),
                     "role": self._account_roles.get(address, ("pool_state", address))[0],
+                    "owner": self._account_owners.get(address, ""),
                 }
                 for address in account_addresses
                 if (account := self._account_raw_data.get(address)) is not None
@@ -7306,6 +7440,21 @@ class SolanaDexMarketMonitor:
                 and address in self._account_raw_data
             }
             pump_global = self._account_raw_data.get(PUMPSWAP_GLOBAL_CONFIG)
+            v4_market_data = {
+                pool: {
+                    "data": self._account_raw_data[state.market][0],
+                    "owner": self._account_owners.get(state.market, ""),
+                }
+                for pool, state in states.items()
+                if state.dex_id == "raydium-amm-v4" and state.market
+                and state.market in self._account_raw_data
+            }
+            raydium_bitmap_extensions = {
+                pool: address
+                for address, (role, pool) in self._account_roles.items()
+                if role == "raydium_bitmap_extension" and pool in requested
+                and address in self._account_raw_data
+            }
             token_mints = {
                 mint
                 for state in states.values()
@@ -7318,6 +7467,27 @@ class SolanaDexMarketMonitor:
                 "meteora_bin_arrays": arrays,
                 "raydium_tick_arrays": tick_arrays,
                 "meteora_bitmap_extensions": meteora_bitmaps,
+                "raydium_v4_market_data": v4_market_data,
+                "raydium_tick_array_bitmap_extensions": raydium_bitmap_extensions,
+                "wallet_token_accounts": {
+                    address: {
+                        "mint": mint,
+                        "amount_raw": self._wallet_token_amounts.get(address, 0),
+                        "data": (self._account_raw_data[address][0]
+                                 if address in self._account_raw_data else None),
+                        "owner": self._account_owners.get(address, ""),
+                    }
+                    for address, mint in self._wallet_token_accounts.items()
+                },
+                "route_aux_token_accounts": {
+                    address: {
+                        "mint": mint,
+                        "data": (self._account_raw_data[address][0]
+                                 if address in self._account_raw_data else None),
+                        "owner": self._account_owners.get(address, ""),
+                    }
+                    for address, mint in self._route_aux_token_accounts.items()
+                },
                 "pump_global_config_data": pump_global[0] if pump_global else None,
                 "token_programs_by_mint": {
                     mint: self._mint_programs[mint]
@@ -7518,45 +7688,32 @@ class SolanaDexMarketMonitor:
         )
         rpc_url = getattr(self.onchain_discovery, "rpc_url", SOLANA_RPC_HTTP)
         rpc = SolanaRpcClient(rpc_url)
-        if context.get("pump_global_config_data") is None:
-            pump_config = rpc.get_multiple_accounts((PUMPSWAP_GLOBAL_CONFIG,)).accounts[0]
-            if pump_config is not None:
-                context["pump_global_config_data"] = pump_config.data
-        v4_markets = {
-            pool: state.market
-            for pool, state in context["pool_states"].items()
-            if state.dex_id == "raydium-amm-v4" and state.market
-        }
-        if v4_markets:
-            market_rows = rpc.get_multiple_accounts(v4_markets.values()).accounts
-            context["raydium_v4_market_data"] = {
-                pool: {"data": account.data, "owner": account.owner}
-                for (pool, _market), account in zip(v4_markets.items(), market_rows)
-                if account is not None
-            }
-        from solders.pubkey import Pubkey
-
-        raydium_bitmap_addresses = {
-            pool: str(
-                Pubkey.find_program_address(
-                    [b"pool_tick_array_bitmap_extension", bytes(Pubkey.from_string(pool))],
-                    Pubkey.from_string(
-                        solana_program_id(
-                            "raydium-clmm", "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
-                        )
-                    ),
-                )[0]
-            )
-            for pool, state in context["pool_states"].items()
-            if state.dex_id == "raydium-clmm"
-        }
-        if raydium_bitmap_addresses:
-            bitmap_accounts = rpc.get_multiple_accounts(raydium_bitmap_addresses.values()).accounts
-            context["raydium_tick_array_bitmap_extensions"] = {
-                pool: address
-                for (pool, address), account in zip(raydium_bitmap_addresses.items(), bitmap_accounts)
-                if account is not None
-            }
+        for pool, state in context["pool_states"].items():
+            if state.dex_id == "raydium-amm-v4" and state.market:
+                if pool not in context.get("raydium_v4_market_data", {}):
+                    with self._state_lock:
+                        market_subscribed = state.market in self._account_descriptors
+                    if not market_subscribed:
+                        # Market addresses can become available after the pool's
+                        # initial state was decoded. Repair the live descriptor
+                        # plan immediately so a later queued attempt can use it.
+                        self._refresh_account_descriptors()
+                        with self._state_lock:
+                            market_subscribed = state.market in self._account_descriptors
+                    with self._state_lock:
+                        market_empty = state.market in self._account_empty_addresses
+                        market_received = state.market in self._account_data_addresses
+                    if not market_subscribed:
+                        status = "market account could not be added to the listener subscription set"
+                    elif market_empty:
+                        status = "RPC reported the subscribed market account as missing or empty"
+                    elif market_received:
+                        status = "listener received the market account but did not retain decodable bytes"
+                    else:
+                        status = "subscription exists but no market account data has arrived"
+                    raise ValueError(
+                        f"Raydium AMM v4 market account {state.market} for pool {pool} is unavailable: {status}"
+                    )
         route_executor_program_id = solana_route_executor_program_id()
         existing_wsol_balance_raw = None
         additional_wsol_sources: tuple[tuple[str, int], ...] = ()
@@ -7580,28 +7737,21 @@ class SolanaDexMarketMonitor:
                 ],
                 Pubkey.from_string(associated_token_program),
             )
-            token_accounts = rpc.call(
-                "getTokenAccountsByOwner",
-                [
-                    payer,
-                    {"mint": WRAPPED_SOL_MINT},
-                    {"encoding": "jsonParsed", "commitment": "confirmed"},
-                ],
-            ).get("value")
-            if not isinstance(token_accounts, list):
-                raise ValueError("wSOL token-account lookup returned no account list")
+            wallet_accounts = context.get("wallet_token_accounts") or {}
             associated_wsol_address = str(wsol_ata)
-            existing_wsol_balance_raw = 0
+            associated_wsol = wallet_accounts.get(associated_wsol_address)
+            if associated_wsol is None:
+                raise ValueError("wSOL associated token account was not pre-subscribed")
+            if associated_wsol.get("data") and associated_wsol.get("owner") != wsol_token_program:
+                raise ValueError("cached wSOL associated token account has an unexpected token program owner")
+            existing_wsol_balance_raw = int(associated_wsol.get("amount_raw") or 0)
             other_wsol_sources = []
-            for token_account in token_accounts:
-                try:
-                    address = str(token_account["pubkey"])
-                    amount_raw = int(
-                        token_account["account"]["data"]["parsed"]["info"]
-                        ["tokenAmount"]["amount"]
-                    )
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise ValueError("wSOL token-account lookup returned malformed data") from exc
+            for address, account in wallet_accounts.items():
+                if account.get("mint") != WRAPPED_SOL_MINT:
+                    continue
+                if account.get("data") and account.get("owner") != wsol_token_program:
+                    raise ValueError(f"cached wSOL token account {address} has an unexpected token program owner")
+                amount_raw = int(account.get("amount_raw") or 0)
                 if address == associated_wsol_address:
                     existing_wsol_balance_raw = amount_raw
                 elif amount_raw > 0:
@@ -7641,11 +7791,31 @@ class SolanaDexMarketMonitor:
                 and len(instruction.accounts) > 1
             ))
             if required_accounts:
-                account_rows = rpc.get_multiple_accounts(required_accounts).accounts
+                cached_wallet_accounts = context.get("wallet_token_accounts") or {}
+                cached_aux_accounts = context.get("route_aux_token_accounts") or {}
+                for address in required_accounts:
+                    cached_account = (
+                        cached_wallet_accounts.get(address)
+                        or cached_aux_accounts.get(address)
+                    )
+                    if cached_account is None:
+                        raise ValueError(
+                            f"required token account {address} was not pre-subscribed"
+                        )
+                    mint = route_ata_mints.get(address)
+                    mint = mint or cached_account.get("mint")
+                    expected_owner = (context.get("token_programs_by_mint") or {}).get(mint)
+                    if cached_account.get("data") and expected_owner and cached_account.get("owner") != expected_owner:
+                        raise ValueError(
+                            f"cached wallet token account {address} has an unexpected token program owner"
+                        )
                 missing_accounts = [
                     address
-                    for address, account in zip(required_accounts, account_rows)
-                    if account is None
+                    for address in required_accounts
+                    if not (
+                        cached_wallet_accounts.get(address)
+                        or cached_aux_accounts.get(address)
+                    ).get("data")
                 ]
                 route_mints = {
                     str(mint)
@@ -7663,12 +7833,7 @@ class SolanaDexMarketMonitor:
                     if mint in route_mints
                 )
                 if missing_accounts and max_account_rent_lamports is not None:
-                    rent_per_account = int(
-                        rpc.call(
-                            "getMinimumBalanceForRentExemption",
-                            [165, {"commitment": "confirmed"}],
-                        )
-                    )
+                    rent_per_account = rpc.cached_minimum_balance_for_rent_exemption(165)
                     account_rent_lamports = rent_per_account * len(missing_accounts)
                     if account_rent_lamports > max_account_rent_lamports:
                         raise ValueError(
@@ -7677,14 +7842,6 @@ class SolanaDexMarketMonitor:
                             f"the per-trade limit of {max_account_rent_lamports}"
                         )
                     opportunity = context["opportunity"]
-                    amount_out_raw = int(opportunity["amount_out_raw"])
-                    if minimum_final_output_raw is not None:
-                        minimum_final_output_raw += account_rent_lamports
-                        if minimum_final_output_raw > amount_out_raw:
-                            raise ValueError(
-                                "route quote cannot cover required token-account rent and "
-                                "minimum net profit"
-                            )
                     if reserve_account_rent is not None:
                         reserve_account_rent(account_rent_lamports)
                     context["account_rent_lamports"] = account_rent_lamports
@@ -7945,7 +8102,7 @@ class SolanaDexMarketMonitor:
         )
         if _route_executor_program_id != route_executor_program_id:
             raise ValueError("route executor configuration changed during preparation")
-        genesis_hash = rpc.call("getGenesisHash", [])
+        genesis_hash = rpc.cached_genesis_hash()
         expected_genesis_hash = (
             SOLANA_DEVNET_GENESIS_HASH if cluster == "devnet" else SOLANA_MAINNET_GENESIS_HASH
         )
@@ -7968,14 +8125,12 @@ class SolanaDexMarketMonitor:
             amount_out_raw
             - int(opportunity["amount_in_raw"])
             - estimated_network_fee_lamports
-            - account_rent_lamports
         )
         if minimum_net_profit_lamports is not None:
             minimum_output_raw = max(
                 minimum_output_raw,
                 int(opportunity["amount_in_raw"])
                 + estimated_network_fee_lamports
-                + account_rent_lamports
                 + int(minimum_net_profit_lamports),
             )
         if minimum_output_raw <= 0:
@@ -8012,13 +8167,18 @@ class SolanaDexMarketMonitor:
                 log_detail = "; logs=" + " | ".join(str(line) for line in logs[-12:])
             return ValueError(f"{stage} failed: {error}{instruction_detail}{log_detail}")
 
-        unsigned_simulation = rpc.simulate_instructions(payer, instructions)
-        if unsigned_simulation.get("err") is not None:
-            raise preflight_failure("unsigned route preflight", unsigned_simulation)
-        units_consumed = int(unsigned_simulation.get("unitsConsumed") or 0)
-        if units_consumed <= 0:
-            raise ValueError("route preflight returned no compute-unit measurement")
-        compute_unit_limit = min(1_400_000, (units_consumed * 110 + 99) // 100)
+        # Executions submit without RPC simulation. Use the same conservative
+        # per-leg compute estimate used by route fee scoring to set the limit.
+        compute_unit_limit = min(
+            1_400_000,
+            50_000 + 120_000 * len(opportunity.get("pool_addresses") or ()),
+        )
+        units_consumed: int | None = None
+        if simulate_only:
+            simulation = rpc.simulate_instructions(payer, instructions)
+            if simulation.get("err") is not None:
+                raise preflight_failure("route simulation", simulation)
+            units_consumed = int(simulation.get("unitsConsumed") or 0) or None
         recent_blockhash, last_valid_block_height = rpc.latest_blockhash(commitment="confirmed")
         serialized, expected_signature = compile_signed_transaction(
             payer_keypair,
@@ -8026,24 +8186,11 @@ class SolanaDexMarketMonitor:
             instructions,
             compute_unit_limit=compute_unit_limit,
         )
-        signed_preflight = rpc.simulate_transaction(
-            serialized,
-            sig_verify=True,
-            replace_recent_blockhash=False,
-            commitment="confirmed",
-        )
-        if signed_preflight.get("err") is not None:
-            raise preflight_failure("signed route preflight", signed_preflight)
-        signed_units = int(signed_preflight.get("unitsConsumed") or 0)
-        if signed_units > compute_unit_limit:
-            raise ValueError(
-                f"signed preflight used {signed_units} CUs above requested limit {compute_unit_limit}"
-            )
         if simulate_only:
             return {
                 "route_id": route_id,
                 "simulated": True,
-                "units_consumed": signed_units,
+                "units_consumed": units_consumed,
                 "compute_unit_limit": compute_unit_limit,
                 "amount_in_raw": int(opportunity["amount_in_raw"]),
                 "amount_out_raw": amount_out_raw,
@@ -8060,7 +8207,7 @@ class SolanaDexMarketMonitor:
             raise RuntimeError("route execution was cancelled before transaction broadcast")
 
         try:
-            submitted_signature = rpc.send_transaction(serialized)
+            submitted_signature = rpc.send_transaction(serialized, skip_preflight=True)
         except Exception as exc:
             raise RuntimeError(
                 "broadcast response was not received; check this signature before retrying: "
@@ -8111,28 +8258,17 @@ class SolanaDexMarketMonitor:
             "cleanup_signature": None,
             "cleanup_error": None,
         }
-        try:
-            cleanup_result.update(
-                self._close_empty_route_token_accounts(
-                    rpc,
-                    payer_keypair,
-                    context.get("route_token_accounts_to_close") or (),
-                )
-            )
-        except Exception as exc:
-            cleanup_result["cleanup_error"] = str(exc)
-            logger.warning(
-                "Route %s confirmed, but automatic cleanup of empty route token accounts failed: %s",
-                route_id,
-                exc,
-            )
+        # Keep empty route token accounts open. Their rent can be recovered
+        # manually later; cleanup must not add a second transaction after each
+        # successful swap.
         return {
             "route_id": route_id,
             "signature": submitted_signature,
             "confirmation": confirmation,
             "chain_transaction": chain_transaction,
             "slot": status.get("slot") if status else None,
-            "units_consumed": signed_units,
+            "units_consumed": None,
+            "compute_units_estimated": compute_unit_limit,
             "compute_unit_limit": compute_unit_limit,
             "amount_in_raw": int(opportunity["amount_in_raw"]),
             "amount_out_raw": amount_out_raw,
@@ -8227,6 +8363,7 @@ class SolanaDexMarketMonitor:
                 if related_pool and role in {
                     "vault", "meteora_dynamic_vault", "tick_array",
                     "dlmm_bitmap", "dlmm_bin_array", "dbc_config",
+                    "raydium_v4_market",
                 }:
                     required_roles_by_pool[related_pool].append(address)
         catalog_markets_by_pool_mints: dict[tuple[str, frozenset[str]], DexMarketSnapshot] = {}
@@ -8890,7 +9027,8 @@ class SolanaDexMarketMonitor:
         for pool_address in monitored_addresses.difference(address for address, _ in selected_pool_states):
             pool_blockers.setdefault(pool_address, "pool state has not been decoded")
         self._last_pool_quote_blockers = pool_blockers
-        self._last_pool_quote_ready_addresses = {market.metadata.address for market in markets}
+        ready_addresses = {market.metadata.address for market in markets}
+        self._last_pool_quote_ready_addresses = ready_addresses
         self._last_route_blockers = dict(blockers)
         return tuple(markets)
 
@@ -8926,6 +9064,7 @@ class SolanaDexMarketMonitor:
                 and role in {
                     "vault", "meteora_dynamic_vault", "tick_array",
                     "dlmm_bitmap", "dlmm_bin_array", "dbc_config",
+                    "raydium_v4_market",
                 }
             )
         required.update(related_account_addresses)
@@ -8943,7 +9082,25 @@ class SolanaDexMarketMonitor:
         for address in required:
             role = self._account_roles.get(address, ("required account", ""))[0]
             if address not in live_accepted_addresses:
+                if address not in self._route_unacknowledged_accounts_logged:
+                    self._route_unacknowledged_accounts_logged.add(address)
+                    watcher_states = [
+                        f"{watcher.label}={watcher.connection_state}"
+                        for watcher in self.account_watchers
+                    ]
+                    logger.debug(
+                        "Route quote feed missing live acknowledgement: pool=%s account=%s role=%s descriptor_present=%s watchers=%s",
+                        pool_address,
+                        address,
+                        role,
+                        address in self._account_descriptors,
+                        ",".join(watcher_states),
+                    )
                 return f"{role.replace('_', ' ')} feed disconnected or not acknowledged"
+            if address in self._account_empty_addresses and role not in {
+                "tick_array", "dlmm_bin_array", "dlmm_bitmap"
+            }:
+                return f"{role.replace('_', ' ')} account returned empty data"
             # Startup HTTP snapshots seed quiet accounts (especially mints)
             # before the WebSocket subscription starts. A first notification
             # is not required when we already have account bytes; subsequent
@@ -8957,10 +9114,6 @@ class SolanaDexMarketMonitor:
                 "tick_array", "dlmm_bin_array", "dlmm_bitmap"
             }:
                 return f"{role.replace('_', ' ')} snapshot missing"
-            if address in self._account_empty_addresses and role not in {
-                "tick_array", "dlmm_bin_array", "dlmm_bitmap"
-            }:
-                return f"{role.replace('_', ' ')} account returned empty data"
         return None
 
     def _route_pool_input_signature(self, pool_address: str) -> tuple[Any, ...]:
@@ -9076,6 +9229,8 @@ class SolanaDexMarketMonitor:
         if not self.route_calculations_enabled:
             self._route_opportunities = []
             return
+        if not self._route_pool_subscriptions_ready:
+            return
         addresses = set(pool_addresses or ())
         if pool_addresses is None and not fee_rescore:
             force_all = True
@@ -9158,6 +9313,26 @@ class SolanaDexMarketMonitor:
         self._route_wallet_wsol_raw = balance
         self._refresh_route_opportunities(force_all=True)
 
+    def set_route_wallet_accounts(
+        self, wallet: str | None, wsol_accounts: Iterable[str] = ()
+    ) -> None:
+        """Subscribe to the signer's associated token accounts and existing wSOL accounts."""
+        normalized_wallet = str(wallet).strip() if wallet else None
+        accounts = {str(address).strip() for address in wsol_accounts if str(address).strip()}
+        if normalized_wallet == self._wallet_address and accounts == self._wallet_wsol_accounts:
+            return
+        self._wallet_address = normalized_wallet
+        self._wallet_wsol_accounts = accounts
+        self._wallet_token_accounts = {
+            address: mint for address, mint in self._wallet_token_accounts.items()
+            if mint == WRAPPED_SOL_MINT and address in accounts
+        }
+        self._wallet_token_amounts = {
+            address: amount for address, amount in self._wallet_token_amounts.items()
+            if address in self._wallet_token_accounts
+        }
+        self._refresh_account_descriptors()
+
     def set_route_max_trade_input(self, input_raw: int | None) -> None:
         """Cap route sizing in the route's start-token units."""
         maximum = None if input_raw is None else max(0, int(input_raw))
@@ -9175,6 +9350,7 @@ class SolanaDexMarketMonitor:
                 return
             self._route_pending = False
             self._route_calculating = True
+        logger.debug("Route refresh started: initial_or_dirty_routes=%d", len(self._route_dirty_ids))
         wait_started = time.perf_counter()
         compute_started: float | None = None
         route_results_changed = False
@@ -9185,6 +9361,14 @@ class SolanaDexMarketMonitor:
                 compute_started = time.perf_counter()
                 snapshot = self._prepare_route_refresh_locked()
             computed = self._evaluate_route_opportunities(snapshot)
+            logger.debug(
+                "Route refresh evaluation completed: matrix_routes=%d result_rows=%d evaluator_entered=%d quote_ready_pools=%d blockers=%s",
+                len(self._route_matrix),
+                len(computed),
+                self.stats.route_evaluated_count_last,
+                self.stats.route_quote_ready_pool_count_last,
+                dict(self._last_route_blockers),
+            )
             with self._state_lock:
                 route_results_changed = self._apply_route_refresh_locked(snapshot, computed)
                 for row in computed.values():
@@ -9198,7 +9382,7 @@ class SolanaDexMarketMonitor:
                             "all_in_available", "no_trade", "profit_raw",
                             "all_in_unavailable_reason",
                             "network_fee_lamports", "network_costs_excluded",
-                            "legs", "freshness_seconds", "amount_in_raw",
+                            "legs", "freshness_seconds", "amount_in_raw", "amount_out_raw",
                             "maximum_input_raw",
                         )
                     } | {
@@ -9314,15 +9498,78 @@ class SolanaDexMarketMonitor:
                 logger.exception("Could not notify dashboard after route results changed")
 
     def _account_subscription_changed(self, address: str | None, acknowledged: bool) -> None:
-        """Publish a small pool status delta when account subscriptions change."""
-        if self.event_callback is not None:
-            related_pool = self._account_roles.get(address, ("", ""))[1] if address else ""
-            pool = related_pool or (address if address in self._listener_selected_pool_addresses else "")
-            self.event_callback({
-                "type": "account_subscription_status",
-                "pool": pool,
-                "live": bool(acknowledged and pool and pool in self._listener_selected_pool_addresses),
-            })
+        """Refresh quote readiness and publish a pool status delta on feed changes."""
+        if not acknowledged:
+            # A watcher can drop or replace an individual subscription while
+            # its socket stays connected. Invalidate the one-shot readiness
+            # gate so the next complete acknowledgement set republishes route
+            # readiness to the dashboard.
+            self._route_pool_subscriptions_ready = False
+        # Wait until every selected pool-state subscription is acknowledged.
+        # This avoids rescanning the route matrix during subscription churn;
+        # the final required-feed acknowledgement queues one readiness refresh.
+        if acknowledged and not self._route_pool_subscriptions_ready:
+            required_feeds = set(self._account_descriptors_snapshot())
+            accepted, _notified = self._live_account_feed_addresses()
+            if required_feeds and required_feeds.issubset(accepted):
+                self._route_pool_subscriptions_ready = True
+                logger.warning(
+                    "All %d required account feeds are acknowledged; enabling route refresh",
+                    len(required_feeds),
+                )
+                self._refresh_route_opportunities(force_all=True)
+        if self.event_callback is not None and address:
+            selected_pools = set(self._listener_selected_pool_addresses)
+            role, related_pool = self._account_roles.get(address, ("", ""))
+            affected_pools = {related_pool} if related_pool in selected_pools else set()
+            if address in selected_pools:
+                affected_pools.add(address)
+            # Mint and shared config descriptors are deduplicated, so their
+            # role cannot identify every dependent pool. Resolve those feeds
+            # against the selected pools' current decoded state.
+            for pool in selected_pools:
+                state = self._pool_states.get(pool)
+                if state is None:
+                    continue
+                required = {
+                    pool,
+                    state.mint_a,
+                    state.mint_b,
+                    state.vault_a,
+                    state.vault_b,
+                    state.fee_config_address,
+                    state.config_address,
+                }
+                required.update(self._liquidity_vaults_by_pool.get(pool, ()))
+                if state.dex_id in {"pumpswap", "pump-fun"}:
+                    required.add(PUMPSWAP_FEE_CONFIG)
+                if address in required:
+                    affected_pools.add(pool)
+            statuses: dict[str, dict[str, Any]] = {}
+            accepted, notified = self._live_account_feed_addresses()
+            for pool in affected_pools:
+                state = self._pool_states.get(pool)
+                if state is None:
+                    continue
+                quote_blocker = self._pool_account_data_blocker(
+                    pool,
+                    state,
+                    live_accepted_addresses=accepted,
+                    live_notified_addresses=notified,
+                )
+                if quote_blocker is None:
+                    self._last_pool_quote_blockers.pop(pool, None)
+                else:
+                    self._last_pool_quote_blockers[pool] = quote_blocker
+                statuses[pool] = {
+                    "live": pool in accepted,
+                    "quote_blocker": quote_blocker,
+                }
+            if statuses:
+                self.event_callback({
+                    "type": "account_subscription_status",
+                    "account_subscription_status": statuses,
+                })
 
     def _network_fee_for_route(
         self, route_id: str, compute_units: int, accounts: Iterable[str] = ()
@@ -9777,7 +10024,7 @@ class SolanaDexMarketMonitor:
             self._route_matrix_signature = graph_signature
             self.stats.route_matrix_rebuild_count += 1
             if initial_matrix_build:
-                logger.info(
+                logger.warning(
                     "Initial route matrix built: cycle_candidates=%d routes=%d pools=%d base_mints=%d max_hops=%d",
                     len(listener_routes),
                     len(routes),
@@ -10929,6 +11176,7 @@ class SolanaDexMarketMonitor:
             "positive_after_priority_fee": 0,
         }
         quoteability_blockers: Counter[str] = Counter()
+        best_quoteable_last_batch: tuple[int, dict[str, Any]] | None = None
         for row in computed.values():
             quote_stage = row.get("_quote_stage")
             marginal_product = row.get("marginal_rate_product")
@@ -10976,18 +11224,73 @@ class SolanaDexMarketMonitor:
                     best_candidate.gross_profit / best_candidate.amount_in * 10_000
                     if best_candidate.amount_in > 0 else float("-inf")
                 )
+            positive_gross = any(quote.gross_profit > 0 for quote in candidates)
+            if candidates and quote_stage == "quoteable":
+                # Track the best quote at the quoteable-size stage, before the
+                # positive-gross split. This may be profitable or unprofitable.
+                best_candidate = max(candidates, key=attrgetter("gross_profit"))
+                candidate_return_bps = (
+                    best_candidate.gross_profit / best_candidate.amount_in * 10_000
+                    if best_candidate.amount_in > 0 else float("-inf")
+                )
                 previous_profit_raw = self.stats.route_profitability_funnel_total.get(
                     "best_profit_candidate_profit_raw"
                 )
-                if previous_profit_raw is None or best_candidate.gross_profit > previous_profit_raw:
+                candidate_base_fee = row.get("network_base_fee_lamports")
+                candidate_priority_fee = row.get("network_priority_fee_lamports")
+                last_batch_quote = {
+                    "return_bps": candidate_return_bps,
+                    "route": str(row.get("route_id") or ""),
+                    "input_raw": best_candidate.amount_in,
+                    "output_raw": best_candidate.amount_out,
+                    "profit_raw": best_candidate.gross_profit,
+                    "base_fee_lamports": candidate_base_fee,
+                    "priority_fee_lamports": candidate_priority_fee,
+                    "swap_fees": [
+                        {"amount_raw": leg.pool_fee_amount, "mint": leg.pool_fee_mint}
+                        for leg in best_candidate.legs if leg.pool_fee_amount
+                    ],
+                }
+                if best_quoteable_last_batch is None or best_candidate.gross_profit > best_quoteable_last_batch[0]:
+                    best_quoteable_last_batch = (best_candidate.gross_profit, last_batch_quote)
+                previous_fee_missing = (
+                    self.stats.route_profitability_funnel_total.get(
+                        "best_profit_candidate_base_fee_lamports"
+                    ) is None
+                    or self.stats.route_profitability_funnel_total.get(
+                        "best_profit_candidate_priority_fee_lamports"
+                    ) is None
+                )
+                has_candidate_fee = (
+                    candidate_base_fee is not None
+                    and candidate_priority_fee is not None
+                )
+                if (
+                    previous_profit_raw is None
+                    or best_candidate.gross_profit > previous_profit_raw
+                    or (
+                        best_candidate.gross_profit == previous_profit_raw
+                        and previous_fee_missing
+                        and has_candidate_fee
+                    )
+                ):
                     self.stats.route_profitability_funnel_total.update({
                         "best_profit_candidate_return_bps": candidate_return_bps,
                         "best_profit_candidate_route": str(row.get("route_id") or ""),
                         "best_profit_candidate_input_raw": best_candidate.amount_in,
                         "best_profit_candidate_output_raw": best_candidate.amount_out,
                         "best_profit_candidate_profit_raw": best_candidate.gross_profit,
+                        "best_profit_candidate_base_fee_lamports": candidate_base_fee,
+                        "best_profit_candidate_priority_fee_lamports": candidate_priority_fee,
+                        "best_profit_candidate_swap_fees": [
+                            {
+                                "amount_raw": leg.pool_fee_amount,
+                                "mint": leg.pool_fee_mint,
+                            }
+                            for leg in best_candidate.legs
+                            if leg.pool_fee_amount
+                        ],
                     })
-            positive_gross = any(quote.gross_profit > 0 for quote in candidates)
             if positive_gross:
                 funnel["positive_gross"] += 1
             elif row.get("_quote_search_attempted") and quote_stage == "quoteable":
@@ -11039,6 +11342,10 @@ class SolanaDexMarketMonitor:
             if positive_after_priority and row.get("_network_prefilter_passed"):
                 funnel["positive_after_priority_fee"] += 1
                 row["_positive_after_priority_fee"] = True
+        if best_quoteable_last_batch is not None:
+            self.stats.route_profitability_funnel_total["best_quoteable_last_batch"] = (
+                best_quoteable_last_batch[1]
+            )
         for stage, count in funnel.items():
             self.stats.route_profitability_funnel_total[stage] = (
                 self.stats.route_profitability_funnel_total.get(stage, 0) + count
@@ -11155,54 +11462,102 @@ class SolanaDexMarketMonitor:
         if dex_id != "unknown":
             self.stats.last_update_at = now
 
+    def _prepare_pumpswap_buyback_account_descriptors(self) -> bool:
+        """Resolve PumpSwap's deterministic fee ATAs before account feeds start."""
+        global_account = self._account_raw_data.get(PUMPSWAP_GLOBAL_CONFIG)
+        if global_account is None:
+            return False
+        from .pump_swap_bridge import build_pumpswap_instruction
+
+        added = False
+        quote_mints_done = set()
+        for pool_address, state in self._pool_states_snapshot():
+            if state.dex_id != "pumpswap" or state.mint_b in quote_mints_done:
+                continue
+            pool_account = self._account_raw_data.get(pool_address)
+            base_program = self._mint_programs.get(state.mint_a)
+            quote_program = self._mint_programs.get(state.mint_b)
+            if pool_account is None or not base_program or not quote_program:
+                continue
+            instruction, _recipient, quote_mint = build_pumpswap_instruction(
+                pool_address=pool_address,
+                pool_data=pool_account[0],
+                global_config_data=global_account[0],
+                user=self._wallet_address or pool_address,
+                token_in=state.mint_a,
+                base_token_program=base_program,
+                quote_token_program=quote_program,
+                amount_in=1,
+                minimum_amount_out=1,
+            )
+            if len(instruction.accounts) < 15:
+                continue
+            fee_ata = instruction.accounts[14].pubkey
+            quote_mints_done.add(quote_mint)
+            if fee_ata not in self._route_aux_token_accounts:
+                self._route_aux_token_accounts[fee_ata] = quote_mint
+                added = True
+        return added
+
     async def start(self, *, onchain: bool = True) -> None:
         self.stop_event.clear()
         if onchain:
+            startup_rpc = SolanaRpcClient(
+                getattr(self.onchain_discovery, "rpc_url", SOLANA_RPC_HTTP)
+            )
+            try:
+                await asyncio.to_thread(startup_rpc.genesis_hash)
+                await asyncio.to_thread(startup_rpc.minimum_balance_for_rent_exemption, 165)
+            except Exception as exc:
+                logger.warning("Could not preload Solana transaction constants: %s", exc)
             await self._refresh_current_epoch()
             preloaded, preload_targets = await self._preload_cycle_pool_states()
-            logger.info(
+            logger.warning(
                 "Preloaded state for %d/%d cycle pools before WebSocket startup",
                 preloaded,
                 preload_targets,
             )
+            if self._wallet_address:
+                try:
+                    wallet_rpc = SolanaRpcClient(
+                        getattr(self.onchain_discovery, "rpc_url", SOLANA_RPC_HTTP)
+                    )
+                    wallet_rows = wallet_rpc.call(
+                        "getTokenAccountsByOwner",
+                        [self._wallet_address, {"mint": WRAPPED_SOL_MINT},
+                         {"encoding": "jsonParsed", "commitment": "confirmed"}],
+                    ).get("value")
+                    if not isinstance(wallet_rows, list):
+                        raise SolanaRpcError("wSOL account discovery returned no account list")
+                    self.set_route_wallet_accounts(
+                        self._wallet_address,
+                        (str(row["pubkey"]) for row in wallet_rows if row.get("pubkey")),
+                    )
+                except Exception as exc:
+                    logger.warning("Could not discover existing wallet wSOL accounts: %s", exc)
             self._refresh_account_descriptors()
             seeded, empty, missing = await self._preload_selected_account_data()
-            logger.info(
+            logger.warning(
                 "Preloaded selected account data over HTTP: %d data, %d empty, %d unavailable",
                 seeded,
                 empty,
                 missing,
             )
-            if (
-                PUMPSWAP_GLOBAL_CONFIG in self._account_descriptors
-                and PUMPSWAP_GLOBAL_CONFIG not in self._account_raw_data
-            ):
-                logger.warning(
-                    "PumpSwap GlobalConfig missing from startup batch; retrying targeted account fetch"
-                )
-                try:
-                    pump_accounts = await asyncio.to_thread(
-                        self.onchain_discovery.get_multiple_accounts,
-                        (PUMPSWAP_GLOBAL_CONFIG,),
+            seeded_more, empty_more, missing_more = await self._preload_selected_account_data()
+            logger.warning(
+                "Preloaded derived wallet token accounts over HTTP: %d data, %d empty, %d unavailable",
+                seeded_more, empty_more, missing_more,
+            )
+            try:
+                if await asyncio.to_thread(self._prepare_pumpswap_buyback_account_descriptors):
+                    self._refresh_account_descriptors()
+                    seeded_aux, empty_aux, missing_aux = await self._preload_selected_account_data()
+                    logger.warning(
+                        "Preloaded PumpSwap fee token accounts over HTTP: %d data, %d empty, %d unavailable",
+                        seeded_aux, empty_aux, missing_aux,
                     )
-                    pump_account = pump_accounts.get(PUMPSWAP_GLOBAL_CONFIG)
-                    if pump_account is not None:
-                        await self._account_update(
-                            PUMPSWAP_GLOBAL_CONFIG,
-                            self.onchain_discovery.last_account_slots.get(
-                                PUMPSWAP_GLOBAL_CONFIG, 0
-                            ),
-                            {
-                                "owner": pump_account.owner,
-                                "lamports": pump_account.lamports,
-                                "data": [
-                                    base64.b64encode(pump_account.data).decode("ascii"),
-                                    "base64",
-                                ],
-                            },
-                        )
-                except Exception as exc:
-                    logger.warning("Could not retry PumpSwap GlobalConfig startup fetch: %s", exc)
+            except Exception as exc:
+                logger.warning("Could not prepare PumpSwap fee token account subscriptions: %s", exc)
             if (
                 PUMPSWAP_GLOBAL_CONFIG in self._account_descriptors
                 and PUMPSWAP_GLOBAL_CONFIG not in self._account_raw_data
@@ -11212,7 +11567,7 @@ class SolanaDexMarketMonitor:
                 raise RuntimeError(
                     "PumpSwap GlobalConfig unavailable after startup account fetch retry"
                 )
-            logger.info(
+            logger.warning(
                 "Starting account-update listener: catalog=%s known pools=%d, account targets=%d",
                 self.catalog.path if self.catalog is not None else "no catalog",
                 len(self.markets),
@@ -11221,7 +11576,7 @@ class SolanaDexMarketMonitor:
             target_count = len(self._account_descriptors_snapshot())
             provider_specs = self._account_provider_layout(target_count)
             shard_count = sum(spec[1] for spec in provider_specs)
-            logger.info(
+            logger.warning(
                 "Starting %d WebSocket shards across %d providers for %d account feeds",
                 shard_count,
                 len(provider_specs),
@@ -11281,8 +11636,7 @@ class SolanaDexMarketMonitor:
         else:
             logger.warning("Account-update listener disabled by SOLANA_DEX_ONCHAIN")
         if self.route_calculations_enabled:
-            logger.info("Scheduling initial route matrix build from the catalog cycle graph")
-            self._refresh_route_opportunities(force_all=True)
+            logger.warning("Waiting for all selected pool subscriptions before the initial route refresh")
         try:
             await asyncio.to_thread(self._refresh)
         except Exception as exc:
@@ -11415,7 +11769,7 @@ class SolanaDexMarketMonitor:
         return {
             "available": available,
             "micro_lamports_per_compute_unit": sample[1] if available else None,
-            "observed_at": sample[2].isoformat() if available else None,
-            "age_seconds": age if available else None,
-            "source": sample[3] if available else None,
+            "observed_at": sample[2].isoformat() if sample is not None else None,
+            "age_seconds": age,
+            "source": sample[3] if sample is not None else None,
         }

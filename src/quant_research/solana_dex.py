@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import time
+import threading
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -230,6 +231,10 @@ def _utc_now() -> pd.Timestamp:
 class SolanaRpcClient:
     """Small synchronous JSON-RPC client for discovery, simulation, and submission."""
 
+    _cache_lock = threading.Lock()
+    _genesis_hash_cache: dict[str, str] = {}
+    _rent_exemption_cache: dict[tuple[str, int, str], int] = {}
+
     def __init__(self, url: str, *, timeout_seconds: float = 15.0) -> None:
         if not url.startswith(("http://", "https://")):
             raise ValueError("Solana RPC URL must use HTTP or HTTPS")
@@ -270,7 +275,58 @@ class SolanaRpcClient:
         except (KeyError, TypeError, ValueError) as exc:
             raise SolanaRpcError("getLatestBlockhash returned an invalid value") from exc
 
-    def send_transaction(self, transaction_base64: str) -> str:
+    def genesis_hash(self) -> str:
+        """Return and cache this RPC endpoint's immutable cluster genesis hash."""
+        with self._cache_lock:
+            cached = self._genesis_hash_cache.get(self.url)
+        if cached is not None:
+            return cached
+        value = self.call("getGenesisHash", [])
+        if not isinstance(value, str) or not value:
+            raise SolanaRpcError("getGenesisHash returned an invalid value")
+        with self._cache_lock:
+            return self._genesis_hash_cache.setdefault(self.url, value)
+
+    def cached_genesis_hash(self) -> str:
+        with self._cache_lock:
+            value = self._genesis_hash_cache.get(self.url)
+        if value is None:
+            raise SolanaRpcError("RPC genesis hash has not been preloaded")
+        return value
+
+    def minimum_balance_for_rent_exemption(
+        self, data_size: int, *, commitment: str = "confirmed"
+    ) -> int:
+        """Return a cached rent exemption amount for immutable account sizing."""
+        size = int(data_size)
+        key = (self.url, size, commitment)
+        with self._cache_lock:
+            cached = self._rent_exemption_cache.get(key)
+        if cached is not None:
+            return cached
+        value = self.call(
+            "getMinimumBalanceForRentExemption", [size, {"commitment": commitment}]
+        )
+        try:
+            amount = int(value)
+        except (TypeError, ValueError) as exc:
+            raise SolanaRpcError("getMinimumBalanceForRentExemption returned an invalid value") from exc
+        with self._cache_lock:
+            return self._rent_exemption_cache.setdefault(key, amount)
+
+    def cached_minimum_balance_for_rent_exemption(
+        self, data_size: int, *, commitment: str = "confirmed"
+    ) -> int:
+        key = (self.url, int(data_size), commitment)
+        with self._cache_lock:
+            amount = self._rent_exemption_cache.get(key)
+        if amount is None:
+            raise SolanaRpcError("token-account rent exemption amount has not been preloaded")
+        return amount
+
+    def send_transaction(
+        self, transaction_base64: str, *, skip_preflight: bool = False
+    ) -> str:
         """Submit a signed base64 transaction with RPC preflight enabled."""
         if not transaction_base64:
             raise ValueError("serialized transaction is required")
@@ -280,7 +336,7 @@ class SolanaRpcClient:
                 transaction_base64,
                 {
                     "encoding": "base64",
-                    "skipPreflight": False,
+                    "skipPreflight": bool(skip_preflight),
                     "preflightCommitment": "confirmed",
                     "maxRetries": 3,
                 },
