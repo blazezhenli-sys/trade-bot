@@ -15,6 +15,7 @@ from quant_research.solana_dex import (
     find_program_address,
     parse_pumpswap_fee_config,
     parse_token_2022_transfer_fee_config,
+    token_2022_mint_extensions_supported,
     token_account_amount,
 )
 
@@ -65,6 +66,24 @@ def test_malformed_token_2022_extensions_remain_unknown() -> None:
 
     assert config is None
     assert parsed is False
+
+
+@pytest.mark.parametrize("extension_type", [18, 19])
+def test_metadata_only_token_2022_extensions_are_supported(extension_type: int) -> None:
+    data = bytearray(166 + 4 + 4)
+    data[165] = 1
+    data[166:168] = extension_type.to_bytes(2, "little")
+    data[168:170] = (4).to_bytes(2, "little")
+    assert token_2022_mint_extensions_supported(bytes(data))
+
+
+@pytest.mark.parametrize("extension_type", [1, 4, 12, 0xFFFF])
+def test_economic_or_unknown_token_2022_extensions_are_rejected(extension_type: int) -> None:
+    data = bytearray(170)
+    data[165] = 1
+    data[166:168] = extension_type.to_bytes(2, "little")
+    data[168:170] = (0).to_bytes(2, "little")
+    assert not token_2022_mint_extensions_supported(bytes(data))
 
 
 def test_rpc_client_decodes_multiple_accounts(monkeypatch) -> None:

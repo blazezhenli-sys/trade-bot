@@ -562,6 +562,34 @@ def parse_token_2022_transfer_fee_config(
     return config, True
 
 
+def token_2022_mint_extensions_supported(data: bytes) -> bool:
+    """Return whether a Token-2022 mint has only metadata-only extensions.
+
+    Extension IDs are the upstream Token-2022 ExtensionType discriminants:
+    MetadataPointer (18) and TokenMetadata (19). Unknown or malformed TLV
+    entries fail closed.
+    """
+    if len(data) == 82:
+        return True
+    if len(data) < 166 or any(data[82:165]) or data[165] != 1:
+        return False
+    cursor = 166
+    seen: set[int] = set()
+    while cursor < len(data):
+        if not any(data[cursor:]):
+            return True
+        if cursor + 4 > len(data):
+            return False
+        extension_type = int.from_bytes(data[cursor:cursor + 2], "little")
+        length = int.from_bytes(data[cursor + 2:cursor + 4], "little")
+        end = cursor + 4 + length
+        if extension_type not in {18, 19} or extension_type in seen or end > len(data):
+            return False
+        seen.add(extension_type)
+        cursor = end
+    return True
+
+
 def _anchor_discriminator(account_name: str) -> bytes:
     return hashlib.sha256(f"account:{account_name}".encode()).digest()[:8]
 
@@ -676,16 +704,19 @@ class PumpSwapDiscovery:
             current_epoch = None
 
         def token_for(mint: str, account: SolanaAccount) -> SolanaToken:
+            if account.owner == TOKEN_2022_PROGRAM_ID and not token_2022_mint_extensions_supported(account.data):
+                return SolanaToken(mint, decimals[mint], transfer_fee_known=False, token_program=account.owner)
             if account.owner == SPL_TOKEN_PROGRAM_ID:
-                return SolanaToken(mint, decimals[mint])
+                return SolanaToken(mint, decimals[mint], token_program=account.owner)
             if account.owner != TOKEN_2022_PROGRAM_ID:
-                return SolanaToken(mint, decimals[mint], transfer_fee_known=False)
+                return SolanaToken(mint, decimals[mint], transfer_fee_known=False, token_program=account.owner)
             transfer_config, parsed = parse_token_2022_transfer_fee_config(account.data)
             if transfer_config is None:
                 return SolanaToken(
                     mint,
                     decimals[mint],
                     transfer_fee_known=parsed,
+                    token_program=account.owner,
                 )
             if current_epoch is None:
                 return SolanaToken(mint, decimals[mint], transfer_fee_known=False)
@@ -695,6 +726,7 @@ class PumpSwapDiscovery:
                 transfer_fee_config=transfer_config,
                 transfer_fee_epoch=current_epoch,
                 transfer_fee_known=parsed,
+                token_program=account.owner,
             )
 
         vaults = tuple(vault for pool in pools for vault in (pool.base_vault, pool.quote_vault))

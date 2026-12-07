@@ -11,7 +11,9 @@ createServer(async (req, res) => {
     const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
     const file = normalize(join(root, pathname === '/' ? 'index.html' : `.${pathname}`));
     if (!file.startsWith(root)) throw new Error('invalid path');
-    const body = await readFile(file);
+    const body = pathname === '/solana_token_map.json'
+      ? await readFile(new URL('../data/solana_token_map.json', import.meta.url))
+      : await readFile(file);
     res.writeHead(200, { 'Content-Type': types[extname(file)] || 'application/octet-stream' });
     res.end(body);
   } catch {

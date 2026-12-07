@@ -235,6 +235,7 @@ SOLANA_DEX_PROGRAMS: dict[str, tuple[str, str]] = {
     "raydium-amm-v4": (SOLANA_DEX_PROGRAM_OWNERS["raydium-amm-v4"], "LiquidityStateV4"),
     "raydium-cpmm": (SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"], "PoolState"),
     "pumpswap": (SOLANA_DEX_PROGRAM_OWNERS["pumpswap"], "Pool"),
+    "pump-fun": (SOLANA_DEX_PROGRAM_OWNERS["pump-fun"], "BondingCurve"),
     "meteora-damm-v2": (SOLANA_DEX_PROGRAM_OWNERS["meteora-damm-v2"], "Pool"),
     "raydium-launchlab": (SOLANA_DEX_PROGRAM_OWNERS["raydium-launchlab"], "PoolState"),
 }
@@ -320,6 +321,9 @@ ONCHAIN_PRICE_MAX_AGE_SECONDS = 120.0
 ACCOUNT_SUBSCRIPTION_ACK_TIMEOUT_SECONDS = 30.0
 ACCOUNT_SUBSCRIPTION_MAX_ACK_RETRIES = 1
 LISTENER_MAX_ROUTE_HOPS = 4
+LISTENER_ROUTE_GRAPH_STEP_CAP = max(
+    1, int(os.getenv("SOLANA_ROUTE_GRAPH_STEP_CAP", "103000"))
+)
 LISTENER_PLAN_REFRESH_SECONDS = 300.0
 LISTENER_DISCOVERY_REBALANCE_SECONDS = 60.0
 
@@ -379,9 +383,11 @@ def _catalog_cycle_pools_for_mints(
     markets: Iterable[DexMarketSnapshot], target_mints: set[str], max_depth: int,
     *, on_search_limit: Callable[[str, int, int], None] | None = None,
     on_search_complete: Callable[[str, int, int, int, bool], None] | None = None,
+    on_cycle_found: Callable[[str, int], None] | None = None,
     allow_repeated_mints: bool = False,
     allow_pool_reuse: bool = False,
     search_step_cap: int = 103_000,
+    min_depth: int = 2,
 ) -> set[str]:
     """Return pool edges in bounded simple cycles rooted at selected mints."""
     return _catalog_cycle_pool_edges(
@@ -393,9 +399,11 @@ def _catalog_cycle_pools_for_mints(
         max_depth,
         on_search_limit=on_search_limit,
         on_search_complete=on_search_complete,
+        on_cycle_found=on_cycle_found,
         allow_repeated_mints=allow_repeated_mints,
         allow_pool_reuse=allow_pool_reuse,
         search_step_cap=search_step_cap,
+        min_depth=min_depth,
     )
 
 
@@ -405,9 +413,11 @@ def _catalog_cycle_pool_edges(
     max_depth: int,
     *, on_search_limit: Callable[[str, int, int], None] | None = None,
     on_search_complete: Callable[[str, int, int, int, bool], None] | None = None,
+    on_cycle_found: Callable[[str, int], None] | None = None,
     allow_repeated_mints: bool = False,
     allow_pool_reuse: bool = False,
     search_step_cap: int = 103_000,
+    min_depth: int = 2,
 ) -> set[str]:
     """Return pool IDs in bounded simple cycles rooted at selected mints."""
     adjacency: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -418,8 +428,11 @@ def _catalog_cycle_pool_edges(
     included: set[str] = set()
     if search_step_cap < 1:
         raise ValueError("search_step_cap must be at least 1")
-    for depth in range(2, max_depth + 1):
-        for root in target_mints or set(adjacency):
+    if min_depth < 2:
+        raise ValueError("min_depth must be at least 2")
+    roots = sorted(target_mints) if target_mints else sorted(adjacency)
+    for depth in range(min_depth, max_depth + 1):
+        for root in roots:
             if root not in adjacency:
                 continue
             budget = search_step_cap
@@ -445,6 +458,8 @@ def _catalog_cycle_pool_edges(
                     size = len(path) + 1
                     if size == depth and neighbor == root:
                         included.update((*path, edge))
+                        if on_cycle_found is not None:
+                            on_cycle_found(root, depth)
                     elif (
                         size < depth
                         # The configured base/root mint may only appear as the
@@ -474,6 +489,7 @@ def _prune_candidate_graph_edges(
     *,
     target_mints: set[str] | None = None,
     max_cycle_hops: int = 4,
+    search_step_cap: int = LISTENER_ROUTE_GRAPH_STEP_CAP,
 ) -> set[str]:
     """Keep pool edges that participate in bounded cycles rooted at target mints."""
     active = {
@@ -485,11 +501,12 @@ def _prune_candidate_graph_edges(
     return _catalog_cycle_pool_edges(
         (
             (pool_id, mint_a, mint_b)
-            for pool_id, (_dex_id, mint_a, mint_b) in active.items()
+            for pool_id, (_dex_id, mint_a, mint_b) in sorted(active.items())
         ),
         target_mints,
         max_cycle_hops,
         allow_repeated_mints=True,
+        search_step_cap=search_step_cap,
     )
 
 
@@ -506,12 +523,15 @@ def _prune_discovery_graph(markets: Iterable[DexMarketSnapshot]) -> set[str]:
 
 
 def _spl_mint_rejection(account: SolanaAccount | None) -> str | None:
+    from .solana_dex import token_2022_mint_extensions_supported
     if account is None:
         return "mint account missing"
-    if account.owner != SPL_TOKEN_PROGRAM_ID:
-        return "mint is not owned by the standard SPL Token Program"
+    if account.owner not in {SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}:
+        return "mint is not owned by a supported token program"
     if len(account.data) < 82:
         return "mint account layout is malformed"
+    if account.owner == TOKEN_2022_PROGRAM_ID and not token_2022_mint_extensions_supported(account.data):
+        return "mint has unsupported or malformed Token-2022 extensions"
     if (
         int.from_bytes(account.data[46:50], "little") != 0
         and account.address not in (STABLECOIN_MINTS | TRUSTED_LST_MINTS)
@@ -4993,6 +5013,7 @@ class SolanaDexMarketMonitor:
             self.route_base_mints or set(),
             self.route_graph_max_depth,
             allow_repeated_mints=True,
+            search_step_cap=LISTENER_ROUTE_GRAPH_STEP_CAP,
         )
         cycle_markets = tuple(
             market for market in cycle_markets if market.pool_address in relevant_pool_addresses
@@ -7507,8 +7528,6 @@ class SolanaDexMarketMonitor:
     ) -> dict[str, Any]:
         """Resolve a current dashboard route and its live transaction accounts."""
         with self._state_lock:
-            if route_id in self._route_stale_ids:
-                raise ValueError(f"route {route_id!r} has stale pool quotes")
             opportunity = next(
                 (
                     dict(row)
@@ -7623,11 +7642,14 @@ class SolanaDexMarketMonitor:
         builders: Iterable[Any] | None = None,
         minimum_net_profit_lamports: int | None = None,
         require_network_fee_estimate: bool = False,
+        opportunity_snapshot: Mapping[str, Any] | None = None,
+        profit_floor_only: bool = False,
         max_account_rent_lamports: int | None = None,
         reserve_account_rent: Callable[[int], None] | None = None,
         use_existing_wsol_balance: bool = False,
         track_created_route_accounts: bool = False,
     ) -> tuple[dict[str, Any], SolanaRpcClient, tuple[Any, ...], str | None]:
+        from solders.pubkey import Pubkey
         from .solana_transactions import (
             PumpSwapV2Builder,
             RaydiumCpmmBuilder,
@@ -7640,11 +7662,21 @@ class SolanaDexMarketMonitor:
             build_route_instructions,
         )
 
-        context = self.profitable_route_transaction_context(
-            route_id,
-            require_profitable=require_profitable,
-            input_amount_raw=input_amount_raw,
-        )
+        if opportunity_snapshot is None:
+            context = self.profitable_route_transaction_context(
+                route_id,
+                require_profitable=require_profitable,
+                input_amount_raw=input_amount_raw,
+            )
+        else:
+            opportunity = dict(opportunity_snapshot)
+            pool_addresses = tuple(opportunity.get("pool_addresses") or ())
+            if opportunity.get("route_id") != route_id or len(pool_addresses) < 2:
+                raise ValueError("provided opportunity snapshot does not match the route")
+            context = {
+                "opportunity": opportunity,
+                **self.transaction_context_snapshot(pool_addresses),
+            }
         minimum_final_output_raw = None
         if minimum_net_profit_lamports is not None:
             minimum_net_profit_lamports = int(minimum_net_profit_lamports)
@@ -7666,7 +7698,9 @@ class SolanaDexMarketMonitor:
                     f"({estimated_net_profit_lamports} < {minimum_net_profit_lamports} lamports)"
                 )
             minimum_final_output_raw = (
-                amount_in_raw
+                amount_in_raw + 1
+                if profit_floor_only
+                else amount_in_raw
                 + estimated_network_fee_lamports
                 + minimum_net_profit_lamports
             )
@@ -7766,6 +7800,7 @@ class SolanaDexMarketMonitor:
             require_profitable=require_profitable,
             route_executor_program_id=route_executor_program_id,
             minimum_final_output_raw=minimum_final_output_raw,
+            profit_floor_only=profit_floor_only,
             existing_wsol_balance_raw=existing_wsol_balance_raw,
             additional_wsol_sources=additional_wsol_sources,
         )
@@ -8073,6 +8108,8 @@ class SolanaDexMarketMonitor:
         reserve_account_rent: Callable[[int], None] | None = None,
         abort_before_send: Callable[[], bool] | None = None,
         simulate_only: bool = False,
+        opportunity_snapshot: Mapping[str, Any] | None = None,
+        profit_floor_only: bool = False,
     ) -> dict[str, Any]:
         """Sign, simulate, submit, and confirm one route transaction."""
         from .solana_config import solana_cluster
@@ -8094,6 +8131,8 @@ class SolanaDexMarketMonitor:
                 input_amount_raw=input_amount_raw,
                 minimum_net_profit_lamports=minimum_net_profit_lamports,
                 require_network_fee_estimate=require_network_fee_estimate,
+                opportunity_snapshot=opportunity_snapshot,
+                profit_floor_only=profit_floor_only,
                 max_account_rent_lamports=max_account_rent_lamports,
                 reserve_account_rent=reserve_account_rent,
                 use_existing_wsol_balance=True,
@@ -8118,7 +8157,15 @@ class SolanaDexMarketMonitor:
         ):
             raise ValueError("route submission currently supports wSOL-rooted cycles only")
         amount_out_raw = int(opportunity["amount_out_raw"])
-        minimum_output_raw = amount_out_raw * (10_000 - slippage_bps) // 10_000
+        # The pre-submission profitability check may include network fees and
+        # the configured profit target. Once submitted, those fees are paid
+        # whether the atomic swap succeeds or fails, so only require the swap
+        # to return more than its input amount.
+        minimum_output_raw = (
+            int(opportunity["amount_in_raw"]) + 1
+            if profit_floor_only
+            else amount_out_raw * (10_000 - slippage_bps) // 10_000
+        )
         estimated_network_fee_lamports = _route_network_fee_reserve_lamports(opportunity)
         account_rent_lamports = int(context.get("account_rent_lamports") or 0)
         estimated_net_profit_lamports = (
@@ -8126,7 +8173,7 @@ class SolanaDexMarketMonitor:
             - int(opportunity["amount_in_raw"])
             - estimated_network_fee_lamports
         )
-        if minimum_net_profit_lamports is not None:
+        if minimum_net_profit_lamports is not None and not profit_floor_only:
             minimum_output_raw = max(
                 minimum_output_raw,
                 int(opportunity["amount_in_raw"])
@@ -8136,6 +8183,8 @@ class SolanaDexMarketMonitor:
         if minimum_output_raw <= 0:
             raise ValueError("quoted minimum output rounds down to zero")
         if minimum_output_raw > amount_out_raw:
+            if profit_floor_only:
+                raise ValueError("quoted route does not return more than its input amount")
             raise ValueError("quoted route cannot meet the minimum net profit after slippage")
         if (
             expected_minimum_output_raw is not None
@@ -11089,24 +11138,15 @@ class SolanaDexMarketMonitor:
         snapshot: _RouteRefreshSnapshot,
         computed: Mapping[str, dict[str, Any]],
     ) -> bool:
-        """Publish current results, re-queueing routes changed mid-evaluation."""
+        """Publish snapshot results; newer pool updates already queue a refresh."""
         stale_versions: set[str] = set()
         with self._route_schedule_lock:
             for route_id, row in computed.items():
                 route = self._route_matrix.get(route_id)
-                if snapshot.topology_version != self._route_topology_version or route is None or any(
-                    snapshot.pool_versions.get(pool_address, 0)
-                    != self._route_pool_versions.get(pool_address, 0)
-                    for pool_address in route.pool_addresses
-                ):
-                    stale_versions.add(route_id)
+                if route is None:
                     continue
                 self._route_result_cache[route_id] = row
                 self._route_stale_ids.discard(route_id)
-            self._route_dirty_ids.update(stale_versions)
-            self._route_stale_ids.update(stale_versions)
-            if stale_versions:
-                self._route_pending = True
 
         now = _utc_now()
         if snapshot.fee_rescore:
@@ -11217,9 +11257,9 @@ class SolanaDexMarketMonitor:
                     funnel["skipped_network_prefilter"] += 1
             candidates = row.get("_gross_candidate_quotes") or ()
             if candidates:
-                # All route inputs and profits are denominated in wSOL lamports,
-                # so compare absolute profit across candidates rather than return rate.
-                best_candidate = max(candidates, key=attrgetter("gross_profit"))
+                best_candidate = max(
+                    candidates, key=attrgetter("gross_profit")
+                )
                 candidate_return_bps = (
                     best_candidate.gross_profit / best_candidate.amount_in * 10_000
                     if best_candidate.amount_in > 0 else float("-inf")
@@ -11228,7 +11268,9 @@ class SolanaDexMarketMonitor:
             if candidates and quote_stage == "quoteable":
                 # Track the best quote at the quoteable-size stage, before the
                 # positive-gross split. This may be profitable or unprofitable.
-                best_candidate = max(candidates, key=attrgetter("gross_profit"))
+                best_candidate = max(
+                    candidates, key=attrgetter("gross_profit")
+                )
                 candidate_return_bps = (
                     best_candidate.gross_profit / best_candidate.amount_in * 10_000
                     if best_candidate.amount_in > 0 else float("-inf")

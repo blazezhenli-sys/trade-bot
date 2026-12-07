@@ -465,6 +465,15 @@
     <dialog id="settings-dialog"><form method="dialog"><h2>Provider configuration</h2><p>Enter the backend API origin and optional provider endpoints. Changes apply after reload.</p><label for="api-base">Primary API base URL</label><input id="api-base" placeholder="http://localhost:8000"><label for="provider-json">Additional providers (JSON array)</label><textarea id="provider-json" rows="6" placeholder='[{"id":"devnet","label":"Devnet","apiBase":"http://localhost:8001"}]'></textarea><p><button id="settings-save" class="settings-button" type="button">Save and reload</button> <button class="settings-button" value="cancel">Cancel</button></p></form></dialog>
     <script src="./config.js"></script>
     <script>
+      window.SOLANA_MINT_SYMBOLS = window.SOLANA_MINT_SYMBOLS || {};
+      fetch('./solana_token_map.json').then(response => response.ok ? response.json() : {}).then(tokens => {
+        for (const [mint, metadata] of Object.entries(tokens)) {
+          if (metadata.symbol) window.SOLANA_MINT_SYMBOLS[mint] = metadata.symbol;
+        }
+        window.dispatchEvent(new Event('solana-mint-symbols-ready'));
+      }).catch(() => {});
+    </script>
+    <script>
       const runtimeConfig = (() => { try { return JSON.parse(localStorage.getItem('marketExplorerConfig') || '{}'); } catch { return {}; } })();
       const configuredApiBase = String(runtimeConfig.apiBase ?? window.MARKET_EXPLORER_API_BASE ?? '').replace(/\/$/, '');
       window.MARKET_EXPLORER_PROVIDERS = runtimeConfig.providers ?? window.MARKET_EXPLORER_PROVIDERS ?? [];
@@ -507,7 +516,7 @@
       function rememberMintSymbol(mint, symbol) {
         if (!mint || !symbol) return;
         const label = String(symbol).trim();
-        if (!label || label === mint || (label.length >= 5 && mint.startsWith(label))) return;
+        if (!label || label === mint || (label.length >= 3 && mint.startsWith(label)) || (label.length >= 32 && label.length <= 44 && /^[1-9A-HJ-NP-Za-km-z]+$/.test(label))) return;
         mintSymbols.set(mint, label);
       }
       function rememberMintSymbolsFromRows(rows) {
@@ -562,9 +571,10 @@
         return changes.slice(0, 3).join(' · ') || 'No displayed change';
       }
       function mintSymbol(mint, fallback) {
+        if (window.SOLANA_MINT_SYMBOLS?.[mint]) return window.SOLANA_MINT_SYMBOLS[mint];
         if (mintSymbols.has(mint)) return mintSymbols.get(mint);
         if (fallback && fallback !== mint && !(fallback.length >= 5 && mint?.startsWith(fallback))) return fallback;
-        return 'Unknown token';
+        return mint ? `${String(mint).slice(0, 4)}…${String(mint).slice(-4)}` : 'Unknown token';
       }
       function renderRecentPoolFeed() {
         const feed = $('recent-pool-feed');
@@ -647,7 +657,12 @@
       const formatRouteProgress = health => health.route_calculations_enabled === false
         ? 'Route calculations are disabled.'
         : `${health.route_quote_ready_pool_count || 0} quote-ready pools · ${health.route_quote_ready_mint_count || 0} start mints checked · ${health.route_cycles_checked || 0} cycles checked · ${health.route_estimates_found || 0} estimates found.`;
+      let latestRouteFunnel = null;
+      let latestDexPayload = null;
+      const mintLabel = mint => window.SOLANA_MINT_SYMBOLS?.[mint] || mintSymbols.get(mint) || String(mint || '').slice(0, 8);
+      const routeLabel = route => String(route || '').split('>').map(mintLabel).join(' → ');
       const renderRouteFunnel = funnel => {
+        latestRouteFunnel = funnel;
         const values = funnel || {};
         const bestMarginal = document.getElementById('route-funnel-best-marginal');
         if (bestMarginal && Object.hasOwn(values, 'best_marginal_rate_product')) {
@@ -665,14 +680,14 @@
           const bps = values.best_profit_candidate_return_bps;
           bestGross.textContent = bps == null
             ? 'waiting for candidate quotes'
-            : `gross profit ${values.best_profit_candidate_profit_raw} raw (${Number(bps).toFixed(2)} bps) · DEX swap fees ${((values.best_profit_candidate_swap_fees || []).map(fee => `${Number(fee.amount_raw).toLocaleString()} raw ${String(fee.mint || '').slice(0, 8)}`).join(' + ') || 'none reported')} · network fees: base ${values.best_profit_candidate_base_fee_lamports == null ? 'unavailable' : `${Number(values.best_profit_candidate_base_fee_lamports).toLocaleString()} lamports`} + priority ${values.best_profit_candidate_priority_fee_lamports == null ? 'unavailable' : `${Number(values.best_profit_candidate_priority_fee_lamports).toLocaleString()} lamports`} · route ${values.best_profit_candidate_route || 'unknown'} · input ${values.best_profit_candidate_input_raw} raw → output ${values.best_profit_candidate_output_raw} raw`;
+            : `gross profit ${values.best_profit_candidate_profit_raw} raw (${Number(bps).toFixed(2)} bps) · DEX swap fees ${((values.best_profit_candidate_swap_fees || []).map(fee => `${Number(fee.amount_raw).toLocaleString()} raw ${mintLabel(fee.mint)}`).join(' + ') || 'none reported')} · network fees: base ${values.best_profit_candidate_base_fee_lamports == null ? 'unavailable' : `${Number(values.best_profit_candidate_base_fee_lamports).toLocaleString()} lamports`} + priority ${values.best_profit_candidate_priority_fee_lamports == null ? 'unavailable' : `${Number(values.best_profit_candidate_priority_fee_lamports).toLocaleString()} lamports`} · route ${routeLabel(values.best_profit_candidate_route) || 'unknown'} · input ${values.best_profit_candidate_input_raw} raw → output ${values.best_profit_candidate_output_raw} raw`;
           }
         }
         const lastBatch = values.best_quoteable_last_batch;
         const lastBatchNode = document.getElementById('route-funnel-best-gross-last-batch');
         if (lastBatchNode) {
           lastBatchNode.textContent = lastBatch
-            ? `gross profit ${lastBatch.profit_raw} raw (${Number(lastBatch.return_bps).toFixed(2)} bps) · DEX swap fees ${(lastBatch.swap_fees || []).map(fee => `${Number(fee.amount_raw).toLocaleString()} raw ${String(fee.mint || '').slice(0, 8)}`).join(' + ') || 'none reported'} · network fees: base ${lastBatch.base_fee_lamports == null ? 'unavailable' : `${Number(lastBatch.base_fee_lamports).toLocaleString()} lamports`} + priority ${lastBatch.priority_fee_lamports == null ? 'unavailable' : `${Number(lastBatch.priority_fee_lamports).toLocaleString()} lamports`} · route ${lastBatch.route || 'unknown'} · input ${lastBatch.input_raw} raw → output ${lastBatch.output_raw} raw`
+            ? `gross profit ${lastBatch.profit_raw} raw (${Number(lastBatch.return_bps).toFixed(2)} bps) · DEX swap fees ${(lastBatch.swap_fees || []).map(fee => `${Number(fee.amount_raw).toLocaleString()} raw ${mintLabel(fee.mint)}`).join(' + ') || 'none reported'} · network fees: base ${lastBatch.base_fee_lamports == null ? 'unavailable' : `${Number(lastBatch.base_fee_lamports).toLocaleString()} lamports`} + priority ${lastBatch.priority_fee_lamports == null ? 'unavailable' : `${Number(lastBatch.priority_fee_lamports).toLocaleString()} lamports`} · route ${routeLabel(lastBatch.route) || 'unknown'} · input ${lastBatch.input_raw} raw → output ${lastBatch.output_raw} raw`
             : 'no quoteable routes in the latest refresh batch';
         }
         const dropoffs = document.getElementById('route-funnel-dropoffs');
@@ -702,6 +717,15 @@
           if (node) node.textContent = Number(values[key] || 0).toLocaleString();
         }
       };
+      window.addEventListener('solana-mint-symbols-ready', () => {
+        if (latestRouteFunnel) renderRouteFunnel(latestRouteFunnel);
+        renderRecentPoolFeed();
+        if (routeMapState.graph) {
+          renderRouteCycles(routeMapState.graph, routeMapState.estimates);
+          drawRouteMap(routeMapState.graph);
+        }
+        if (latestDexPayload) renderDex(latestDexPayload);
+      });
       const renderBaseFeeTelemetry = (funnel, telemetry) => {
         const node = document.getElementById('route-base-fee-telemetry');
         if (!node) return;
@@ -731,7 +755,6 @@
         for (const [id, key] of Object.entries({
           'auto-route-priority': 'positive_after_priority_fee',
           'auto-route-wsol': 'wsol_cycles',
-          'auto-route-all-in': 'all_in_quotes',
           'auto-route-minimum': 'above_minimum_profit',
           'auto-route-supported': 'supported_route_shapes',
           'auto-route-attempt': 'would_queue_if_enabled',
@@ -743,6 +766,7 @@
         if (mode) mode.textContent = 'Cumulative evaluation counts · since startup';
         const drops = document.getElementById('auto-route-drops');
         if (drops) drops.textContent = [
+          ['stale route result', 'drop_stale_route_result'],
           ['no full-cost route result', 'drop_no_all_in_quote'],
           ['all-in quote but no profitable trade', 'drop_no_positive_all_in_trade'],
           ['missing all-in fee data', 'drop_missing_net_fee_data'],
@@ -753,7 +777,7 @@
         const reasonNode = document.getElementById('auto-route-all-in-reasons');
         if (reasonNode) reasonNode.textContent = reasons.length
           ? reasons.map(([reason, count]) => `${reason} ${Number(count).toLocaleString()}`).join(' · ')
-          : 'none among execution candidates';
+          : 'no unavailable-result reasons recorded';
       };
       const formatAccountDataCoverage = coverage => Object.entries(coverage || {})
         .map(([kind, counts]) => {
@@ -902,13 +926,15 @@
         const compact = mint => mint ? `${String(mint).slice(0, 4)}…${String(mint).slice(-4)}` : 'unknown mint';
         const baseMint = compact(row.base_mint);
         const quoteMint = compact(row.quote_mint);
-        const base = row.base_symbol ? `${escapeHtml(row.base_symbol)} (${baseMint})` : baseMint;
-        const quote = row.quote_symbol ? `${escapeHtml(row.quote_symbol)} (${quoteMint})` : quoteMint;
+        const baseSymbol = mintSymbol(row.base_mint, row.base_symbol);
+        const quoteSymbol = mintSymbol(row.quote_mint, row.quote_symbol);
+        const base = `${escapeHtml(baseSymbol)} (${baseMint})`;
+        const quote = `${escapeHtml(quoteSymbol)} (${quoteMint})`;
         return `${base} ↔ ${quote}`;
       }
 
       function displayTicker(symbol, mint) {
-        return symbol || (mint ? `${String(mint).slice(0, 4)}…${String(mint).slice(-4)}` : 'token');
+        return mint ? mintSymbol(mint, symbol) : (symbol || 'token');
       }
 
       function poolRelativePrice(row, role) {
@@ -950,7 +976,7 @@
         return {
           key: JSON.stringify(ordered),
           mints: ordered,
-          symbols: forward ? [row.base_symbol, row.quote_symbol] : [row.quote_symbol, row.base_symbol],
+          symbols: forward ? [mintSymbol(row.base_mint, row.base_symbol), mintSymbol(row.quote_mint, row.quote_symbol)] : [mintSymbol(row.quote_mint, row.quote_symbol), mintSymbol(row.base_mint, row.base_symbol)],
           // Compare every pool as units of the lexically first mint per second mint.
           price: forward ? Number(row.price_usd) / Number(row.quote_price_usd)
             : Number(row.quote_price_usd) / Number(row.price_usd),
@@ -959,6 +985,7 @@
       }
 
       function renderDex(payload) {
+        latestDexPayload = payload;
         const dataCoverageOpen = $('dex-summary').querySelector('.dex-data-details')?.open ?? false;
         const dex = payload.dex || {};
         const health = dex.health || {};
@@ -1021,7 +1048,7 @@
         const feeCoverage = Object.entries(health.pool_fee_coverage_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)} ${counts.known}/${counts.pools} (${counts.protocol_decoded} on-chain · ${counts.reported} reported · ${counts.unknown} unknown)`).join(' · ');
         const routeFunnelScrollLeft = $('dex-summary').querySelector('.route-funnel-grid')?.scrollLeft || 0;
         if (!$('dex-summary').querySelector('#route-funnel-checked')) {
-        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>finder pools</small></div><div class="dex-stat"><strong>${(health.listener_eligible_pools || 0).toLocaleString()}</strong><small>cycle-eligible pools</small></div><div class="dex-stat"><strong>${(health.selected_pool_count || rows.length).toLocaleString()}</strong><small>selected pools</small></div><div class="dex-stat"><strong>${(health.unique_tokens || 0).toLocaleString()}</strong><small>mints in cycles</small></div><div class="dex-stat"><strong>${(health.account_messages_per_second || 0).toFixed(1)}</strong><small>account updates / sec</small></div><div class="dex-stat"><strong>${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}</strong><small>subscriptions acknowledged / requested / desired</small></div></div><div class="dex-route-funnel"><strong>Route profitability · cumulative since startup</strong><div class="dex-stat-grid route-funnel-grid"><div class="dex-stat"><strong id="route-funnel-checked">0</strong><small>routes checked</small></div><div class="dex-stat"><strong id="route-funnel-ready">0</strong><small>quote-ready</small></div><div class="dex-stat"><strong id="route-funnel-marginal">0</strong><small>positive marginal</small></div><div class="dex-stat"><strong id="route-funnel-budget">0</strong><small>budget available</small></div><div class="dex-stat"><strong id="route-funnel-prefilter">0</strong><small>after cached-fee prefilter</small></div><div class="dex-stat"><strong id="route-funnel-search">0</strong><small>quote searches</small></div><div class="dex-stat"><strong id="route-funnel-quoteable">0</strong><small>quoteable size</small></div><div class="dex-stat"><strong id="route-funnel-gross">0</strong><small>positive gross</small></div><div class="dex-stat"><strong id="route-funnel-fees">0</strong><small>gross + fee data</small></div><div class="dex-stat"><strong id="route-funnel-base">0</strong><small>positive after base fee</small></div><div class="dex-stat"><strong id="route-funnel-priority">0</strong><small>positive after priority fee · route funnel</small></div><div class="dex-stat"><strong id="auto-route-all-in">0</strong><small>full-cost result</small></div><div class="dex-stat"><strong id="auto-route-minimum">0</strong><small>meet profit minimum</small></div><div class="dex-stat"><strong id="auto-route-supported">0</strong><small>supported swap shape</small></div><div class="dex-stat"><strong id="auto-route-attempt">0</strong><small>would enter execution queue</small></div></div><div class="dex-source-line dex-route-reasons"><strong>Execution preflight · cumulative candidates</strong><br><strong>Why no full-cost quote?</strong> <span id="auto-route-all-in-reasons">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Execution funnel drop-offs:</strong> <span id="auto-route-drops">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Highest marginal product:</strong> <span id="route-funnel-best-marginal">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Best quoteable route (lifetime):</strong> <span id="route-funnel-best-gross">waiting for candidate quotes</span></div><div class="dex-source-line"><strong>Best quoteable route (latest batch):</strong> <span id="route-funnel-best-gross-last-batch">waiting for route evaluations</span></div></div><details class="dex-data-details"><summary>Data coverage</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Source:</strong> the finder records supported pools. The listener allocates account subscriptions to complete circular routes in the mint-pool graph.</div><div class="dex-source-line"><strong>Limits:</strong> live token balances are shown when reserve snapshots are available; these are token amounts, not USD liquidity. 24h volume and transaction history may be unavailable.</div><div class="dex-source-line"><strong>Pool fees:</strong> ${knownFees} of ${totalFeeRows} shown pools have a fee decoded from subscribed state; unknown fees are left blank.</div><div class="dex-source-line"><strong>Pool programs:</strong> ${Object.entries(health.dexes || {}).map(([name, count]) => `${escapeHtml(name)} ${count}`).join(' · ') || 'waiting for qualifying pools'}</div><div class="dex-source-line"><strong>Route progress:</strong> <span id="route-progress">${formatRouteProgress(health)}</span></div><div class="dex-source-line"><strong>First quote blocker per pool:</strong> <span id="route-blockers">${formatRouteBlockers(health.route_blocker_counts)}</span></div><div class="dex-source-line"><strong>Account feed replies:</strong> <span id="initial-account-data">${formatAccountDataCoverage(health.account_data_coverage)}</span></div><div class="dex-source-line"><strong>Notification data:</strong> <span id="notification-data"> ${health.account_notification_bytes_per_second == null ? 'waiting for measurements' : `${(health.account_notification_bytes_per_second * 8 / 1_000_000).toFixed(2)} Mbit/s (${(health.account_notification_bytes_per_second / 1024).toFixed(1)} KiB/s)`} received from account updates; average ${health.account_messages_per_second > 0 ? `${(health.account_notification_bytes_per_second / health.account_messages_per_second).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.</span></div><div class="dex-source-line"><strong>Connections by provider:</strong> <span id="provider-status">${formatProviderStatus(health.account_provider_status)}</span></div><div class="dex-source-line"><strong>Feed accounting:</strong> <span id="feed-accounting">${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.</span></div><div class="dex-source-line"><strong>Requested feeds by type:</strong> <span id="feed-types">${Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(' · ') || 'waiting for account subscriptions'}</span></div><div class="dex-source-line"><strong>Requested feeds by pool type:</strong> <span id="feed-dex">${Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)}: ${Object.entries(counts).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions'}</span></div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}</div></details>`;
+        $('dex-summary').innerHTML = `<div class="dex-stat-grid"><div class="dex-stat"><strong>${(health.discovered_pools || 0).toLocaleString()}</strong><small>finder pools</small></div><div class="dex-stat"><strong>${(health.listener_eligible_pools || 0).toLocaleString()}</strong><small>cycle-eligible pools</small></div><div class="dex-stat"><strong>${(health.selected_pool_count || rows.length).toLocaleString()}</strong><small>selected pools</small></div><div class="dex-stat"><strong>${(health.unique_tokens || 0).toLocaleString()}</strong><small>mints in cycles</small></div><div class="dex-stat"><strong>${(health.account_messages_per_second || 0).toFixed(1)}</strong><small>account updates / sec</small></div><div class="dex-stat"><strong>${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}</strong><small>subscriptions acknowledged / requested / desired</small></div></div><div class="dex-route-funnel"><strong>Route profitability · cumulative since startup</strong><div class="dex-stat-grid route-funnel-grid"><div class="dex-stat"><strong id="route-funnel-checked">0</strong><small>routes checked</small></div><div class="dex-stat"><strong id="route-funnel-ready">0</strong><small>quote-ready</small></div><div class="dex-stat"><strong id="route-funnel-marginal">0</strong><small>positive marginal</small></div><div class="dex-stat"><strong id="route-funnel-budget">0</strong><small>budget available</small></div><div class="dex-stat"><strong id="route-funnel-prefilter">0</strong><small>after cached-fee prefilter</small></div><div class="dex-stat"><strong id="route-funnel-search">0</strong><small>quote searches</small></div><div class="dex-stat"><strong id="route-funnel-quoteable">0</strong><small>quoteable size</small></div><div class="dex-stat"><strong id="route-funnel-gross">0</strong><small>positive gross</small></div><div class="dex-stat"><strong id="route-funnel-fees">0</strong><small>gross + fee data</small></div><div class="dex-stat"><strong id="route-funnel-base">0</strong><small>positive after base fee</small></div><div class="dex-stat"><strong id="route-funnel-priority">0</strong><small>positive after priority fee · route funnel</small></div><div class="dex-stat"><strong id="auto-route-minimum">0</strong><small>meet profit minimum</small></div><div class="dex-stat"><strong id="auto-route-supported">0</strong><small>supported swap shape</small></div><div class="dex-stat"><strong id="auto-route-attempt">0</strong><small>would enter execution queue</small></div></div><div class="dex-source-line dex-route-reasons"><strong>Execution preflight · cumulative candidates</strong><br><strong>Why no full-cost quote?</strong> <span id="auto-route-all-in-reasons">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Execution funnel drop-offs:</strong> <span id="auto-route-drops">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Highest marginal product:</strong> <span id="route-funnel-best-marginal">waiting for route evaluations</span></div><div class="dex-source-line"><strong>Best quoteable route (lifetime):</strong> <span id="route-funnel-best-gross">waiting for candidate quotes</span></div><div class="dex-source-line"><strong>Best quoteable route (latest batch):</strong> <span id="route-funnel-best-gross-last-batch">waiting for route evaluations</span></div></div><details class="dex-data-details"><summary>Data coverage</summary><div class="dex-data-body"><div class="dex-source-line"><strong>Source:</strong> the finder records supported pools. The listener allocates account subscriptions to complete circular routes in the mint-pool graph.</div><div class="dex-source-line"><strong>Limits:</strong> live token balances are shown when reserve snapshots are available; these are token amounts, not USD liquidity. 24h volume and transaction history may be unavailable.</div><div class="dex-source-line"><strong>Pool fees:</strong> ${knownFees} of ${totalFeeRows} shown pools have a fee decoded from subscribed state; unknown fees are left blank.</div><div class="dex-source-line"><strong>Pool programs:</strong> ${Object.entries(health.dexes || {}).map(([name, count]) => `${escapeHtml(name)} ${count}`).join(' · ') || 'waiting for qualifying pools'}</div><div class="dex-source-line"><strong>Route progress:</strong> <span id="route-progress">${formatRouteProgress(health)}</span></div><div class="dex-source-line"><strong>First quote blocker per pool:</strong> <span id="route-blockers">${formatRouteBlockers(health.route_blocker_counts)}</span></div><div class="dex-source-line"><strong>Account feed replies:</strong> <span id="initial-account-data">${formatAccountDataCoverage(health.account_data_coverage)}</span></div><div class="dex-source-line"><strong>Notification data:</strong> <span id="notification-data"> ${health.account_notification_bytes_per_second == null ? 'waiting for measurements' : `${(health.account_notification_bytes_per_second * 8 / 1_000_000).toFixed(2)} Mbit/s (${(health.account_notification_bytes_per_second / 1024).toFixed(1)} KiB/s)`} received from account updates; average ${health.account_messages_per_second > 0 ? `${(health.account_notification_bytes_per_second / health.account_messages_per_second).toFixed(0)} bytes per notification` : 'waiting for updates'}; excludes WebSocket framing and network overhead.</span></div><div class="dex-source-line"><strong>Connections by provider:</strong> <span id="provider-status">${formatProviderStatus(health.account_provider_status)}</span></div><div class="dex-source-line"><strong>Feed accounting:</strong> <span id="feed-accounting">${health.account_feed_descriptor_count || 0} requested account addresses; ${health.account_feed_unclassified_count || 0} without a recorded role.</span></div><div class="dex-source-line"><strong>Requested feeds by type:</strong> <span id="feed-types">${Object.entries(health.account_feeds_by_type || {}).sort((a, b) => b[1] - a[1]).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(' · ') || 'waiting for account subscriptions'}</span></div><div class="dex-source-line"><strong>Requested feeds by pool type:</strong> <span id="feed-dex">${Object.entries(health.account_feeds_by_dex || {}).map(([dex, counts]) => `${escapeHtml(dex)}: ${Object.entries(counts).map(([name, count]) => `${escapeHtml(name.replaceAll('_', ' '))} ${count}`).join(', ')}`).join(' · ') || 'waiting for account subscriptions'}</span></div>${health.last_error ? `<div class="dex-warning">${escapeHtml(health.last_error)}</div>` : ''}</div></details>`;
         } else {
           const values = [health.discovered_pools, health.listener_eligible_pools, health.selected_pool_count ?? rows.length, health.unique_tokens, health.account_messages_per_second, `${health.healthy_account_subscriptions || 0} / ${health.account_subscriptions || 0} / ${health.desired_account_subscriptions || 0}`];
           $('dex-summary').querySelectorAll('.dex-stat-grid:first-child .dex-stat strong').forEach((node, index) => { if (values[index] !== undefined && values[index] !== null) node.textContent = index === 4 ? Number(values[index]).toFixed(1) : typeof values[index] === 'number' ? values[index].toLocaleString() : values[index]; });
@@ -1045,14 +1072,15 @@
           return;
         }
         const shortMint = mint => mint ? `${String(mint).slice(0, 4)}…${String(mint).slice(-4)}` : '';
+        const tokenMintLabel = mint => mint ? (window.SOLANA_MINT_SYMBOLS?.[mint] || mintSymbols.get(mint) || `${String(mint).slice(0, 4)}…${String(mint).slice(-4)}`) : '';
         const tokenAmount = (value, mint) => value === null || value === undefined || !Number.isFinite(Number(value))
           ? '—'
-          : `${Number(value).toLocaleString(undefined, {maximumFractionDigits: 8})} ${shortMint(mint)}`;
+          : `${Number(value).toLocaleString(undefined, {maximumFractionDigits: 8})} ${tokenMintLabel(mint)}`;
         const feeSourceLabel = source => source === 'geckoterminal' ? 'reported' : source ? 'protocol/config' : 'unknown';
         const opportunityRows = opportunities.slice(0, 10).map(row => {
           const displayLegs = row.legs?.length ? row.legs : (row.sample_quotes || []).find(sample => sample.legs?.length)?.legs || [];
           const path = displayLegs.map(leg =>
-            `${escapeHtml(leg.dex_id)} ${shortMint(leg.pool_address)} · ${shortMint(leg.token_in)}→${shortMint(leg.token_out)} · ${Number(leg.amount_in).toLocaleString(undefined, {maximumFractionDigits: 6})}→${Number(leg.amount_out).toLocaleString(undefined, {maximumFractionDigits: 6})}`
+            `${escapeHtml(leg.dex_id)} ${shortMint(leg.pool_address)} · ${escapeHtml(tokenMintLabel(leg.token_in))}→${escapeHtml(tokenMintLabel(leg.token_out))} · ${Number(leg.amount_in).toLocaleString(undefined, {maximumFractionDigits: 6})}→${Number(leg.amount_out).toLocaleString(undefined, {maximumFractionDigits: 6})}`
           ).join(' &nbsp;›&nbsp; ');
           const feeImpact = displayLegs.map(leg => {
             const components = Object.entries(leg.pool_fee_components_bps || {})
@@ -1061,9 +1089,9 @@
               .join(' + ');
             const componentLabel = components ? ` · ${components}` : '';
             const creatorFee = Number(leg.pool_creator_fee) > 0
-              ? ` · creator fee ${Number(leg.pool_creator_fee).toLocaleString(undefined, {maximumFractionDigits: 8})} ${shortMint(leg.pool_creator_fee_mint)}`
+              ? ` · creator fee ${Number(leg.pool_creator_fee).toLocaleString(undefined, {maximumFractionDigits: 8})} ${tokenMintLabel(leg.pool_creator_fee_mint)}`
               : '';
-            return `${escapeHtml(leg.dex_id)} pool fee ${Number(leg.pool_fee_bps).toFixed(1)} bps (${escapeHtml(feeSourceLabel(leg.pool_fee_source))})${componentLabel} · ${Number(leg.pool_fee).toLocaleString(undefined, {maximumFractionDigits: 8})} ${shortMint(leg.pool_fee_mint || leg.token_in)}${creatorFee} · transfer in/out ${Number(leg.transfer_fee_in).toLocaleString(undefined, {maximumFractionDigits: 8})}/${Number(leg.transfer_fee_out).toLocaleString(undefined, {maximumFractionDigits: 8})} · ${Number(leg.price_impact_bps).toFixed(1)} bps impact`;
+            return `${escapeHtml(leg.dex_id)} pool fee ${Number(leg.pool_fee_bps).toFixed(1)} bps (${escapeHtml(feeSourceLabel(leg.pool_fee_source))})${componentLabel} · ${Number(leg.pool_fee).toLocaleString(undefined, {maximumFractionDigits: 8})} ${escapeHtml(tokenMintLabel(leg.pool_fee_mint || leg.token_in))}${creatorFee} · transfer in/out ${Number(leg.transfer_fee_in).toLocaleString(undefined, {maximumFractionDigits: 8})}/${Number(leg.transfer_fee_out).toLocaleString(undefined, {maximumFractionDigits: 8})} · ${Number(leg.price_impact_bps).toFixed(1)} bps impact`;
           }).join(' · ');
           const sampleSummary = (row.sample_quotes || []).map(sample => sample.available
             ? `size ${tokenAmount(sample.amount_in, row.start_mint)}: output ${tokenAmount(sample.amount_out_before_network, row.start_mint)} · ${sample.estimated_net_profit_sol === undefined ? `profit before network ${tokenAmount(sample.profit_before_network, row.start_mint)}` : `estimated net ${sol(sample.estimated_net_profit_sol)}`}`
@@ -1237,7 +1265,7 @@
           && lastRouteListRender.limit === routeListLimit) {
           return;
         }
-        const symbols = new Map((graph.nodes || []).map(node => [node.mint, node.symbol || node.mint.slice(0, 8)]));
+        const symbols = new Map((graph.nodes || []).map(node => [node.mint, mintLabel(node.mint)]));
         const amount = value => value === null || value === undefined ? '—' : Number(value).toLocaleString(undefined, {maximumFractionDigits: 6});
         const solAmount = value => value === null || value === undefined ? '—' : `${Number(value).toLocaleString(undefined, {maximumFractionDigits: 9})} SOL`;
         const priorityFeeDetails = row => row?.network_priority_fee_lamports === null || row?.network_priority_fee_lamports === undefined
@@ -1259,7 +1287,7 @@
           const profit = estimate?.all_in_available ? Number(estimate.net_profit_sol) : -Infinity;
           return {id:cycle.id, pools:cycle.pools, mints:cycle.mints, quoted, profit, hops: cycle.pools.length,
             render: () => {
-              const path = (cycle.mints || []).map(mint => symbols.get(mint) || mint.slice(0, 8)).join(' → ');
+              const path = (cycle.mints || []).map(mint => mintLabel(mint)).join(' → ');
               const poolList = cycle.pools.map(pool => pool.slice(0, 8) + '…').join(' · ');
               const colorClass = !estimate || !estimate.all_in_available ? 'unquoted' : profit > 0 ? 'profitable' : 'unprofitable';
               const waitingForPoolState = cycle.pools.some(pool => edgeByPool.get(pool)?.quote_ready === false);
@@ -1295,7 +1323,7 @@
           const profit = row.all_in_available ? Number(row.net_profit_sol) : -Infinity;
           return {id, pools, mints, quoted, profit, hops: pools.length,
             render: () => {
-              const path = mints.map(mint => symbols.get(mint) || String(mint).slice(0, 8)).join(' → ');
+              const path = mints.map(mint => mintLabel(mint)).join(' → ');
               const poolList = pools.map(pool => pool.slice(0, 8) + '…').join(' · ');
               const colorClass = !row.all_in_available ? 'unquoted' : profit > 0 ? 'profitable' : 'unprofitable';
               const quote = row.all_in_available
@@ -1387,9 +1415,12 @@
         const ctx = canvas.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); const w=rect.width,h=rect.height;
         ctx.clearRect(0,0,w,h); const allNodes=graph.nodes||[], allEdges=graph.edges||[];
         const nodes=allNodes.filter(node=>!visibleMintSet||visibleMintSet.has(node.mint)), edges=allEdges.filter(edge=>!visiblePoolSet||visiblePoolSet.has(edge.pool));
-        const baseSymbol=graph.base_symbol||'wSOL';
+        const baseSymbol=mintLabel(graph.base_mint||'So11111111111111111111111111111111111111112');
         const baseLabel=$('route-base-label'); if(baseLabel)baseLabel.textContent=`Route base: ${baseSymbol}`;
-        $('route-map-status').textContent = `${edges.length.toLocaleString()}${onlySelected?' selected route pools':' relevant cycle pools'} · ${(graph.cycles||[]).length.toLocaleString()} routes · ${nodes.length.toLocaleString()} mints · ${baseSymbol} base`;
+        const relevantPoolCount = onlySelected
+          ? edges.length
+          : Number(graph.cycle_pool_total ?? edges.length);
+        $('route-map-status').textContent = `${relevantPoolCount.toLocaleString()}${onlySelected?' selected route pools':' relevant cycle pools'} · ${(graph.cycles||[]).length.toLocaleString()} routes · ${nodes.length.toLocaleString()} mints · ${baseSymbol} base`;
         if (!allNodes.length) return;
         let pos;
         const topologyKey=routeTopologyKey(allNodes,allEdges,graph.base_mint||'So11111111111111111111111111111111111111112');
@@ -1578,14 +1609,14 @@
           ctx.textBaseline='middle';
           ctx.fillStyle='#7dcfff';
           const isBase=n.mint===graph.base_mint;
-          const label=isBase?(graph.base_symbol||n.symbol||'Base'):n.symbol||n.mint.slice(0,5)+'…';
+          const label=mintLabel(n.mint);
           if(isBase)ctx.font=`bold ${12 / routeMapState.scale}px sans-serif`;
           const tw=ctx.measureText(label).width+12, box={x:p.x+7,y:p.y-7,w:tw,h:14};
           if(isBase||routeMapState.scale>1.45||!labelBoxes.some(b=>box.x<b.x+b.w&&box.x+box.w>b.x&&box.y<b.y+b.h&&box.y+box.h>b.y)){ctx.fillText(label,p.x+10,p.y);labelBoxes.push(box);}
         });
         ctx.restore();
       }
-      (()=>{const c=$('route-map-canvas');let drag=null,frame=0,moved=false;const paint=()=>{if(frame)return;frame=requestAnimationFrame(()=>{frame=0;drawRouteMap(routeMapState.graph);});};const zoom=(factor,px=c.clientWidth/2,py=c.clientHeight/2)=>{const s=routeMapState.scale,next=Math.max(.25,Math.min(8,s*factor)),ratio=next/s;routeMapState.x=px-(px-routeMapState.x)*ratio;routeMapState.y=py-(py-routeMapState.y)*ratio;routeMapState.scale=next;paint();};const showMint=mint=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedPool=null;routeMapState.selectedMint=routeMapState.selectedMint===mint?null:mint;const node=routeMapState.graph.nodes.find(n=>n.mint===mint);const connected=routeMapState.graph.edges.filter(e=>e.source===mint||e.target===mint);const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.mints?.includes(mint));const label=node?.symbol||mint;const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(label)}</strong> · ${connected.length} connected pool${connected.length===1?'':'s'}<div class="muted" style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(mint)}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>escapeHtml(cycle.id)).join(', '):'none'}</div>${connected.slice(0,50).map(e=>`<div>${escapeHtml(e.dex)} · ${escapeHtml(e.pool)} · ${e.quote_ready?'quote-ready':e.live?'subscription acknowledged':e.selected?'selected':'not selected'} · ${cycles.filter(cycle=>cycle.pools.includes(e.pool)).map(cycle=>escapeHtml(cycle.id)).join(', ')||'no route'}</div>`).join('')}${connected.length>50?`<div class="muted">Showing first 50 pools</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};const showPool=pool=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedMint=null;routeMapState.selectedPool=routeMapState.selectedPool===pool?null:pool;pool=routeMapState.selectedPool||pool;const edge=routeMapState.graph.edges.find(item=>item.pool===pool);if(!edge)return;routeMapState.selectedPool=pool;routeMapState.selectedMint=null;const row=routeMapState.marketRows.find(item=>item.pool_address===pool)||{};const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.pools.includes(pool));const reasons=[edge.quote_blocker,edge.quote_ready?null:row.quote_unavailable_reason].filter(Boolean);const uniqueReasons=[...new Set(reasons)];const relatedRoutes=routeMapState.estimates.filter(route=>(route.pool_addresses||[]).includes(pool));const availableRouteCount=relatedRoutes.filter(route=>route.all_in_available).length;const routeReasons=[...new Set(relatedRoutes.filter(route=>!route.all_in_available).map(route=>route.all_in_unavailable_reason).filter(Boolean))];const status=edge.quote_ready?'quote-ready':edge.live?'subscription acknowledged':edge.selected?'selected for monitoring':'not selected';const nodeMap=new Map((routeMapState.graph.nodes||[]).map(node=>[node.mint,node.symbol||node.mint.slice(0,8)]));const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(edge.dex||row.dex_id||'Pool')}</strong> · ${escapeHtml(status)}<div style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(pool)}</div><div>${escapeHtml(nodeMap.get(edge.source)||edge.source)} ↔ ${escapeHtml(nodeMap.get(edge.target)||edge.target)}</div><div><strong>Fee:</strong> ${(edge.pool_fee_bps??row.pool_fee_bps)==null?'unknown':`${Number(edge.pool_fee_bps??row.pool_fee_bps).toFixed(2)} bps${(edge.pool_fee_source||row.pool_fee_source)?' · '+escapeHtml(edge.pool_fee_source||row.pool_fee_source):''}`}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>escapeHtml(cycle.id)).join(', '):'none'}</div><div><strong>Direct pool quote:</strong> ${uniqueReasons.length?uniqueReasons.map(escapeHtml).join(' · '):edge.quote_ready?'checks passed':edge.selected?(edge.live?'waiting for account snapshot or other quote inputs':'waiting for subscription acknowledgement'):'not selected for monitoring'}</div><div><strong>Available route estimates:</strong> ${availableRouteCount}</div>${routeReasons.length?`<div><strong>Route estimate blockers:</strong> ${routeReasons.map(escapeHtml).join(' · ')}</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};c.addEventListener('wheel',e=>{e.preventDefault();const r=c.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);},{passive:false});c.addEventListener('pointerdown',e=>{if(e.button!==0)return;drag={x:e.clientX-routeMapState.x,y:e.clientY-routeMapState.y,startX:e.clientX,startY:e.clientY};moved=false;c.classList.add('dragging');c.setPointerCapture(e.pointerId);});c.addEventListener('pointermove',e=>{if(!drag)return;if(Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)moved=true;routeMapState.x=e.clientX-drag.x;routeMapState.y=e.clientY-drag.y;paint();});c.addEventListener('pointerup',e=>{if(drag&&!moved){const r=c.getBoundingClientRect(),x=(e.clientX-r.left-routeMapState.x)/routeMapState.scale,y=(e.clientY-r.top-routeMapState.y)/routeMapState.scale;let nearestMint=null,mintDistance=10/routeMapState.scale;routeMapState.positions.forEach((p,mint)=>{const d=Math.hypot(p.x-x,p.y-y);if(d<mintDistance){nearestMint=mint;mintDistance=d;}});if(nearestMint)showMint(nearestMint);else{const pointDistance=(p,a,b)=>{const dx=b.x-a.x,dy=b.y-a.y,length=dx*dx+dy*dy;if(!length)return Math.hypot(p.x-a.x,p.y-a.y);const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/length));return Math.hypot(p.x-(a.x+t*dx),p.y-(a.y+t*dy));};let nearestPool=null,distance=6/routeMapState.scale;routeMapState.edgeSegments.forEach(segment=>{let d;if(segment.control){let previous=segment.start;d=Infinity;for(let step=1;step<=16;step++){const t=step/16,u=1-t,current={x:u*u*segment.start.x+2*u*t*segment.control.x+t*t*segment.end.x,y:u*u*segment.start.y+2*u*t*segment.control.y+t*t*segment.end.y};d=Math.min(d,pointDistance({x,y},previous,current));previous=current;}}else d=pointDistance({x,y},segment.start,segment.end);if(d<distance){nearestPool=segment.pool;distance=d;}});if(nearestPool)showPool(nearestPool);}}drag=null;moved=false;c.classList.remove('dragging');});c.addEventListener('pointercancel',()=>{drag=null;moved=false;c.classList.remove('dragging');});$('route-zoom-in').onclick=()=>zoom(1.25);$('route-zoom-out').onclick=()=>zoom(.8);$('route-reset').onclick=()=>{routeMapState.scale=1;const rect=c.getBoundingClientRect(),root=routeMapState.graph.base_mint||'So11111111111111111111111111111111111111112',position=routeMapState.positions.get(root);routeMapState.x=position?rect.width/2-position.x:0;routeMapState.y=position?rect.height/2-position.y:0;paint();};window.addEventListener('resize',paint);})();
+      (()=>{const c=$('route-map-canvas');let drag=null,frame=0,moved=false;const paint=()=>{if(frame)return;frame=requestAnimationFrame(()=>{frame=0;drawRouteMap(routeMapState.graph);});};const zoom=(factor,px=c.clientWidth/2,py=c.clientHeight/2)=>{const s=routeMapState.scale,next=Math.max(.25,Math.min(8,s*factor)),ratio=next/s;routeMapState.x=px-(px-routeMapState.x)*ratio;routeMapState.y=py-(py-routeMapState.y)*ratio;routeMapState.scale=next;paint();};const showMint=mint=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedPool=null;routeMapState.selectedMint=routeMapState.selectedMint===mint?null:mint;const connected=routeMapState.graph.edges.filter(e=>e.source===mint||e.target===mint);const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.mints?.includes(mint));const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(mintLabel(mint))}</strong> · ${connected.length} connected pool${connected.length===1?'':'s'}<div class="muted" style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(mint)}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>(cycle.mints||[]).map(mintLabel).map(escapeHtml).join(' → ')).join(', '):'none'}</div>${connected.slice(0,50).map(e=>`<div>${escapeHtml(e.dex)} · ${escapeHtml(e.pool)} · ${e.quote_ready?'quote-ready':e.live?'subscription acknowledged':e.selected?'selected':'not selected'} · ${cycles.filter(cycle=>cycle.pools.includes(e.pool)).map(cycle=>(cycle.mints||[]).map(mintLabel).map(escapeHtml).join(' → ')).join(', ')||'no route'}</div>`).join('')}${connected.length>50?`<div class="muted">Showing first 50 pools</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};const showPool=pool=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedMint=null;routeMapState.selectedPool=routeMapState.selectedPool===pool?null:pool;pool=routeMapState.selectedPool||pool;const edge=routeMapState.graph.edges.find(item=>item.pool===pool);if(!edge)return;routeMapState.selectedPool=pool;routeMapState.selectedMint=null;const row=routeMapState.marketRows.find(item=>item.pool_address===pool)||{};const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.pools.includes(pool));const reasons=[edge.quote_blocker,edge.quote_ready?null:row.quote_unavailable_reason].filter(Boolean);const uniqueReasons=[...new Set(reasons)];const relatedRoutes=routeMapState.estimates.filter(route=>(route.pool_addresses||[]).includes(pool));const availableRouteCount=relatedRoutes.filter(route=>route.all_in_available).length;const routeReasons=[...new Set(relatedRoutes.filter(route=>!route.all_in_available).map(route=>route.all_in_unavailable_reason).filter(Boolean))];const status=edge.quote_ready?'quote-ready':edge.live?'subscription acknowledged':edge.selected?'selected for monitoring':'not selected';const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(edge.dex||row.dex_id||'Pool')}</strong> · ${escapeHtml(status)}<div style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(pool)}</div><div>${escapeHtml(mintLabel(edge.source))} ↔ ${escapeHtml(mintLabel(edge.target))}</div><div><strong>Fee:</strong> ${(edge.pool_fee_bps??row.pool_fee_bps)==null?'unknown':`${Number(edge.pool_fee_bps??row.pool_fee_bps).toFixed(2)} bps${(edge.pool_fee_source||row.pool_fee_source)?' · '+escapeHtml(edge.pool_fee_source||row.pool_fee_source):''}`}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>(cycle.mints||[]).map(mintLabel).map(escapeHtml).join(' → ')).join(', '):'none'}</div><div><strong>Direct pool quote:</strong> ${uniqueReasons.length?uniqueReasons.map(escapeHtml).join(' · '):edge.quote_ready?'checks passed':edge.selected?(edge.live?'waiting for account snapshot or other quote inputs':'waiting for subscription acknowledgement'):'not selected for monitoring'}</div><div><strong>Available route estimates:</strong> ${availableRouteCount}</div>${routeReasons.length?`<div><strong>Route estimate blockers:</strong> ${routeReasons.map(escapeHtml).join(' · ')}</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};c.addEventListener('wheel',e=>{e.preventDefault();const r=c.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);},{passive:false});c.addEventListener('pointerdown',e=>{if(e.button!==0)return;drag={x:e.clientX-routeMapState.x,y:e.clientY-routeMapState.y,startX:e.clientX,startY:e.clientY};moved=false;c.classList.add('dragging');c.setPointerCapture(e.pointerId);});c.addEventListener('pointermove',e=>{if(!drag)return;if(Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)moved=true;routeMapState.x=e.clientX-drag.x;routeMapState.y=e.clientY-drag.y;paint();});c.addEventListener('pointerup',e=>{if(drag&&!moved){const r=c.getBoundingClientRect(),x=(e.clientX-r.left-routeMapState.x)/routeMapState.scale,y=(e.clientY-r.top-routeMapState.y)/routeMapState.scale;let nearestMint=null,mintDistance=10/routeMapState.scale;routeMapState.positions.forEach((p,mint)=>{const d=Math.hypot(p.x-x,p.y-y);if(d<mintDistance){nearestMint=mint;mintDistance=d;}});if(nearestMint)showMint(nearestMint);else{const pointDistance=(p,a,b)=>{const dx=b.x-a.x,dy=b.y-a.y,length=dx*dx+dy*dy;if(!length)return Math.hypot(p.x-a.x,p.y-a.y);const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/length));return Math.hypot(p.x-(a.x+t*dx),p.y-(a.y+t*dy));};let nearestPool=null,distance=6/routeMapState.scale;routeMapState.edgeSegments.forEach(segment=>{let d;if(segment.control){let previous=segment.start;d=Infinity;for(let step=1;step<=16;step++){const t=step/16,u=1-t,current={x:u*u*segment.start.x+2*u*t*segment.control.x+t*t*segment.end.x,y:u*u*segment.start.y+2*u*t*segment.control.y+t*t*segment.end.y};d=Math.min(d,pointDistance({x,y},previous,current));previous=current;}}else d=pointDistance({x,y},segment.start,segment.end);if(d<distance){nearestPool=segment.pool;distance=d;}});if(nearestPool)showPool(nearestPool);}}drag=null;moved=false;c.classList.remove('dragging');});c.addEventListener('pointercancel',()=>{drag=null;moved=false;c.classList.remove('dragging');});$('route-zoom-in').onclick=()=>zoom(1.25);$('route-zoom-out').onclick=()=>zoom(.8);$('route-reset').onclick=()=>{routeMapState.scale=1;const rect=c.getBoundingClientRect(),root=routeMapState.graph.base_mint||'So11111111111111111111111111111111111111112',position=routeMapState.positions.get(root);routeMapState.x=position?rect.width/2-position.x:0;routeMapState.y=position?rect.height/2-position.y:0;paint();};window.addEventListener('resize',paint);})();
       $('route-only-selected').addEventListener('change',()=>drawRouteMap(routeMapState.graph));
       $('route-edge-color').addEventListener('change',()=>drawRouteMap(routeMapState.graph));
       $('route-list-sort').addEventListener('change',()=>{

@@ -89,16 +89,8 @@ VISIBLE_PAYLOAD_CACHE_SECONDS = 0.5
 OFFSCREEN_PAYLOAD_CACHE_SECONDS = 2.0
 MINIMUM_MARKET_COVERAGE = 2
 DEX_FRESHNESS_SECONDS = 90.0
-DEX_OPPORTUNITY_MAX_AGE_SECONDS = 90.0
 MIN_DEX_ROUTE_LIQUIDITY_USD = 1_000.0
 DEX_OUTLIER_SPREAD_BPS = 500.0
-SOLANA_MINTS = {
-    "So11111111111111111111111111111111111111112": "SOL",
-    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC",
-    "Es9vMFrzaCERmJfrF4H2FYD4qv8fXfYt4JxY8D9uJc5": "USDT",
-}
-
-
 def _env_flag(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None:
@@ -141,15 +133,23 @@ def _sol_env_lamports(name: str, default_sol: str) -> int:
         return int(Decimal(default_sol) * Decimal(1_000_000_000))
 
 
-def _profit_minimum_lamports(input_amount_raw: int, minimum_bps: int) -> int:
-    return (int(input_amount_raw) * int(minimum_bps) + 9_999) // 10_000
-
-
 def _positive_int_env(name: str, default: int) -> int:
     value = os.getenv(name)
     try:
         parsed = int(value) if value is not None else default
         if parsed <= 0:
+            raise ValueError
+        return parsed
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, value, default)
+        return default
+
+
+def _positive_float_env(name: str, default: float) -> float:
+    value = os.getenv(name)
+    try:
+        parsed = float(value) if value is not None else default
+        if not math.isfinite(parsed) or parsed <= 0:
             raise ValueError
         return parsed
     except ValueError:
@@ -1097,6 +1097,7 @@ class _DashboardState:
             "supported_route_shapes": 0,
             "would_queue_if_enabled": 0,
             "drop_not_wsol_cycle": 0,
+            "drop_stale_route_result": 0,
             "drop_no_all_in_quote": 0,
             "all_in_unavailable_reasons": {},
             "drop_no_positive_all_in_trade": 0,
@@ -1108,8 +1109,8 @@ class _DashboardState:
         self._last_route_estimate_event_at: str | None = None
         cluster = solana_cluster()
         auto_prefix = "SOLANA_MAINNET_AUTO" if cluster == "mainnet-beta" else "SOLANA_DEVNET_AUTO"
-        self.auto_min_profit_bps = _positive_int_env(
-            f"{auto_prefix}_MIN_NET_PROFIT_BPS", 50
+        self.auto_min_profit_fee_multiple = _positive_float_env(
+            f"{auto_prefix}_MIN_NET_PROFIT_FEE_MULTIPLE", 2.0
         )
         self.auto_max_input_lamports = _sol_env_lamports(
             f"{auto_prefix}_MAX_INPUT_SOL", "0.01" if cluster == "mainnet-beta" else "1"
@@ -1120,24 +1121,13 @@ class _DashboardState:
         self.auto_route_cooldown_seconds = _nonnegative_int_env(
             f"{auto_prefix}_ROUTE_COOLDOWN_SECONDS", 300
         )
-        self.auto_max_quote_age_seconds = _positive_int_env(
-            f"{auto_prefix}_MAX_QUOTE_AGE_SECONDS",
-            int(DEX_OPPORTUNITY_MAX_AGE_SECONDS),
-        )
-        self.auto_max_priority_fee_age_seconds = _positive_int_env(
-            f"{auto_prefix}_MAX_PRIORITY_FEE_AGE_SECONDS",
-            _positive_int_env("SOLANA_AUTO_MAX_PRIORITY_FEE_AGE_SECONDS", 1200),
+        self.auto_max_priority_fee_age_seconds = max(
+            15.0,
+            _positive_float_env("SOLANA_NETWORK_FEE_CACHE_SECONDS", 14_400.0),
         )
         self.auto_max_ata_rent_per_trade_lamports = _sol_env_lamports(
             f"{auto_prefix}_MAX_ATA_RENT_PER_TRADE_SOL", "0.01"
         )
-        try:
-            self.auto_slippage_bps = int(os.getenv(f"{auto_prefix}_SLIPPAGE_BPS", "50"))
-            if not 0 <= self.auto_slippage_bps < 10_000:
-                raise ValueError
-        except ValueError:
-            self.auto_slippage_bps = 50
-            logger.warning("Invalid %s_SLIPPAGE_BPS; using 50", auto_prefix)
         executor_program_id = solana_route_executor_program_id()
         execute_env = f"{auto_prefix}_EXECUTE"
         default_auto_execute = False
@@ -1212,10 +1202,10 @@ class _DashboardState:
         if self.auto_execute_enabled:
             logger.warning(
                 "Automatic route execution is ENABLED on %s: "
-                "min_net_profit=%d bps "
+                "min_net_profit_fee_multiple=%.3fx "
                 "max_ata_rent_per_trade=%.9f SOL",
                 cluster,
-                self.auto_min_profit_bps,
+                self.auto_min_profit_fee_multiple,
                 self.auto_max_ata_rent_per_trade_lamports / 1_000_000_000,
             )
         else:
@@ -1266,7 +1256,14 @@ class _DashboardState:
                     if route_id:
                         latest_by_id[route_id] = route
                 self._latest_execution_candidates = list(latest_by_id.values())
-                self._prune_auto_execution_queue(set(latest_by_id))
+                # A route update only invalidates that route's queued item.
+                # Routes absent from this incremental event are unchanged and
+                # must remain queued.
+                candidate_ids = {
+                    route.get("route_id") for route in candidates
+                    if route.get("route_id")
+                }
+                self._prune_auto_execution_queue(updated_ids - candidate_ids)
                 routes = self._latest_execution_candidates
             else:
                 routes = event.get("routes", ())
@@ -1320,31 +1317,23 @@ class _DashboardState:
             return
         for route in candidates:
             totals = self._auto_route_scan_totals
+            totals["positive_after_priority_fee"] += 1
             # A stale result was not published as a current quote and cannot
             # be queued. Keep the displayed funnel aligned with queue gates.
             if route.get("stale"):
+                totals["drop_stale_route_result"] += 1
+                reason = str(route.get("all_in_unavailable_reason") or "route result became stale during evaluation")
+                reasons = totals["all_in_unavailable_reasons"]
+                reasons[reason] = reasons.get(reason, 0) + 1
                 continue
-            totals["positive_after_priority_fee"] += 1
 
             if route.get("start_mint") != WRAPPED_SOL_MINT or route.get("end_mint") != WRAPPED_SOL_MINT:
                 totals["drop_not_wsol_cycle"] += 1
                 continue
             totals["wsol_cycles"] += 1
 
-            if not route.get("all_in_available"):
-                totals["drop_no_all_in_quote"] += 1
-                reason = str(route.get("all_in_unavailable_reason") or "unspecified")
-                reasons = totals["all_in_unavailable_reasons"]
-                reasons[reason] = reasons.get(reason, 0) + 1
-                continue
-            totals["all_in_quotes"] += 1
-
             profit_raw = int(route.get("profit_raw") or 0)
-            if (
-                route.get("no_trade")
-                or
-                profit_raw <= 0
-            ):
+            if profit_raw <= 0:
                 totals["drop_no_positive_all_in_trade"] += 1
                 continue
             if (
@@ -1355,8 +1344,8 @@ class _DashboardState:
                 continue
             totals["positive_after_fees"] += 1
 
-            minimum_profit = _profit_minimum_lamports(
-                int(route.get("amount_in_raw") or 0), self.auto_min_profit_bps
+            minimum_profit = math.ceil(
+                int(route["network_fee_lamports"]) * self.auto_min_profit_fee_multiple
             )
             if profit_raw < minimum_profit:
                 totals["drop_below_profit_minimum"] += 1
@@ -1404,8 +1393,6 @@ class _DashboardState:
             route
             for route in routes
             if not route.get("stale")
-            if route.get("all_in_available")
-            and not route.get("no_trade")
             and route.get("start_mint") == WRAPPED_SOL_MINT
             and route.get("end_mint") == WRAPPED_SOL_MINT
         ]
@@ -1413,11 +1400,11 @@ class _DashboardState:
         above_minimum = [
             route
             for route in profitable
-            if int(route.get("profit_raw") or 0) >= _profit_minimum_lamports(
-                int(route.get("amount_in_raw") or 0), self.auto_min_profit_bps
-            )
-            and route.get("network_fee_lamports") is not None
+            if route.get("network_fee_lamports") is not None
             and not route.get("network_costs_excluded")
+            and int(route.get("profit_raw") or 0) >= math.ceil(
+                int(route["network_fee_lamports"]) * self.auto_min_profit_fee_multiple
+            )
         ]
         supported_shapes = [
             route
@@ -1477,6 +1464,10 @@ class _DashboardState:
             # that would pass the same static gates if execution were enabled.
             if not route_id or route_id not in would_execute_ids:
                 if route_id:
+                    # An updated route can remain in the candidate batch while
+                    # losing profitability or another execution requirement.
+                    # Remove its old waiting item so stale economics cannot run.
+                    self._remove_queued_auto_route(route_id)
                     self._auto_simulation_signatures.pop(route_id, None)
                 continue
             retry_after = self._auto_route_retry_after.get(route_id)
@@ -1485,11 +1476,7 @@ class _DashboardState:
                     continue
                 self._auto_route_retry_after.pop(route_id, None)
             profit_raw = int(route.get("profit_raw") or 0)
-            if (
-                not route.get("all_in_available")
-                or route.get("no_trade")
-                or profit_raw <= 0
-            ):
+            if profit_raw <= 0:
                 self._auto_simulation_signatures.pop(route_id, None)
                 continue
             legs = route.get("legs") or ()
@@ -1552,8 +1539,8 @@ class _DashboardState:
         route_id: str,
         signature: tuple[Any, ...],
     ) -> bool:
-        """Queue highest-return routes first, evicting the lowest when full."""
-        item = (-int(return_bps), -int(profit_raw), route_id, signature)
+        """Queue highest absolute-profit routes first, evicting the lowest when full."""
+        item = (-int(profit_raw), -int(return_bps), route_id, signature)
         try:
             queue.put_nowait(item)
         except asyncio.QueueFull:
@@ -1575,9 +1562,9 @@ class _DashboardState:
             self._auto_simulation_signatures.pop(evicted_route_id, None)
             queue.put_nowait(item)
             logger.warning(
-                "Automatic route queue reprioritized: added=%s return_bps=%d displaced=%s return_bps=%d",
+                "Automatic route queue reprioritized: added=%s estimated_net_profit_lamports=%d displaced=%s estimated_net_profit_lamports=%d",
                 route_id,
-                return_bps,
+                profit_raw,
                 evicted_route_id,
                 -worst[0],
             )
@@ -1601,10 +1588,10 @@ class _DashboardState:
                 return True
         return False
 
-    def _prune_auto_execution_queue(self, current_route_ids: set[str]) -> None:
-        """Drop queued routes that are no longer current execution candidates."""
+    def _prune_auto_execution_queue(self, invalidated_route_ids: set[str]) -> None:
+        """Drop queued routes whose own updated evaluation no longer qualifies."""
         queue = self._auto_simulation_queue
-        if queue is None or not self.auto_execute_enabled:
+        if queue is None or not self.auto_execute_enabled or not invalidated_route_ids:
             return
         retained: list[tuple[int, int, str, tuple[Any, ...]]] = []
         while True:
@@ -1614,11 +1601,11 @@ class _DashboardState:
                 break
             route_id = item[2]
             queue.task_done()
-            if route_id in current_route_ids:
-                retained.append(item)
-            else:
+            if route_id in invalidated_route_ids:
                 self._auto_simulation_queued.discard(route_id)
                 self._auto_simulation_signatures.pop(route_id, None)
+            else:
+                retained.append(item)
         for item in retained:
             queue.put_nowait(item)
 
@@ -1652,7 +1639,7 @@ class _DashboardState:
             queue.maxsize,
         )
         while True:
-            _negative_return_bps, _negative_profit_raw, route_id, _signature = await queue.get()
+            _negative_profit_raw, _negative_return_bps, route_id, _signature = await queue.get()
             try:
                 if self.auto_execute_enabled:
                     self._auto_execution_busy = True
@@ -1739,10 +1726,14 @@ class _DashboardState:
         if not solana_route_executor_program_id():
             raise _AutoExecutionSkipped("active cluster route executor program ID is not configured")
 
+        # Queue membership records that this route passed the execution
+        # prefilter. Do not gate it on the moving dashboard candidate list:
+        # fetch the monitor's current route, then refresh its capped quote
+        # below before any transaction is built or sent.
         opportunity = next(
             (
                 route
-                for route in self._latest_execution_candidates
+                for route in self.dex_monitor.route_opportunities_snapshot()
                 if route.get("route_id") == route_id
             ),
             None,
@@ -1750,33 +1741,11 @@ class _DashboardState:
         if opportunity is None:
             raise _AutoExecutionSkipped("route is no longer current")
         if (
-            not opportunity.get("all_in_available")
-            or opportunity.get("no_trade")
-            or opportunity.get("start_mint") != WRAPPED_SOL_MINT
+            opportunity.get("start_mint") != WRAPPED_SOL_MINT
             or opportunity.get("end_mint") != WRAPPED_SOL_MINT
         ):
-            raise _AutoExecutionSkipped("route is not an all-in wSOL cycle")
+            raise _AutoExecutionSkipped("route is not a wSOL cycle")
         input_amount_raw = int(opportunity.get("amount_in_raw") or 0)
-        minimum_profit_lamports = _profit_minimum_lamports(
-            input_amount_raw, self.auto_min_profit_bps
-        )
-        if int(opportunity.get("profit_raw") or 0) < minimum_profit_lamports:
-            raise _AutoExecutionSkipped("estimated net profit is below the configured minimum")
-        if (
-            opportunity.get("network_costs_excluded")
-            or opportunity.get("network_fee_lamports") is None
-        ):
-            raise _AutoExecutionSkipped("route has no network-fee estimate")
-        try:
-            quote_age = float(opportunity.get("freshness_seconds") or 0.0)
-        except (TypeError, ValueError):
-            quote_age = DEX_OPPORTUNITY_MAX_AGE_SECONDS + 1
-        if quote_age > self.auto_max_quote_age_seconds:
-            raise _AutoExecutionSkipped(
-                f"pool quote is {quote_age:.1f}s old "
-                f"({self.auto_max_quote_age_seconds}s maximum for auto execution)"
-            )
-
         legs = opportunity.get("legs") or ()
         if not 2 <= len(legs) <= 4:
             raise _AutoExecutionSkipped("route executor supports cycles with 2 to 4 swaps")
@@ -1806,26 +1775,12 @@ class _DashboardState:
         if any(token_programs.get(mint) != classic_token_program for mint in route_mints):
             raise _AutoExecutionSkipped("route token program is unknown or not classic SPL Token")
 
-        optimized_input = int(opportunity.get("amount_in_raw") or 0)
+        input_amount_raw = int(opportunity.get("amount_in_raw") or 0)
         maximum_input = int(opportunity.get("maximum_input_raw") or 0)
-        if optimized_input <= 0 or maximum_input <= 0:
+        if input_amount_raw <= 0 or maximum_input <= 0:
             raise _AutoExecutionSkipped("route has no positive executable quote size")
-        input_amount_raw = min(
-            optimized_input,
-            maximum_input,
-            self.auto_max_input_lamports,
-        )
-        if input_amount_raw <= 0:
-            raise _AutoExecutionSkipped("trade input is below one lamport")
-        try:
-            sized_context = self.dex_monitor.profitable_route_transaction_context(
-                route_id,
-                require_profitable=False,
-                input_amount_raw=input_amount_raw,
-            )
-        except (KeyError, ValueError) as exc:
-            raise _AutoExecutionSkipped(f"could not refresh the capped trade quote: {exc}") from exc
-        sized_opportunity = sized_context["opportunity"]
+        if input_amount_raw > maximum_input or input_amount_raw > self.auto_max_input_lamports:
+            raise _AutoExecutionSkipped("queued quote exceeds the current executable input cap")
         priority_fee_status = self.dex_monitor.recent_priority_fee_status(
             pool_addresses,
             max_age_seconds=self.auto_max_priority_fee_age_seconds,
@@ -1852,13 +1807,13 @@ class _DashboardState:
             else:
                 reason = "route-specific priority-fee sample is unavailable"
             raise _AutoExecutionSkipped(reason)
-        sized_output = int(sized_opportunity.get("amount_out_raw") or 0)
-        sized_network_fee = sized_opportunity.get("network_fee_lamports")
+        sized_output = int(opportunity.get("amount_out_raw") or 0)
+        sized_network_fee = opportunity.get("network_fee_lamports")
         if sized_network_fee is None:
-            raise _AutoExecutionSkipped("capped trade quote has no network-fee estimate")
+            raise _AutoExecutionSkipped("queued quote has no network-fee estimate")
         sized_net_profit = sized_output - input_amount_raw - int(sized_network_fee)
-        minimum_profit_lamports = _profit_minimum_lamports(
-            input_amount_raw, self.auto_min_profit_bps
+        minimum_profit_lamports = math.ceil(
+            int(sized_network_fee) * self.auto_min_profit_fee_multiple
         )
         if sized_net_profit < minimum_profit_lamports:
             raise _AutoExecutionSkipped(
@@ -1899,7 +1854,7 @@ class _DashboardState:
                 route_id,
                 payer_keypair=signer,
                 input_amount_raw=input_amount_raw,
-                slippage_bps=self.auto_slippage_bps,
+                slippage_bps=0,
                 minimum_net_profit_lamports=minimum_profit_lamports,
                 require_network_fee_estimate=True,
                 max_account_rent_lamports=self.auto_max_ata_rent_per_trade_lamports,
@@ -1912,6 +1867,8 @@ class _DashboardState:
                     or (not simulate_only and not self.auto_execute_enabled)
                 ),
                 simulate_only=simulate_only,
+                opportunity_snapshot=opportunity,
+                profit_floor_only=True,
             )
             if execution_id is not None:
                 self.auto_execution_ledger.finish(execution_id, result=result)
@@ -1970,14 +1927,12 @@ class _DashboardState:
             "cluster": solana_cluster(),
             "priority_fee": priority_fee_status,
             "limits": {
-                "minimum_net_profit_bps": self.auto_min_profit_bps,
+                "minimum_net_profit_fee_multiple": self.auto_min_profit_fee_multiple,
                 "minimum_interval_seconds": self.auto_min_interval_seconds,
                 "route_cooldown_seconds": self.auto_route_cooldown_seconds,
-                "max_quote_age_seconds": self.auto_max_quote_age_seconds,
                 "max_priority_fee_age_seconds": self.auto_max_priority_fee_age_seconds,
                 "max_input_lamports": self.auto_max_input_lamports,
                 "max_ata_rent_per_trade_lamports": self.auto_max_ata_rent_per_trade_lamports,
-                "slippage_bps": self.auto_slippage_bps,
             },
             "ledger": ledger,
             "route_updates_received": self._route_estimate_events_received,
@@ -2217,27 +2172,6 @@ class _DashboardState:
         graph_mints = sorted(
             {mint for market in graph_pools for mint in (market.base_mint, market.quote_mint)}
         )
-        mint_symbols = {}
-        for market in all_graph_pools:
-            mint_symbols.setdefault(market.base_mint, market.base_symbol)
-            mint_symbols.setdefault(market.quote_mint, market.quote_symbol)
-        mint_symbols.update(
-            {mint: symbol for mint, symbol in SOLANA_MINTS.items() if mint in all_graph_mints}
-        )
-        catalog = getattr(self.dex_monitor, "catalog", None)
-        load_token_metadata = getattr(catalog, "load_token_metadata", None)
-        token_metadata = load_token_metadata() if callable(load_token_metadata) else {}
-
-        def ticker_for(mint: str | None, fallback: str | None = None) -> str:
-            if not mint:
-                return fallback or "unknown"
-            mapped = token_metadata.get(mint, {}).get("symbol")
-            return str(mapped or SOLANA_MINTS.get(mint) or fallback or mint[:8])
-
-        for mint in all_graph_mints:
-            metadata = token_metadata.get(mint, {})
-            if metadata.get("symbol"):
-                mint_symbols[mint] = metadata["symbol"]
         route_cycles = _cached_rooted_routes(
             getattr(self.dex_monitor, "_listener_route_candidates", ()),
             all_graph_pools,
@@ -2278,20 +2212,11 @@ class _DashboardState:
             "nodes": [
                 {
                     "mint": mint,
-                    "symbol": token_metadata.get(mint, {}).get("symbol")
-                    or mint_symbols.get(mint)
-                    or mint[:8],
-                    "name": token_metadata.get(mint, {}).get("name"),
                 }
                 for mint in graph_mints
             ],
             "mint_options": [
-                {
-                    "mint": mint,
-                    "symbol": token_metadata.get(mint, {}).get("symbol")
-                    or mint_symbols.get(mint)
-                    or mint[:8],
-                }
+                {"mint": mint}
                 for mint in all_graph_mints
             ],
             "edges": [
@@ -2506,24 +2431,12 @@ class _DashboardState:
         }
         serialized = [self.dex_monitor._market_payload(market) for market in markets]
         for row in serialized:
-            row["base_symbol"] = ticker_for(row.get("base_mint"), row.get("base_symbol"))
-            row["quote_symbol"] = ticker_for(row.get("quote_mint"), row.get("quote_symbol"))
-            native_unit_mint = (
-                WRAPPED_SOL_MINT if row.get("source") == "geckoterminal" else row.get("quote_mint")
-            )
-            row["price_native_unit_mint"] = native_unit_mint
-            row["price_native_unit_symbol"] = ticker_for(
-                native_unit_mint,
-                "SOL" if native_unit_mint == WRAPPED_SOL_MINT else row.get("quote_symbol"),
-            )
-            validation = row.get("liquidity_validation") or {}
-            validation["reserve_a_symbol"] = ticker_for(
-                validation.get("reserve_a_mint"), validation.get("reserve_a_symbol")
-            )
-            validation["reserve_b_symbol"] = ticker_for(
-                validation.get("reserve_b_mint"), validation.get("reserve_b_symbol")
-            )
-            row["liquidity_validation"] = validation
+            for field in ("base_symbol", "quote_symbol", "symbol", "price_native_unit_symbol"):
+                row.pop(field, None)
+            validation = row.get("liquidity_validation")
+            if isinstance(validation, dict):
+                validation.pop("reserve_a_symbol", None)
+                validation.pop("reserve_b_symbol", None)
         serialized.sort(key=lambda row: row.get("onchain_last_update_at") or "", reverse=True)
         max_display = max(100, int(os.getenv("SOLANA_DEX_MAX_DISPLAY_POOLS", "1000")))
         return {
@@ -3340,9 +3253,6 @@ async def quotes(websocket: WebSocket) -> None:
             "dex_id",
             "base_mint",
             "quote_mint",
-            "base_symbol",
-            "quote_symbol",
-            "symbol",
             "price_usd",
             "price_native",
             "quote_price_usd",
@@ -3354,7 +3264,6 @@ async def quotes(websocket: WebSocket) -> None:
             "observed_at",
             "source",
             "price_native_unit_mint",
-            "price_native_unit_symbol",
             "quote_unavailable_reason",
             "selected",
             "live",
@@ -3369,8 +3278,6 @@ async def quotes(websocket: WebSocket) -> None:
                 "reserve_b",
                 "reserve_a_mint",
                 "reserve_b_mint",
-                "reserve_a_symbol",
-                "reserve_b_symbol",
                 "reserve_a_amount",
                 "reserve_b_amount",
                 "age_seconds",
@@ -3502,6 +3409,12 @@ async def quotes(websocket: WebSocket) -> None:
                 if isinstance(cycles, list):
                     route_page_cycles = cycles
                     route_graph["cycle_total"] = len(cycles)
+                    route_graph["cycle_pool_total"] = len({
+                        pool
+                        for cycle in cycles
+                        if isinstance(cycle, dict)
+                        for pool in cycle.get("pools", ())
+                    })
                     cycles = cycles[:100]
                     # Addresses repeat across thousands of route paths. Send
                     # each pool and mint once, then encode each path with small

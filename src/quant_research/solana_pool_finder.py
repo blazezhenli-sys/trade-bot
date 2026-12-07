@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
@@ -40,6 +41,7 @@ from .dex_market_data import (
     SolanaProgramPoolDiscovery,
 )
 from .solana_config import solana_cluster
+from .solana_dex import PUMP_PROGRAM_ID, _base58_decode, find_program_address
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +66,12 @@ class SolanaPoolIndexDiscovery:
 
     def __init__(self, timeout: float = 20.0) -> None:
         self.timeout = timeout
+        self.pumpfun_mints_by_curve: dict[str, str] = {}
+        self.pumpfun_resume_cursor: str | None = None
+        self.pumpfun_resume_addresses: list[str] = []
+        self.pumpfun_page_callback = None
 
-    def _json(self, url: str, headers: dict[str, str] | None = None) -> dict:
+    def _json(self, url: str, headers: dict[str, str] | None = None):
         error = None
         for attempt in range(4):
             try:
@@ -74,8 +80,8 @@ class SolanaPoolIndexDiscovery:
                 request = urllib.request.Request(url, headers=request_headers)
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     payload = json.loads(response.read())
-                if not isinstance(payload, dict):
-                    raise ValueError("response is not an object")
+                if not isinstance(payload, (dict, list)):
+                    raise ValueError("response is not an object or list")
                 return payload
             except Exception as exc:
                 error = exc
@@ -201,6 +207,64 @@ class SolanaPoolIndexDiscovery:
                 )
                 if not has_next:
                     break
+        elif provider == "pumpfun":
+            key = os.getenv("DEXPAPRIKA_API_KEY")
+            if not key:
+                raise RuntimeError("DEXPAPRIKA_API_KEY is required for Pump.fun discovery")
+            cursor = self.pumpfun_resume_cursor
+            found["pump-fun"].extend(self.pumpfun_resume_addresses)
+            max_pages = int(os.getenv("SOLANA_PUMPFUN_MAX_PAGES", "400"))
+            for page in range(1, max_pages + 1):
+                params = {
+                    "dex_name": "pumpfun",
+                    "order_by": "liquidity_usd",
+                    "sort": "desc",
+                    "limit": 100,
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                payload = self._json(
+                    "https://api.dexpaprika.com/networks/solana/pools/search?"
+                    + urlencode(params),
+                    {"Authorization": key, "Accept": "application/json"},
+                )
+                rows = payload.get("results") if isinstance(payload, dict) else None
+                if not isinstance(rows, list):
+                    raise ValueError("DexPaprika Pump.fun response missing results list")
+                page_curves: list[str] = []
+                page_mints: dict[str, str] = {}
+                for row in rows:
+                    if not isinstance(row, dict) or not row.get("id"):
+                        continue
+                    curve = row["id"]
+                    for token in row.get("tokens") or ():
+                        mint = token.get("id") if isinstance(token, dict) else None
+                        if not isinstance(mint, str):
+                            continue
+                        try:
+                            derived = find_program_address(
+                                [b"bonding-curve", _base58_decode(mint)], PUMP_PROGRAM_ID
+                            )
+                        except ValueError:
+                            continue
+                        if derived == curve:
+                            self.pumpfun_mints_by_curve[curve] = mint
+                            found["pump-fun"].append(curve)
+                            page_curves.append(curve)
+                            page_mints[curve] = mint
+                            break
+                cursor = payload.get("next_cursor")
+                has_next = bool(payload.get("has_next_page") and cursor)
+                self.pumpfun_resume_cursor = cursor if has_next else None
+                if self.pumpfun_page_callback is not None:
+                    self.pumpfun_page_callback(page_curves, page_mints, cursor, has_next)
+                logger.info(
+                    "Pool discovery progress: dex=pump-fun page=%d page_pools=%d "
+                    "cumulative_pools=%d has_next_page=%s",
+                    page, len(rows), len(found["pump-fun"]), has_next,
+                )
+                if not has_next:
+                    break
         elif provider == "launchlab":
             cursor = None
             api_host = (
@@ -243,7 +307,7 @@ class SolanaPoolIndexDiscovery:
         *,
         providers: Iterable[str] | None = None,
     ) -> dict[str, list[str]]:
-        selected_providers = tuple(providers or ("raydium", "meteora", "pumpswap", "launchlab"))
+        selected_providers = tuple(providers or ("raydium", "meteora", "pumpswap", "pumpfun", "launchlab"))
         provider_results = {
             provider: result
             for provider, result in (completed or {}).items()
@@ -285,7 +349,8 @@ class SolanaPoolFinder:
         *,
         full_rpc_scan: bool = False,
         refresh_discovery: bool = False,
-        dexp_external_pool_file: Path | None = None,
+        refilter_existing: bool = False,
+        dexp_external_pool_file: Path | Iterable[Path] | None = None,
     ) -> None:
         self.catalog = SolanaDexCatalog()
         markets, _observations, _checkpoints = self.catalog.load()
@@ -307,7 +372,12 @@ class SolanaPoolFinder:
         # pools. On devnet, scan the selected RPC directly instead.
         self.full_rpc_scan = full_rpc_scan
         self.refresh_discovery = refresh_discovery
-        self.dexp_external_pool_file = dexp_external_pool_file
+        self.refilter_existing = refilter_existing
+        self.dexp_external_pool_files = (
+            (dexp_external_pool_file,)
+            if isinstance(dexp_external_pool_file, Path)
+            else tuple(dexp_external_pool_file or ())
+        )
         self._markets = {market.pool_address: market for market in markets}
         self._candidates = {market.pool_address: market for market in (*markets, *pending_markets)}
         self._mint_account_cache = {}
@@ -342,6 +412,7 @@ class SolanaPoolFinder:
         checked_mints: set[str] = set()
         checked_vaults: set[str] = set()
         completed_providers: dict[str, dict[str, list[str]]] = {}
+        completed_provider_metadata: dict[str, dict] = {}
         if self._discovery_checkpoint.exists():
             with self._discovery_checkpoint.open() as checkpoint:
                 header = json.loads(next(checkpoint))
@@ -354,6 +425,7 @@ class SolanaPoolFinder:
                         "raydium": ("raydium-amm-v4", "raydium-cpmm"),
                         "meteora": ("meteora-damm-v2",),
                         "pumpswap": ("pumpswap",),
+                        "pumpfun": ("pump-fun",),
                         "launchlab": ("raydium-launchlab",),
                     }.items():
                         provider_result = {dex: old.get(dex, []) for dex in dexes if old.get(dex)}
@@ -363,6 +435,26 @@ class SolanaPoolFinder:
                     row = json.loads(line)
                     if row.get("type") == "provider":
                         completed_providers[row["provider"]] = row["results"]
+                        if isinstance(row.get("metadata"), dict):
+                            completed_provider_metadata[row["provider"]] = row["metadata"]
+                        continue
+                    if row.get("type") == "pumpfun_page":
+                        self.discovery.pumpfun_resume_addresses.extend(
+                            address for address in row.get("curve_addresses", ())
+                            if address not in self.discovery.pumpfun_resume_addresses
+                        )
+                        page_mints = row.get("curve_mints", {})
+                        if isinstance(page_mints, dict):
+                            self.discovery.pumpfun_mints_by_curve.update(page_mints)
+                        self.discovery.pumpfun_resume_cursor = row.get("next_cursor")
+                        if row.get("has_next_page"):
+                            # A newer partial scan supersedes any older completed
+                            # provider result; resume at this page's cursor.
+                            completed_providers.pop("pumpfun", None)
+                        else:
+                            completed_providers["pumpfun"] = {
+                                "pump-fun": list(self.discovery.pumpfun_resume_addresses)
+                            }
                         continue
                     cache_kind = row.get("cache_kind", "pool")
                     completed = set(row.get("completed", ()))
@@ -387,13 +479,16 @@ class SolanaPoolFinder:
                             int(account["lamports"]),
                         )
             logger.info(
-                "Resuming pool discovery checkpoint: providers=%d/4 addresses=%d account_batches_completed=%d accounts_cached=%d",
+                "Resuming pool discovery checkpoint: providers=%d/5 addresses=%d account_batches_completed=%d accounts_cached=%d",
                 len(completed_providers),
                 sum(sum(map(len, result.values())) for result in completed_providers.values()),
                 len(completed_addresses) // self.rpc.max_account_batch,
                 len(cached_accounts),
             )
-        else:
+        saved_curve_mints = completed_provider_metadata.get("pumpfun", {}).get("curve_mints")
+        if isinstance(saved_curve_mints, dict):
+            self.discovery.pumpfun_mints_by_curve.update(saved_curve_mints)
+        if not self._discovery_checkpoint.exists():
             self._discovery_checkpoint.parent.mkdir(parents=True, exist_ok=True)
             self._discovery_checkpoint.write_text(
                 json.dumps({"version": 2, "provider_results": {}}) + "\n"
@@ -401,29 +496,55 @@ class SolanaPoolFinder:
 
         def save_provider_results(provider: str, results: dict[str, list[str]]) -> None:
             row = {"type": "provider", "provider": provider, "results": results}
+            if provider == "pumpfun":
+                row["metadata"] = {"complete": True}
             with self._discovery_checkpoint.open("a") as checkpoint:
                 checkpoint.write(json.dumps(row, separators=(",", ":")) + "\n")
                 checkpoint.flush()
                 os.fsync(checkpoint.fileno())
 
+        def save_pumpfun_page(
+            addresses: list[str], mints: dict[str, str], cursor: str | None,
+            has_next: bool,
+        ) -> None:
+            row = {
+                "type": "pumpfun_page",
+                "curve_addresses": addresses,
+                "curve_mints": mints,
+                "next_cursor": cursor,
+                "has_next_page": has_next,
+            }
+            with self._discovery_checkpoint.open("a") as checkpoint:
+                checkpoint.write(json.dumps(row, separators=(",", ":")) + "\n")
+                checkpoint.flush()
+                os.fsync(checkpoint.fileno())
+
+        self.discovery.pumpfun_page_callback = save_pumpfun_page
+
         providers = (
             ("raydium", "meteora", "launchlab")
             if solana_cluster() == "devnet"
-            else ("raydium", "meteora", "pumpswap", "launchlab")
+            else ("raydium", "meteora", "pumpswap", "pumpfun", "launchlab")
         )
+        # Older checkpoints stored curve addresses but not their mint identities.
+        # Refresh Pump.fun once in that case; newer checkpoints restore both.
+        if "pumpfun" in completed_providers and not self.discovery.pumpfun_mints_by_curve:
+            completed_providers.pop("pumpfun", None)
         by_dex = self.discovery.discover(
             completed_providers,
             save_provider_results,
             providers=providers,
         )
-        if self.dexp_external_pool_file is not None:
-            external_data = json.loads(self.dexp_external_pool_file.read_text())
+        if self.dexp_external_pool_files:
             external_pools = []
-            # Accept both the WSOL scan shape (pools[]) and mint audit shape
-            # (results[mint].pools[]).
-            external_pools.extend(external_data.get("pools", []))
-            for mint_result in external_data.get("results", {}).values():
-                external_pools.extend(mint_result.get("pools", []))
+            for external_file in self.dexp_external_pool_files:
+                external_data = json.loads(external_file.read_text())
+                # Accept WSOL scans, mint pool counts, and active-route coverage.
+                external_pools.extend(external_data.get("pools", []))
+                for mint_result in external_data.get("results", {}).values():
+                    if not isinstance(mint_result, dict):
+                        continue
+                    external_pools.extend(mint_result.get("pools", []))
             external_addresses = list(dict.fromkeys(
                 pool.get("id") for pool in external_pools
                 if isinstance(pool, dict) and pool.get("id")
@@ -433,7 +554,7 @@ class SolanaPoolFinder:
                 by_dex["dexpaprika"] = list(dict.fromkeys(by_dex["dexpaprika"]))
             logger.info(
                 "DexPaprika supplemental discovery: pools=%d file=%s",
-                len(external_addresses), self.dexp_external_pool_file,
+                len(external_addresses), ", ".join(map(str, self.dexp_external_pool_files)),
             )
         for dex_id, addresses in sorted(by_dex.items()):
             logger.info("Native DEX index results: dex=%s pools=%d", dex_id, len(addresses))
@@ -482,6 +603,10 @@ class SolanaPoolFinder:
                 continue
             source_counts[(source_dex, "owner_matched")] += 1
             state = _decode_onchain_pool(dex_id, account.data)
+            if dex_id == "pump-fun" and state is not None:
+                mint = self.discovery.pumpfun_mints_by_curve.get(address)
+                if mint and state.curve_quote_mint:
+                    state = replace(state, mint_a=mint, mint_b=state.curve_quote_mint)
             if state is not None:
                 discoveries.append(OnchainPoolDiscovery(dex_id, address, state))
                 source_counts[(source_dex, "decoded")] += 1
@@ -758,6 +883,7 @@ class SolanaPoolFinder:
             "meteora-damm-v2",
             "raydium-amm-v4",
             "raydium-launchlab",
+            "pump-fun",
         }
         if (
             dex_id not in supported_cpmm
@@ -830,15 +956,15 @@ class SolanaPoolFinder:
         with self._lock:
             self._stage_counts["mints_valid"] += 1
             self._stages_by_dex[(dex_id, "mints_valid")] += 1
-        if not state.vault_a or not state.vault_b:
+        if dex_id != "pump-fun" and (not state.vault_a or not state.vault_b):
             with self._lock:
                 self._reject("missing vault", dex_id)
             return
         requested_vaults = (state.vault_a, state.vault_b)
         missing_vaults = tuple(
-            vault for vault in requested_vaults if vault not in self._vault_accounts_checked
+            vault for vault in requested_vaults if vault and vault not in self._vault_accounts_checked
         )
-        if missing_vaults:
+        if dex_id != "pump-fun" and missing_vaults:
             fetched_vaults = await asyncio.to_thread(
                 self.rpc.get_multiple_accounts,
                 missing_vaults,
@@ -852,16 +978,20 @@ class SolanaPoolFinder:
         vaults = {
             vault: self._vault_account_cache[vault]
             for vault in requested_vaults
-            if vault in self._vault_account_cache
+            if vault and vault in self._vault_account_cache
         }
-        if state.vault_a not in vaults or state.vault_b not in vaults:
+        if dex_id != "pump-fun" and (state.vault_a not in vaults or state.vault_b not in vaults):
             with self._lock:
                 self._reject("vault account unavailable", dex_id)
             return
         try:
-            reserve_a = self._sliced_vault_amount(vaults[state.vault_a])
-            reserve_b = self._sliced_vault_amount(vaults[state.vault_b])
-        except Exception as exc:
+            if dex_id == "pump-fun":
+                reserve_a = state.real_token_reserves
+                reserve_b = state.virtual_quote_reserves
+            else:
+                reserve_a = self._sliced_vault_amount(vaults[state.vault_a])
+                reserve_b = self._sliced_vault_amount(vaults[state.vault_b])
+        except Exception:
             with self._lock:
                 self._reject("invalid vault account", dex_id)
             return
@@ -898,15 +1028,16 @@ class SolanaPoolFinder:
             )
             if not sol_usd:
                 sol_usd = await asyncio.to_thread(self._fetch_sol_usd)
-            if not sol_usd:
-                with self._lock:
-                    self._reject("SOL/USD unavailable for stablecoin reserve floor", dex_id)
-                return
-            minimum_quote = int(self.min_quote_reserve_sol * sol_usd * 10**quote_decimals)
+            minimum_quote = (
+                int(self.min_quote_reserve_sol * sol_usd * 10**quote_decimals)
+                if sol_usd
+                else 0
+            )
         else:
-            with self._lock:
-                self._reject("unsupported or unpriced quote mint", dex_id)
-            return
+            # The configured floor is SOL-denominated and cannot be compared
+            # meaningfully with arbitrary token units. Keep such pools eligible
+            # when their reserves are positive rather than excluding them by mint.
+            minimum_quote = 0
         if quote_reserve < minimum_quote:
             with self._lock:
                 self._reject(
@@ -969,9 +1100,12 @@ class SolanaPoolFinder:
         with self._lock:
             candidates = dict(self._candidates)
             retained = _prune_discovery_graph(candidates.values())
-            dropped = set(candidates) - retained
+            # Discovery is additive: graph pruning may reject this run's new
+            # candidates, but must never retract an already catalogued pool.
+            dropped = (set(candidates) - retained) - self.known_pools
             newly_accepted = retained - self.known_pools
-            self.catalog.delete_pools(dropped)
+            if dropped:
+                self.catalog.delete_pools(dropped)
             for dropped_address in dropped:
                 self._markets.pop(dropped_address, None)
                 self.known_pools.discard(dropped_address)
@@ -1043,6 +1177,7 @@ class SolanaPoolFinder:
                         "meteora-damm-v2",
                         "raydium-amm-v4",
                         "raydium-launchlab",
+                        "pump-fun",
                     }
                     and state.swaps_enabled is not False
                 ):
@@ -1142,6 +1277,21 @@ class SolanaPoolFinder:
                         dex_ids=("pumpswap",),
                     )
                     discoveries.extend(pump_swap_discoveries)
+            if self.refilter_existing:
+                existing = tuple(self._markets.values())
+                logger.info("Refiltering %d catalogued pools against current on-chain mint rules", len(existing))
+                accounts = await asyncio.to_thread(
+                    self.rpc.get_multiple_accounts,
+                    tuple(market.pool_address for market in existing),
+                    progress_label="existing pools for refilter",
+                )
+                for market in existing:
+                    account = accounts.get(market.pool_address)
+                    if account is None:
+                        continue
+                    state = _decode_onchain_pool(market.dex_id, account.data)
+                    if state is not None:
+                        discoveries.append(OnchainPoolDiscovery(market.dex_id, market.pool_address, state))
             if any(discovery.dex_id == "meteora-damm-v2" for discovery in discoveries):
                 try:
                     self._current_slot = await asyncio.to_thread(self.rpc.current_slot)
@@ -1151,14 +1301,20 @@ class SolanaPoolFinder:
                         "Could not read current slot for DAMM v2 activation checks: %s",
                         exc,
                     )
+            refiltered_existing: set[str] = set()
             # Validate and catalog newly indexed pools before pruning graph edges.
             # A first run has no cross-DEX graph yet, so pruning here would prevent
             # the catalog from ever acquiring the pools needed to form one.
             for discovery in discoveries:
-                if discovery.pool_address in self.known_pools or (
+                if (discovery.pool_address in self.known_pools and not self.refilter_existing) or (
                     not self.refresh_discovery and discovery.pool_address in self._candidates
                 ):
                     continue
+                if discovery.pool_address in self.known_pools:
+                    # Reuse the normal validation pipeline while preserving the
+                    # catalog membership after the candidate is rechecked.
+                    refiltered_existing.add(discovery.pool_address)
+                    self.known_pools.discard(discovery.pool_address)
                 self._update_queue.put_nowait(
                     (
                         discovery.dex_id,
@@ -1171,6 +1327,7 @@ class SolanaPoolFinder:
                 )
             self.stats.finder_update_queue_size = self._update_queue.qsize()
             await self._update_queue.join()
+            self.known_pools.update(refiltered_existing)
             with self._lock:
                 self._log_filter_summary(detailed=True)
             # Candidate updates are saved as pending rows during validation.
@@ -1212,9 +1369,15 @@ def main() -> None:
         help="Ignore saved provider/account snapshots and revalidate discovered pending pools",
     )
     parser.add_argument(
+        "--refilter-existing",
+        action="store_true",
+        help="Revalidate catalogued pools on-chain with current mint rules; existing catalog rows are preserved",
+    )
+    parser.add_argument(
         "--dexpaprika-pool-file",
         type=Path,
-        help="supplement provider indexes with pool IDs from a DexPaprika JSON export; accounts are still validated on-chain",
+        action="append",
+        help="supplement provider indexes with a DexPaprika JSON export (repeat to merge multiple files); accounts are still validated on-chain",
     )
     args = parser.parse_args()
     if args.refresh_discovery:
@@ -1268,6 +1431,7 @@ def main() -> None:
             SolanaPoolFinder(
                 full_rpc_scan=args.full_rpc_scan,
                 refresh_discovery=args.refresh_discovery,
+                refilter_existing=args.refilter_existing,
                 dexp_external_pool_file=args.dexpaprika_pool_file,
             ).run()
         )

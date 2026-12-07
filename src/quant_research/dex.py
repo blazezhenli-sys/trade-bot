@@ -139,6 +139,7 @@ class SolanaToken:
     transfer_fee_config: TokenTransferFeeConfig | None = None
     transfer_fee_epoch: int | None = None
     transfer_fee_known: bool = True
+    token_program: str | None = None
 
     def __post_init__(self) -> None:
         if not self.mint:

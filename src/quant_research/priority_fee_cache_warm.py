@@ -89,7 +89,11 @@ def main() -> None:
         url for url in configured_urls
         if "alchemy" in (urlsplit(url).hostname or "").lower()
     )
-    urls = public_urls + (alchemy_urls if args.mode == "init" else ())
+    # In init mode, use the configured Alchemy endpoint(s) for every route set.
+    # Mixing public endpoints here would round-robin most work onto their much
+    # lower request limits. Fall back to public RPCs only when no Alchemy URL is
+    # configured.
+    urls = (alchemy_urls or public_urls) if args.mode == "init" else public_urls
     discoveries = [SolanaProgramPoolDiscovery(rpc_url=url) for url in urls]
     provider_limits = []
     for discovery in discoveries:

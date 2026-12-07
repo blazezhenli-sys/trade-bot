@@ -273,6 +273,7 @@ class RouteInstructionBuilder:
         slippage_bps: int = 50,
         route_executor_program_id: str | None = None,
         minimum_final_output_raw: int | None = None,
+        profit_floor_only: bool = False,
         existing_wsol_balance_raw: int | None = None,
         additional_wsol_sources: Iterable[tuple[str, int]] = (),
     ) -> tuple[SwapInstruction, ...]:
@@ -308,7 +309,11 @@ class RouteInstructionBuilder:
                 raise TransactionBuildError(f"no transaction builder registered for {protocol}")
             if amount_in <= 0 or amount_out <= 0:
                 raise TransactionBuildError(f"route leg {index} has a non-positive quote")
-            minimum_out = amount_out * (10_000 - slippage_bps) // 10_000
+            minimum_out = (
+                1
+                if profit_floor_only
+                else amount_out * (10_000 - slippage_bps) // 10_000
+            )
             if index == len(legs) - 1 and minimum_final_output_raw is not None:
                 if minimum_final_output_raw <= 0 or minimum_final_output_raw > amount_out:
                     raise TransactionBuildError(
@@ -1190,6 +1195,7 @@ def build_route_instructions(
     require_profitable: bool = True,
     route_executor_program_id: str | None = None,
     minimum_final_output_raw: int | None = None,
+    profit_floor_only: bool = False,
     existing_wsol_balance_raw: int | None = None,
     additional_wsol_sources: Iterable[tuple[str, int]] = (),
 ) -> tuple[SwapInstruction, ...]:
@@ -1214,6 +1220,7 @@ def build_route_instructions(
         slippage_bps=slippage_bps,
         route_executor_program_id=route_executor_program_id,
         minimum_final_output_raw=minimum_final_output_raw,
+        profit_floor_only=profit_floor_only,
         existing_wsol_balance_raw=existing_wsol_balance_raw,
         additional_wsol_sources=additional_wsol_sources,
     )
