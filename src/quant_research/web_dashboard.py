@@ -1664,7 +1664,7 @@ class _DashboardState:
         try:
             queue.put_nowait(item)
         except thread_queue.Full:
-            items = queue._queue
+            items = queue.queue
             if not items:
                 logger.warning(
                     "Automatic route queue insertion failed: route=%s reason=queue full with no evictable item",
@@ -1712,7 +1712,7 @@ class _DashboardState:
         queue = self._auto_simulation_queue
         if queue is None:
             return False
-        items = queue._queue
+        items = queue.queue
         for index, item in enumerate(items):
             if item[2] == route_id:
                 items.pop(index)
