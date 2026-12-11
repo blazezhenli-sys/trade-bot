@@ -16,6 +16,7 @@ import sqlite3
 import ssl
 import urllib.request
 import threading
+import queue as thread_queue
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -1078,8 +1079,8 @@ class _DashboardState:
         self._websocket_pending_routes: dict[asyncio.Queue[Any], dict[str, dict[str, Any]]] = {}
         self._websocket_pending_account_status: dict[asyncio.Queue[Any], dict[str, dict[str, Any]]] = {}
         self._websocket_pending_route_stats: set[asyncio.Queue[Any]] = set()
-        self._auto_simulation_queue: asyncio.PriorityQueue[tuple[int, int, str, tuple[Any, ...]]] | None = None
-        self._auto_simulation_task: asyncio.Task[None] | None = None
+        self._auto_simulation_queue: thread_queue.PriorityQueue[tuple[int, int, str, tuple[Any, ...]]] | None = None
+        self._auto_simulation_task: threading.Thread | None = None
         self._auto_simulation_signatures: dict[str, tuple[Any, ...]] = {}
         self._latest_execution_candidates: tuple[dict[str, Any], ...] = ()
         self._auto_simulation_queued: set[str] = set()
@@ -1090,6 +1091,7 @@ class _DashboardState:
         self._simulation_route_started_at: dict[str, float] = {}
         self._auto_execution_busy = False
         self._auto_execution_shutdown = threading.Event()
+        self._auto_queue_lock = threading.RLock()
         self._last_auto_route_scan_log_at = 0.0
         self._auto_route_scan_stats: dict[str, Any] = {
             "scanned_at": None,
@@ -1651,7 +1653,7 @@ class _DashboardState:
 
     def _enqueue_priority_route(
         self,
-        queue: asyncio.PriorityQueue,
+        queue: thread_queue.PriorityQueue,
         return_bps: int,
         profit_raw: int,
         route_id: str,
@@ -1661,7 +1663,7 @@ class _DashboardState:
         item = (-int(profit_raw), -int(return_bps), route_id, signature)
         try:
             queue.put_nowait(item)
-        except asyncio.QueueFull:
+        except thread_queue.Full:
             items = queue._queue
             if not items:
                 logger.warning(
@@ -1733,7 +1735,7 @@ class _DashboardState:
         while True:
             try:
                 item = queue.get_nowait()
-            except asyncio.QueueEmpty:
+            except thread_queue.Empty:
                 break
             route_id = item[2]
             queue.task_done()
@@ -1765,10 +1767,14 @@ class _DashboardState:
             if not self._auto_execution_shutdown.is_set():
                 self._queue_profitable_route_simulations(self._latest_execution_candidates)
 
-        loop = asyncio.get_running_loop()
-        self._auto_route_retry_handles[route_id] = loop.call_later(delay, enqueue_latest)
+        loop = self._websocket_loop
+        if loop is None or loop.is_closed():
+            return
+        def schedule_retry() -> None:
+            self._auto_route_retry_handles[route_id] = loop.call_later(delay, enqueue_latest)
+        loop.call_soon_threadsafe(schedule_retry)
 
-    async def auto_simulation_loop(self) -> None:
+    def auto_simulation_loop(self) -> None:
         queue = self._auto_simulation_queue
         if queue is None:
             logger.error("Automatic route execution worker failed to start: queue is not initialized")
@@ -1779,7 +1785,12 @@ class _DashboardState:
             queue.maxsize,
         )
         while True:
-            _negative_profit_raw, _negative_return_bps, route_id, _signature = await queue.get()
+            try:
+                _negative_profit_raw, _negative_return_bps, route_id, _signature = queue.get(timeout=0.5)
+            except thread_queue.Empty:
+                if self._auto_execution_shutdown.is_set():
+                    return
+                continue
             operation_started_at = monotonic()
             enqueued_at = self._auto_route_enqueued_at.pop(route_id, None)
             logger.warning(
@@ -1792,7 +1803,7 @@ class _DashboardState:
                 if self.auto_execute_enabled:
                     self._auto_execution_busy = True
                     logger.warning("Automatic route transaction attempt: route=%s", route_id)
-                    result = await asyncio.to_thread(self._auto_execute_route, route_id)
+                    result = self._auto_execute_route(route_id)
                     logger.warning(
                         "Automatic route transaction confirmed: route=%s signature=%s "
                         "input=%.9f SOL quoted_output=%.9f SOL estimated_net_profit=%.9f SOL "
@@ -1825,11 +1836,7 @@ class _DashboardState:
                         )
                 else:
                     logger.warning("Automatic route simulation started: route=%s", route_id)
-                    result = await asyncio.to_thread(
-                        self._auto_execute_route,
-                        route_id,
-                        simulate_only=True,
-                    )
+                    result = self._auto_execute_route(route_id, simulate_only=True)
                     if result.get("simulated"):
                         logger.warning(
                             "Automatic route simulation completed: route=%s elapsed_ms=%.0f "
@@ -1876,7 +1883,12 @@ class _DashboardState:
                 queue.task_done()
                 if self.auto_execute_enabled:
                     self._auto_execution_busy = False
-                    self._queue_profitable_route_simulations(self._latest_execution_candidates)
+                    loop = self._websocket_loop
+                    if loop is not None and not loop.is_closed():
+                        loop.call_soon_threadsafe(
+                            self._queue_profitable_route_simulations,
+                            self._latest_execution_candidates,
+                        )
 
     def _auto_execute_route(
         self, route_id: str, *, simulate_only: bool = False
@@ -2133,7 +2145,7 @@ class _DashboardState:
                     try:
                         _route_id, _signature = queue.get_nowait()
                         queue.task_done()
-                    except asyncio.QueueEmpty:
+                    except thread_queue.Empty:
                         break
         else:
             self._queue_profitable_route_simulations(self._latest_execution_candidates)
@@ -2822,8 +2834,8 @@ class _DashboardState:
     async def shutdown(self) -> None:
         self._auto_execution_shutdown.set()
         if self._auto_simulation_task is not None:
-            self._auto_simulation_task.cancel()
-            await asyncio.gather(self._auto_simulation_task, return_exceptions=True)
+            self._auto_execution_shutdown.set()
+            await asyncio.to_thread(self._auto_simulation_task.join, 10.0)
             self._auto_simulation_task = None
         if self.dex_task is not None:
             self.dex_task.cancel()
@@ -2991,13 +3003,14 @@ async def shutdown() -> None:
 @app.on_event("startup")
 async def startup() -> None:
     state._websocket_loop = asyncio.get_running_loop()
-    state._auto_simulation_queue = asyncio.PriorityQueue(maxsize=256)
-    state._auto_simulation_task = asyncio.create_task(
-        state.auto_simulation_loop(), name="automatic-route-execution-worker"
+    state._auto_simulation_queue = thread_queue.PriorityQueue(maxsize=256)
+    state._auto_simulation_task = threading.Thread(
+        target=state.auto_simulation_loop, name="automatic-route-transaction-worker", daemon=True
     )
+    state._auto_simulation_task.start()
     logger.warning(
-        "Automatic route execution worker task scheduled: task=%s enabled=%s",
-        state._auto_simulation_task.get_name(),
+        "Automatic route execution worker thread started: thread=%s enabled=%s",
+        state._auto_simulation_task.name,
         state.auto_execute_enabled,
     )
     if state.centralized_enabled:
