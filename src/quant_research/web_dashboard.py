@@ -22,7 +22,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
-from time import monotonic, sleep, time
+from time import monotonic, perf_counter, sleep, time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -44,6 +44,7 @@ from .crypto_data import (
     fetch_crypto_trading_fees,
 )
 from .dex_market_data import (
+    LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES,
     SOLANA_DEX_PROGRAM_OWNERS,
     SOLANA_DEX_PROGRAMS,
     WRAPPED_SOL_MINT,
@@ -167,6 +168,18 @@ def _nonnegative_int_env(name: str, default: int) -> int:
     except ValueError:
         logger.warning("Invalid %s=%r; using %s", name, value, default)
         return default
+
+
+def _route_hops_env() -> int:
+    raw = os.getenv("SOLANA_ROUTE_MAX_HOPS", "4")
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Invalid SOLANA_ROUTE_MAX_HOPS=%r; using 4", raw)
+        return 4
+    if value < 2 or value > 4:
+        logger.warning("SOLANA_ROUTE_MAX_HOPS must be between 2 and 4; clamping %d", value)
+    return max(2, min(4, value))
 
 
 class _AutoExecutionLedger:
@@ -773,7 +786,7 @@ class _AutoExecutionSkipped(RuntimeError):
 def _cached_rooted_routes(
     routes: Iterable[Iterable[str]], markets: Iterable[DexMarketSnapshot], root: str, max_depth: int
 ) -> list[dict[str, Any]]:
-    """Expand cached pool sets into every valid display path rooted at one mint."""
+    """Render the finder templates in their stored leg order from the root mint."""
     endpoints = {
         market.pool_address: (market.base_mint, market.quote_mint)
         for market in markets
@@ -781,30 +794,31 @@ def _cached_rooted_routes(
     }
     result: list[dict[str, Any]] = []
     for route in routes:
-        pools = tuple(route)
-        if not 2 <= len(pools) <= max_depth or any(pool not in endpoints for pool in pools):
+        route_items = tuple(route)
+        template_candidates = bool(route_items and isinstance(route_items[0], (tuple, list)))
+        legs = tuple(tuple(str(pool) for pool in leg) for leg in route_items) if template_candidates else tuple((str(pool),) for pool in route_items)
+        if not 2 <= len(legs) <= max_depth:
             continue
-        def follow(current: str, remaining: tuple[str, ...], path: tuple[str, ...], mints: tuple[str, ...]) -> None:
-            if not remaining:
-                if current == root:
-                    result.append({"pools": list(path), "mints": list(mints)})
-                return
-            for pool in remaining:
-                left, right = endpoints[pool]
-                if current not in (left, right):
-                    continue
-                following = right if left == current else left
-                # A rooted route returns to the root only after its final pool.
-                if following == root and len(remaining) > 1:
-                    continue
-                follow(following, tuple(item for item in remaining if item != pool), (*path, pool), (*mints, following))
-
-        for first in pools:
-            left, right = endpoints[first]
-            if root not in (left, right):
-                continue
-            next_mint = right if left == root else left
-            follow(next_mint, tuple(pool for pool in pools if pool != first), (first,), (root, next_mint))
+        current = root
+        selected_pools: list[str] = []
+        mint_path = [root]
+        valid = True
+        for leg in legs:
+            selected = next((pool for pool in leg if pool in endpoints and pool not in selected_pools and current in endpoints[pool]), None)
+            if selected is None:
+                valid = False
+                break
+            left, right = endpoints[selected]
+            current = right if left == current else left
+            selected_pools.append(selected)
+            mint_path.append(current)
+        if not valid or current != root:
+            continue
+        result.append({
+            "pools": selected_pools,
+            "mints": mint_path,
+            **({"candidate_pools": [list(leg) for leg in legs]} if template_candidates else {}),
+        })
     result.sort(key=lambda cycle: tuple(cycle["pools"]))
     for index, cycle in enumerate(result, 1):
         cycle["id"] = f"cycle-{index}"
@@ -1069,6 +1083,7 @@ class _DashboardState:
         self._auto_simulation_signatures: dict[str, tuple[Any, ...]] = {}
         self._latest_execution_candidates: tuple[dict[str, Any], ...] = ()
         self._auto_simulation_queued: set[str] = set()
+        self._auto_route_enqueued_at: dict[str, float] = {}
         self._auto_route_retry_after: dict[str, float] = {}
         self._auto_route_retry_handles: dict[str, asyncio.TimerHandle] = {}
         self._last_simulation_started_at = 0.0
@@ -1184,6 +1199,7 @@ class _DashboardState:
                     rpc_discovery_enabled=False,
                     route_calculations_enabled=True,
                     route_base_mints={WRAPPED_SOL_MINT},
+                    route_graph_max_depth=_route_hops_env(),
                     event_callback=self.notify_websocket_clients,
                 ),
             )
@@ -1362,9 +1378,6 @@ class _DashboardState:
                 totals["drop_unsupported_route_shape"] += 1
                 continue
             totals["supported_route_shapes"] += 1
-            # The route is immediately submitted to the execution queue below
-            # in _wake_websocket_clients when automatic execution is enabled.
-            totals["would_queue_if_enabled"] += 1
         # Full snapshots cache these counters, which update independently of
         # whether the browser received a changed route row.
         self._full_payload = None
@@ -1374,12 +1387,6 @@ class _DashboardState:
         self, routes: Any, *, queue_candidates: bool = True
     ) -> None:
         queue = self._auto_simulation_queue
-        if queue is None:
-            if self.auto_execute_enabled:
-                logger.warning("Automatic route execution unavailable: worker queue is not initialized")
-            return
-        if self.auto_execute_enabled and self._auto_execution_shutdown.is_set():
-            return
         supported_kinds = {
             "pumpswap:cpmm",
             "raydium:cpmm",
@@ -1416,9 +1423,72 @@ class _DashboardState:
                 for leg in route.get("legs") or ()
             )
         ]
+        # In one evaluation batch, routes that use the same pools except at
+        # one hop are alternatives for that hop. Only queue the best estimated
+        # return from each connected set of such alternatives.
+        route_pool_sequences = [
+            tuple(route.get("pool_addresses") or ()) for route in supported_shapes
+        ]
+        parents = list(range(len(supported_shapes)))
+
+        def find_group(index: int) -> int:
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
+        for left in range(len(supported_shapes)):
+            left_pools = route_pool_sequences[left]
+            if not left_pools:
+                continue
+            for right in range(left + 1, len(supported_shapes)):
+                right_pools = route_pool_sequences[right]
+                if len(left_pools) != len(right_pools):
+                    continue
+                if sum(a != b for a, b in zip(left_pools, right_pools)) != 1:
+                    continue
+                left_root, right_root = find_group(left), find_group(right)
+                if left_root != right_root:
+                    parents[right_root] = left_root
+
+        best_by_group: dict[int, Any] = {}
+        for index, route in enumerate(supported_shapes):
+            root = find_group(index)
+            previous = best_by_group.get(root)
+            rank = (
+                int(route.get("profit_raw") or 0),
+                float(route.get("return_bps") or 0),
+            )
+            previous_rank = (
+                int(previous.get("profit_raw") or 0),
+                float(previous.get("return_bps") or 0),
+            ) if previous is not None else None
+            if previous is None or rank > previous_rank:
+                best_by_group[root] = route
+        selected_route_ids = {
+            route.get("route_id") for route in best_by_group.values()
+        }
+        supported_shapes = [
+            route for route in supported_shapes
+            if route.get("route_id") in selected_route_ids
+        ]
         would_execute_ids = {
             route.get("route_id") for route in supported_shapes if route.get("route_id")
         }
+        if queue is None:
+            for route in supported_shapes:
+                logger.warning(
+                    "Automatic route not queued: route=%s reason=worker queue is not initialized",
+                    route.get("route_id") or "missing",
+                )
+            return
+        if self.auto_execute_enabled and self._auto_execution_shutdown.is_set():
+            for route in supported_shapes:
+                logger.warning(
+                    "Automatic route not queued: route=%s reason=execution is shutting down",
+                    route.get("route_id") or "missing",
+                )
+            return
         best = max(
             supported_shapes,
             key=lambda route: int(route.get("profit_raw") or 0),
@@ -1432,7 +1502,9 @@ class _DashboardState:
             "profitable_after_fees": len(profitable),
             "above_minimum_profit": len(above_minimum),
             "supported_route_shapes": len(supported_shapes),
-            "would_attempt_if_enabled": len(supported_shapes),
+            # Counts successful queue insertions, not routes that merely pass
+            # the static eligibility checks above.
+            "would_attempt_if_enabled": 0,
             "execution_enabled": self.auto_execute_enabled,
             "best_route_id": best.get("route_id") if best else None,
             "best_estimated_net_profit_lamports": (
@@ -1454,6 +1526,11 @@ class _DashboardState:
                 int(best.get("profit_raw") or 0) / 1_000_000_000 if best else 0.0,
             )
         if not queue_candidates:
+            for route in supported_shapes:
+                logger.warning(
+                    "Automatic route not queued: route=%s reason=queue insertion disabled for this call",
+                    route.get("route_id") or "missing",
+                )
             return
         execution_candidates: list[tuple[int, str, tuple[Any, ...]]] = []
         now_monotonic = monotonic()
@@ -1467,12 +1544,23 @@ class _DashboardState:
                     # An updated route can remain in the candidate batch while
                     # losing profitability or another execution requirement.
                     # Remove its old waiting item so stale economics cannot run.
-                    self._remove_queued_auto_route(route_id)
+                    self._remove_queued_auto_route(
+                        route_id, reason="updated evaluation no longer meets execution eligibility"
+                    )
                     self._auto_simulation_signatures.pop(route_id, None)
+                elif route in supported_shapes:
+                    logger.warning(
+                        "Automatic route not queued: route_id=missing reason=eligible route has no route ID"
+                    )
                 continue
             retry_after = self._auto_route_retry_after.get(route_id)
             if retry_after is not None:
                 if now_monotonic < retry_after:
+                    logger.warning(
+                        "Automatic route not queued: route=%s reason=retry cooldown remaining_seconds=%.1f",
+                        route_id,
+                        retry_after - now_monotonic,
+                    )
                     continue
                 self._auto_route_retry_after.pop(route_id, None)
             profit_raw = int(route.get("profit_raw") or 0)
@@ -1485,6 +1573,11 @@ class _DashboardState:
                 not in supported_kinds
                 for leg in legs
             ):
+                logger.warning(
+                    "Automatic route not queued: route=%s reason=queue candidate has invalid legs swap_count=%d",
+                    route_id,
+                    len(legs),
+                )
                 continue
             signature = (
                 tuple(route.get("pool_addresses") or ()),
@@ -1495,12 +1588,22 @@ class _DashboardState:
                 tuple((leg.get("pool_address"), leg.get("slot")) for leg in legs),
             )
             if self._auto_simulation_signatures.get(route_id) == signature:
+                logger.warning(
+                    "Automatic route not queued: route=%s reason=unchanged quote already processed",
+                    route_id,
+                )
                 continue
             if route_id in self._auto_simulation_queued:
                 # A queued route may have a newer, more profitable quote. Move
                 # its waiting entry to the new priority; leave in-flight work
                 # alone because it is no longer present in the queue.
-                if not self._remove_queued_auto_route(route_id):
+                if not self._remove_queued_auto_route(
+                    route_id, reason="replacing queued quote with updated quote"
+                ):
+                    logger.warning(
+                        "Automatic route not queued: route=%s reason=already queued or in flight",
+                        route_id,
+                    )
                     continue
             return_bps = int(route.get("return_bps") or 0)
             if self.auto_execute_enabled:
@@ -1513,13 +1616,24 @@ class _DashboardState:
                     "Automatic route simulation queue is full; skipped route %s", route_id
                 )
                 continue
+            logger.warning(
+                "Automatic route simulation queued: route=%s return_bps=%d estimated_net_profit_lamports=%d",
+                route_id,
+                return_bps,
+                profit_raw,
+            )
+            self._auto_route_scan_stats["would_attempt_if_enabled"] = (
+                int(self._auto_route_scan_stats.get("would_attempt_if_enabled") or 0) + 1
+            )
+            self._auto_route_scan_totals["would_queue_if_enabled"] += 1
         if self.auto_execute_enabled and execution_candidates:
             for return_bps, profit_raw, route_id, signature in sorted(execution_candidates):
                 if not self._enqueue_priority_route(
                     queue, return_bps, profit_raw, route_id, signature
                 ):
                     logger.warning(
-                        "Automatic route execution queue is full; skipped route %s", route_id
+                        "Automatic route execution not queued: route=%s reason=queue rejected candidate",
+                        route_id,
                     )
                     continue
                 logger.warning(
@@ -1528,6 +1642,10 @@ class _DashboardState:
                     return_bps,
                     profit_raw,
                 )
+                self._auto_route_scan_stats["would_attempt_if_enabled"] = (
+                    int(self._auto_route_scan_stats.get("would_attempt_if_enabled") or 0) + 1
+                )
+                self._auto_route_scan_totals["would_queue_if_enabled"] += 1
                 # Queue every eligible candidate. The worker executes serially;
                 # busy state must not discard routes that passed the funnel.
 
@@ -1546,6 +1664,10 @@ class _DashboardState:
         except asyncio.QueueFull:
             items = queue._queue
             if not items:
+                logger.warning(
+                    "Automatic route queue insertion failed: route=%s reason=queue full with no evictable item",
+                    route_id,
+                )
                 return False
             worst_index = max(
                 range(len(items)),
@@ -1553,6 +1675,11 @@ class _DashboardState:
             )
             worst = items[worst_index]
             if item[:3] >= worst[:3]:
+                logger.warning(
+                    "Automatic route queue insertion failed: route=%s reason=queue full and candidate priority did not exceed queued route=%s",
+                    route_id,
+                    worst[2],
+                )
                 return False
             items.pop(worst_index)
             heapq.heapify(items)
@@ -1560,6 +1687,11 @@ class _DashboardState:
             evicted_route_id = worst[2]
             self._auto_simulation_queued.discard(evicted_route_id)
             self._auto_simulation_signatures.pop(evicted_route_id, None)
+            logger.warning(
+                "Automatic route queue entry removed: route=%s reason=higher-priority candidate %s displaced it",
+                evicted_route_id,
+                route_id,
+            )
             queue.put_nowait(item)
             logger.warning(
                 "Automatic route queue reprioritized: added=%s estimated_net_profit_lamports=%d displaced=%s estimated_net_profit_lamports=%d",
@@ -1569,10 +1701,11 @@ class _DashboardState:
                 -worst[0],
             )
         self._auto_simulation_queued.add(route_id)
+        self._auto_route_enqueued_at[route_id] = monotonic()
         self._auto_simulation_signatures[route_id] = signature
         return True
 
-    def _remove_queued_auto_route(self, route_id: str) -> bool:
+    def _remove_queued_auto_route(self, route_id: str, *, reason: str) -> bool:
         """Remove a waiting route so its updated quote can be reprioritized."""
         queue = self._auto_simulation_queue
         if queue is None:
@@ -1585,6 +1718,9 @@ class _DashboardState:
                 queue.task_done()
                 self._auto_simulation_queued.discard(route_id)
                 self._auto_simulation_signatures.pop(route_id, None)
+                logger.warning(
+                    "Automatic route queue entry removed: route=%s reason=%s", route_id, reason
+                )
                 return True
         return False
 
@@ -1604,6 +1740,10 @@ class _DashboardState:
             if route_id in invalidated_route_ids:
                 self._auto_simulation_queued.discard(route_id)
                 self._auto_simulation_signatures.pop(route_id, None)
+                logger.warning(
+                    "Automatic route queue entry removed: route=%s reason=route evaluation was invalidated",
+                    route_id,
+                )
             else:
                 retained.append(item)
         for item in retained:
@@ -1640,6 +1780,14 @@ class _DashboardState:
         )
         while True:
             _negative_profit_raw, _negative_return_bps, route_id, _signature = await queue.get()
+            operation_started_at = monotonic()
+            enqueued_at = self._auto_route_enqueued_at.pop(route_id, None)
+            logger.warning(
+                "Automatic route worker dequeued: route=%s queue_wait_ms=%.0f queue_depth=%d",
+                route_id,
+                (operation_started_at - enqueued_at) * 1000.0 if enqueued_at is not None else -1.0,
+                queue.qsize(),
+            )
             try:
                 if self.auto_execute_enabled:
                     self._auto_execution_busy = True
@@ -1676,15 +1824,23 @@ class _DashboardState:
                             result["skipped_route_account_count"],
                         )
                 else:
+                    logger.warning("Automatic route simulation started: route=%s", route_id)
                     result = await asyncio.to_thread(
                         self._auto_execute_route,
                         route_id,
                         simulate_only=True,
                     )
                     if result.get("simulated"):
-                        logger.info(
-                            "Automatic route transaction simulation passed execution preflight: route=%s units=%s",
+                        logger.warning(
+                            "Automatic route simulation completed: route=%s elapsed_ms=%.0f "
+                            "simulated_wsol_output=%s SOL units=%s",
                             route_id,
+                            (monotonic() - operation_started_at) * 1000.0,
+                            (
+                                f"{int(result['simulated_final_wsol_balance_raw']) / 1_000_000_000:.9f}"
+                                if result.get("simulated_final_wsol_balance_raw") is not None
+                                else "unavailable"
+                            ),
                             result.get("units_consumed"),
                         )
             except _AutoExecutionSkipped as exc:
@@ -1693,7 +1849,12 @@ class _DashboardState:
                     # same cooldown-blocked route to be queued in a tight loop.
                     self._auto_simulation_signatures.pop(route_id, None)
                     self._schedule_auto_route_retry(route_id)
-                logger.warning("Automatic route skipped: route=%s reason=%s", route_id, exc)
+                logger.warning(
+                    "Automatic route skipped: route=%s elapsed_ms=%.0f reason=%s",
+                    route_id,
+                    (monotonic() - operation_started_at) * 1000.0,
+                    exc,
+                )
             except Exception as exc:
                 # The route can become stale after it is queued but before the
                 # worker resolves its live transaction context. Allow the next
@@ -1704,9 +1865,10 @@ class _DashboardState:
                     self._schedule_auto_route_retry(route_id)
                 action = "execution" if self.auto_execute_enabled else "simulation"
                 logger.warning(
-                    "Automatic route %s could not run: route=%s error=%s",
+                    "Automatic route %s could not run: route=%s elapsed_ms=%.0f error=%s",
                     action,
                     route_id,
+                    (monotonic() - operation_started_at) * 1000.0,
                     exc,
                 )
             finally:
@@ -1719,6 +1881,7 @@ class _DashboardState:
     def _auto_execute_route(
         self, route_id: str, *, simulate_only: bool = False
     ) -> dict[str, Any]:
+        route_started = perf_counter()
         if (not self.auto_execute_enabled and not simulate_only) or self.auto_execution_ledger is None:
             raise _AutoExecutionSkipped("automatic execution is disabled")
         if self._auto_execution_shutdown.is_set():
@@ -1730,16 +1893,16 @@ class _DashboardState:
         # prefilter. Do not gate it on the moving dashboard candidate list:
         # fetch the monitor's current route, then refresh its capped quote
         # below before any transaction is built or sent.
-        opportunity = next(
-            (
-                route
-                for route in self.dex_monitor.route_opportunities_snapshot()
-                if route.get("route_id") == route_id
-            ),
-            None,
+        lookup_started = perf_counter()
+        opportunity = self.dex_monitor.route_opportunity_snapshot(route_id)
+        route_lookup_ms = (perf_counter() - lookup_started) * 1000.0
+        logger.warning(
+            "Automatic route precheck timing: route=%s stage=route_lookup elapsed_ms=%.1f found=%s",
+            route_id, route_lookup_ms, opportunity is not None,
         )
         if opportunity is None:
             raise _AutoExecutionSkipped("route is no longer current")
+        stage_started = perf_counter()
         if (
             opportunity.get("start_mint") != WRAPPED_SOL_MINT
             or opportunity.get("end_mint") != WRAPPED_SOL_MINT
@@ -1748,32 +1911,35 @@ class _DashboardState:
         input_amount_raw = int(opportunity.get("amount_in_raw") or 0)
         legs = opportunity.get("legs") or ()
         if not 2 <= len(legs) <= 4:
-            raise _AutoExecutionSkipped("route executor supports cycles with 2 to 4 swaps")
+            raise _AutoExecutionSkipped(
+                "route executor supports cycles with 2 to 4 swaps; "
+                f"current_legs={len(legs)} "
+                f"current_pools={len(opportunity.get('pool_addresses') or ())} "
+                f"profit_raw={opportunity.get('profit_raw')} "
+                f"return_bps={opportunity.get('return_bps')} "
+                f"quote_stage={opportunity.get('_quote_stage', 'unknown')} "
+                f"quote_search_skipped={opportunity.get('quote_search_skipped', 'unknown')} "
+                f"all_in_available={opportunity.get('all_in_available', 'unknown')} "
+                f"unavailable_reason={opportunity.get('all_in_unavailable_reason') or 'none'}"
+            )
+        logger.warning(
+            "Automatic route precheck timing: route=%s stage=route_shape elapsed_ms=%.1f legs=%d pools=%d",
+            route_id, (perf_counter() - stage_started) * 1000.0, len(legs),
+            len(opportunity.get("pool_addresses") or ()),
+        )
         pool_addresses = tuple(opportunity.get("pool_addresses") or ())
         if len(pool_addresses) != len(legs):
             raise _AutoExecutionSkipped("route pool list does not match its quote legs")
+        context_started = perf_counter()
         transaction_context = self.dex_monitor.transaction_context_snapshot(pool_addresses)
+        transaction_context_ms = (perf_counter() - context_started) * 1000.0
+        logger.warning(
+            "Automatic route precheck timing: route=%s stage=transaction_context elapsed_ms=%.1f",
+            route_id, transaction_context_ms,
+        )
         pool_states = transaction_context.get("pool_states") or {}
-        supported_pool_programs = {
-            "raydium-amm-v4",
-            "raydium-cpmm",
-            "meteora-damm-v2",
-            "pumpswap",
-        }
-        if len(pool_states) != len(pool_addresses) or any(
-            pool_states[address].dex_id not in supported_pool_programs for address in pool_addresses
-        ):
-            raise _AutoExecutionSkipped("route uses a pool type unsupported by the configured executor")
-        classic_token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-        token_programs = transaction_context.get("token_programs_by_mint") or {}
-        route_mints = {
-            mint
-            for pool_state in pool_states.values()
-            for mint in (pool_state.mint_a, pool_state.mint_b)
-            if mint
-        }
-        if any(token_programs.get(mint) != classic_token_program for mint in route_mints):
-            raise _AutoExecutionSkipped("route token program is unknown or not classic SPL Token")
+        if len(pool_states) != len(pool_addresses):
+            raise _AutoExecutionSkipped("route pool state is unavailable")
 
         input_amount_raw = int(opportunity.get("amount_in_raw") or 0)
         maximum_input = int(opportunity.get("maximum_input_raw") or 0)
@@ -1781,6 +1947,7 @@ class _DashboardState:
             raise _AutoExecutionSkipped("route has no positive executable quote size")
         if input_amount_raw > maximum_input or input_amount_raw > self.auto_max_input_lamports:
             raise _AutoExecutionSkipped("queued quote exceeds the current executable input cap")
+        preflight_started = perf_counter()
         priority_fee_status = self.dex_monitor.recent_priority_fee_status(
             pool_addresses,
             max_age_seconds=self.auto_max_priority_fee_age_seconds,
@@ -1849,7 +2016,15 @@ class _DashboardState:
             )
         if limit_reason or (not simulate_only and execution_id is None):
             raise _AutoExecutionSkipped(limit_reason or "trade limit reached")
+        preflight_ms = (perf_counter() - preflight_started) * 1000.0
         try:
+            logger.warning(
+                "Automatic route simulation worker-preparation timings: route=%s "
+                "route_lookup_ms=%.0f transaction_context_ms=%.0f remaining_preflight_ms=%.0f "
+                "worker_preparation_total_ms=%.0f",
+                route_id, route_lookup_ms, transaction_context_ms, preflight_ms,
+                (perf_counter() - route_started) * 1000.0,
+            )
             result = self.dex_monitor.execute_route_transaction(
                 route_id,
                 payer_keypair=signer,
@@ -1868,7 +2043,12 @@ class _DashboardState:
                 ),
                 simulate_only=simulate_only,
                 opportunity_snapshot=opportunity,
+                transaction_context_snapshot=transaction_context,
                 profit_floor_only=True,
+            )
+            logger.warning(
+                "Automatic route simulation pre-RPC total: route=%s elapsed_ms=%.0f",
+                route_id, (perf_counter() - route_started) * 1000.0,
             )
             if execution_id is not None:
                 self.auto_execution_ledger.finish(execution_id, result=result)
@@ -2164,6 +2344,12 @@ class _DashboardState:
         )
         selected_base_mints = {WRAPPED_SOL_MINT}
         cycle_depth = int(getattr(self.dex_monitor, "route_graph_max_depth", 4))
+        if LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES:
+            # The listener may add selected novel four-hop templates while
+            # route_graph_max_depth remains 3. Expand those candidates for the
+            # map too; _listener_route_candidates already limits which four-hop
+            # templates qualify, so this does not enable every four-hop route.
+            cycle_depth = max(cycle_depth, 4)
         listener_eligible_markets = self.dex_monitor._listener_eligible_markets()
         visible_cycle_pools = {market.pool_address for market in listener_eligible_markets}
         graph_pools = [
@@ -3065,13 +3251,19 @@ async def simulate_dex_route(
         return {"route_id": route_id, "success": result.get("success", False), "simulation": result}
     if provider.family_id != "solana" or state.dex_monitor is None:
         raise HTTPException(status_code=409, detail="Solana DEX monitor is unavailable")
+    opportunity_snapshot = payload.get("opportunity_snapshot")
+    if opportunity_snapshot is not None and not isinstance(opportunity_snapshot, dict):
+        raise HTTPException(status_code=422, detail="opportunity_snapshot must be an object")
+    if opportunity_snapshot is not None and opportunity_snapshot.get("route_id") != route_id:
+        raise HTTPException(status_code=422, detail="snapshot route_id must match route_id")
     try:
         result = await asyncio.to_thread(
-            provider.simulate_route,
+            state.dex_monitor.simulate_route_transaction,
             route_id,
             payer=payload.get("payer"),
             slippage_bps=int(payload.get("slippage_bps", 50)),
             require_profitable=False,
+            opportunity_snapshot=opportunity_snapshot,
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -3228,6 +3420,8 @@ async def quotes(websocket: WebSocket) -> None:
     receiver = asyncio.create_task(receive_preferences())
     route_page_requests: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
     route_page_cycles: list[dict[str, Any]] = []
+    diagnostics_cache: dict[str, Any] | None = None
+    diagnostics_cache_at = 0.0
 
     def route_update_for_browser(row: dict[str, Any]) -> dict[str, Any]:
         """Drop per-sample leg copies; the displayed route needs only one leg list."""
@@ -3413,6 +3607,15 @@ async def quotes(websocket: WebSocket) -> None:
                         pool
                         for cycle in cycles
                         if isinstance(cycle, dict)
+                        for pool in (
+                            pool
+                            for leg in cycle.get("candidate_pools", ())
+                            for pool in leg
+                        ) if cycle.get("candidate_pools")
+                    } | {
+                        pool
+                        for cycle in cycles
+                        if isinstance(cycle, dict) and not cycle.get("candidate_pools")
                         for pool in cycle.get("pools", ())
                     })
                     cycles = cycles[:100]
@@ -3425,18 +3628,6 @@ async def quotes(websocket: WebSocket) -> None:
                     for edge in route_graph.get("edges", ()):
                         if edge.get("pool") and edge.get("source") and edge.get("target"):
                             pool_endpoints[edge["pool"]] = (edge["source"], edge["target"])
-                    for market in dex_snapshot.get("markets", ()):
-                        pool = market.get("pool_address")
-                        base_mint, quote_mint = market.get("base_mint"), market.get("quote_mint")
-                        if pool and base_mint and quote_mint:
-                            pool_endpoints[pool] = (base_mint, quote_mint)
-                    catalog_snapshot = getattr(state.dex_monitor, "catalog_markets_snapshot", None)
-                    if callable(catalog_snapshot):
-                        for market in catalog_snapshot():
-                            pool_endpoints[market.pool_address] = (
-                                market.base_mint,
-                                market.quote_mint,
-                            )
                     compact_cycles = []
                     for cycle in cycles:
                         if not isinstance(cycle, dict):
@@ -3462,9 +3653,21 @@ async def quotes(websocket: WebSocket) -> None:
                             current_mint = endpoints[1] if endpoints[0] == current_mint else endpoints[0]
                             inferred_mints.append(current_mint)
                         if inferred_mints == list(path_mints):
-                            compact_cycles.append([pool_indexes, mint_indexes[0]])
+                            compact = [pool_indexes, mint_indexes[0]]
                         else:
-                            compact_cycles.append([pool_indexes, mint_indexes])
+                            compact = [pool_indexes, mint_indexes]
+                        candidate_sets = cycle.get("candidate_pools")
+                        if candidate_sets:
+                            candidate_indexes = []
+                            for candidates in candidate_sets:
+                                leg_indexes = []
+                                for pool in candidates:
+                                    if pool not in pool_ids:
+                                        pool_ids[pool] = len(pool_ids)
+                                    leg_indexes.append(pool_ids[pool])
+                                candidate_indexes.append(leg_indexes)
+                            compact.append(candidate_indexes)
+                        compact_cycles.append(compact)
                     route_graph["cycle_pool_addresses"] = [
                         pool for pool, _index in sorted(pool_ids.items(), key=lambda item: item[1])
                     ]
@@ -3531,8 +3734,8 @@ async def quotes(websocket: WebSocket) -> None:
             pending_account_status = state._websocket_pending_account_status.get(updates, {})
             account_status = dict(pending_account_status)
             pending_account_status.clear()
-            diagnostics = None
-            if queued_markets:
+            diagnostics = diagnostics_cache
+            if queued_markets and monotonic() - diagnostics_cache_at >= 1.0:
                 dex_stats = state.dex_monitor.stats
                 catalog_markets = state.dex_monitor.catalog_markets_snapshot()
                 qualifying_mints = state.dex_monitor.listener_qualified_mints_snapshot()
@@ -3545,6 +3748,12 @@ async def quotes(websocket: WebSocket) -> None:
                 feed_descriptors = state.dex_monitor._account_descriptors
                 feed_roles = state.dex_monitor._account_roles
                 feed_states = state.dex_monitor._pool_states
+                feed_dex_by_config: dict[str, str] = {}
+                for pool_state in feed_states.values():
+                    if pool_state.curve_config:
+                        feed_dex_by_config.setdefault(pool_state.curve_config, pool_state.dex_id)
+                    if pool_state.fee_config_address:
+                        feed_dex_by_config.setdefault(pool_state.fee_config_address, pool_state.dex_id)
                 selected_addresses = set(state.dex_monitor._listener_selected_pool_addresses)
                 accepted_addresses, _notified_addresses = (
                     state.dex_monitor._live_account_feed_addresses()
@@ -3563,18 +3772,7 @@ async def quotes(websocket: WebSocket) -> None:
                     feed_counts[kind] += 1
                     dex_id = feed_dex_by_pool.get(related)
                     if dex_id is None:
-                        related_state = feed_states.get(related) or next(
-                            (
-                                candidate
-                                for candidate in feed_states.values()
-                                if candidate.curve_config == related
-                                or candidate.fee_config_address == related
-                            ),
-                            None,
-                        )
-                        dex_id = (
-                            related_state.dex_id if related_state is not None else "shared / config"
-                        )
+                        dex_id = feed_dex_by_config.get(related, "shared / config")
                     by_dex = feed_dex_counts.setdefault(dex_id, {})
                     by_dex[kind] = by_dex.get(kind, 0) + 1
                 unclassified = len(set(feed_descriptors) - classified)
@@ -3623,6 +3821,8 @@ async def quotes(websocket: WebSocket) -> None:
                     "route_quote_ready_pool_count_last": dex_stats.route_quote_ready_pool_count_last,
                     "route_quote_ready_mint_count_last": dex_stats.route_quote_ready_mint_count_last,
                 }
+                diagnostics_cache = diagnostics
+                diagnostics_cache_at = monotonic()
             if queued_markets or route_rows or route_stats_pending or account_status:
                 message = {
                     "type": "dashboard_update",

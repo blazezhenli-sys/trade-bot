@@ -13,7 +13,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import timezone
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, lru_cache
 from time import perf_counter, thread_time
 from typing import Callable, Iterable, Mapping, Protocol
 
@@ -215,15 +215,19 @@ class PoolMetadata:
             and not 0 <= self.fee_rate_numerator < self.fee_rate_denominator
         ):
             raise ValueError("pool fee fraction is invalid")
-        thresholds = [tier.minimum_input for tier in self.fee_tiers]
-        if thresholds != sorted(set(thresholds)):
-            raise ValueError("pool fee tiers must have unique ascending input thresholds")
+        if self.fee_tiers:
+            thresholds = [tier.minimum_input for tier in self.fee_tiers]
+            if thresholds != sorted(set(thresholds)):
+                raise ValueError("pool fee tiers must have unique ascending input thresholds")
         if self.liquidity_usd is not None and self.liquidity_usd < 0:
             raise ValueError("pool liquidity cannot be negative")
 
     @cached_property
     def mints(self) -> frozenset[str]:
         return frozenset((self.token_a.mint, self.token_b.mint))
+
+    def has_mint(self, mint: str) -> bool:
+        return mint == self.token_a.mint or mint == self.token_b.mint
 
     def other_token(self, mint: str) -> SolanaToken:
         if mint == self.token_a.mint:
@@ -417,7 +421,7 @@ class BondingCurveQuoteAdapter:
     def quote_exact_in(
         self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str, amount_in: int
     ) -> SwapQuote:
-        if amount_in <= 0 or token_in not in pool.mints:
+        if amount_in <= 0 or not pool.has_mint(token_in):
             raise ValueError("invalid bonding-curve swap input")
         curve = state.state
         if not isinstance(curve, BondingCurveState) or curve.complete:
@@ -815,7 +819,7 @@ class ConstantProductQuoteAdapter:
         *, now: object | None = None,
     ) -> tuple[float, float, float] | None:
         if (pool.kind != PoolKind.CPMM or not isinstance(state.state, ConstantProductState)
-                or pool.fee_tiers or token_in not in pool.mints
+                or pool.fee_tiers or not pool.has_mint(token_in)
                 or not _has_zero_transfer_fees(pool)):
             return None
         try:
@@ -846,7 +850,7 @@ class ConstantProductQuoteAdapter:
             raise UnsupportedPoolState(
                 f"constant-product adapter cannot quote {pool.kind.value} pool {pool.address}"
             )
-        if token_in not in pool.mints:
+        if not pool.has_mint(token_in):
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
 
         reserves = state.state
@@ -919,7 +923,7 @@ class RaydiumCpmmQuoteAdapter:
             pool.protocol != DexProtocol.RAYDIUM
             or pool.kind != PoolKind.CPMM
             or not isinstance(state.state, RaydiumCpmmQuoteState)
-            or token_in not in pool.mints
+            or not pool.has_mint(token_in)
             or not _has_zero_transfer_fees(pool)
         ):
             return None
@@ -970,7 +974,7 @@ class RaydiumCpmmQuoteAdapter:
             )
         if pool.protocol != DexProtocol.RAYDIUM or pool.kind != PoolKind.CPMM:
             raise UnsupportedPoolState(f"pool {pool.address} is not a Raydium CP-Swap pool")
-        if token_in not in pool.mints:
+        if not pool.has_mint(token_in):
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
 
         zero_for_one = token_in == pool.token_a.mint
@@ -1087,7 +1091,7 @@ class MeteoraDammV2QuoteAdapter:
     ) -> tuple[float, float, float] | None:
         if (pool.protocol != DexProtocol.METEORA or pool.kind != PoolKind.DYNAMIC_AMM
                 or not isinstance(state.state, MeteoraDammV2CompoundingState)
-                or token_in not in pool.mints or not _has_zero_transfer_fees(pool)):
+                or not pool.has_mint(token_in) or not _has_zero_transfer_fees(pool)):
             return None
         s = state.state
         current_point = (int((_utc(now) if now is not None else state.observed_at).timestamp())
@@ -1127,7 +1131,7 @@ class MeteoraDammV2QuoteAdapter:
         """Conservative fee-free spot bound for supported DAMM v2 curves."""
         if (pool.protocol != DexProtocol.METEORA or pool.kind != PoolKind.DYNAMIC_AMM
                 or not isinstance(state.state, MeteoraDammV2CompoundingState)
-                or token_in not in pool.mints):
+                or not pool.has_mint(token_in)):
             return None
         s = state.state
         a_to_b = token_in == pool.token_a.mint
@@ -1153,7 +1157,7 @@ class MeteoraDammV2QuoteAdapter:
         self, pool: PoolMetadata, state: PoolStateSnapshot, token_in: str,
     ) -> int:
         if (not isinstance(state.state, MeteoraDammV2CompoundingState)
-                or token_in not in pool.mints):
+                or not pool.has_mint(token_in)):
             return 0
         s = state.state
         if s.collect_fee_mode == 2:
@@ -1193,7 +1197,7 @@ class MeteoraDammV2QuoteAdapter:
             raise UnsupportedPoolState("DAMM v2 adapter requires a Meteora dynamic AMM pool")
         if not isinstance(state.state, MeteoraDammV2CompoundingState):
             raise UnsupportedPoolState(f"DAMM v2 quote state is unavailable for {pool.address}")
-        if token_in not in pool.mints:
+        if not pool.has_mint(token_in):
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
 
         s = state.state
@@ -1440,7 +1444,7 @@ class DynamicBondingCurveQuoteAdapter:
             raise UnsupportedPoolState("DBC adapter requires a Meteora bonding-curve pool")
         if not isinstance(state.state, DynamicBondingCurveState):
             raise UnsupportedPoolState(f"DBC quote state is unavailable for {pool.address}")
-        if token_in not in pool.mints:
+        if not pool.has_mint(token_in):
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
 
         curve_state = state.state
@@ -1594,13 +1598,13 @@ class PumpSwapQuoteAdapter:
         *, now: object | None = None,
     ) -> tuple[float, float, float] | None:
         if (pool.kind != PoolKind.CPMM or not isinstance(state.state, ConstantProductState)
-                or token_in not in pool.mints or not _has_zero_transfer_fees(pool)):
+                or not pool.has_mint(token_in) or not _has_zero_transfer_fees(pool)):
             return None
         try:
-            components = self._component_rates(pool)
+            components, total_bps = self._component_rates_and_total(pool)
         except UnsupportedPoolState:
             return None
-        fee_rate = sum(rate for _, rate in components) / BASIS_POINTS
+        fee_rate = total_bps / BASIS_POINTS
         if not 0 <= fee_rate < 1:
             return None
         token_a_in = token_in == pool.token_a.mint
@@ -1619,17 +1623,48 @@ class PumpSwapQuoteAdapter:
 
     @staticmethod
     def _component_rates(pool: PoolMetadata) -> tuple[tuple[str, int], ...]:
-        raw = (pool.metadata or {}).get("fee_components_bps")
+        return PumpSwapQuoteAdapter._component_rates_and_total(pool)[0]
+
+    @staticmethod
+    def _component_rates_and_total(
+        pool: PoolMetadata,
+    ) -> tuple[tuple[tuple[str, int], ...], int]:
+        metadata = pool.metadata or {}
+        raw = metadata.get("fee_components_bps")
         if not isinstance(raw, Mapping):
             raise UnsupportedPoolState(f"pool fee is unknown for PumpSwap pool {pool.address}")
-        components = tuple((str(name), int(rate)) for name, rate in raw.items())
+        cached = metadata.get("_parsed_fee_components_bps")
+        if isinstance(cached, tuple) and len(cached) == 3 and cached[0] is raw:
+            return cached[1], cached[2]
+        components = PumpSwapQuoteAdapter._parse_component_rates(
+            tuple((str(name), str(rate)) for name, rate in raw.items()),
+            pool.address,
+        )
+        total_bps = sum(rate for _, rate in components)
+        # Pool metadata is rebuilt when fee inputs change. Keep the parsed
+        # components and their total alongside that immutable snapshot so each
+        # quote avoids reparsing and resumming the same fee schedule.
+        if isinstance(metadata, dict):
+            metadata["_parsed_fee_components_bps"] = (raw, components, total_bps)
+        return components, total_bps
+
+    @staticmethod
+    @lru_cache(maxsize=100_000)
+    def _parse_component_rates(
+        signature: tuple[tuple[str, str], ...], pool_address: str
+    ) -> tuple[tuple[str, int], ...]:
+        components = tuple((name, int(rate)) for name, rate in signature)
         if not components or any(not 0 <= rate < BASIS_POINTS for _, rate in components):
-            raise UnsupportedPoolState(f"PumpSwap fee components are invalid for {pool.address}")
+            raise UnsupportedPoolState(f"PumpSwap fee components are invalid for {pool_address}")
         return components
 
     @staticmethod
     def _fee_on(amount: int, components: tuple[tuple[str, int], ...]) -> int:
-        return sum(_ceil_div(amount * rate, BASIS_POINTS) for _, rate in components if rate)
+        total = 0
+        for _, rate in components:
+            if rate:
+                total += _ceil_div(amount * rate, BASIS_POINTS)
+        return total
 
     def quote_exact_in(
         self,
@@ -1642,7 +1677,7 @@ class PumpSwapQuoteAdapter:
             raise ValueError("swap input must be positive")
         if not isinstance(state.state, ConstantProductState):
             raise UnsupportedPoolState(f"pool {pool.address} has no exact PumpSwap reserves")
-        if pool.kind != PoolKind.CPMM or token_in not in pool.mints:
+        if pool.kind != PoolKind.CPMM or not pool.has_mint(token_in):
             raise UnsupportedPoolState(f"pool {pool.address} is not a supported PumpSwap pool")
 
         reserves = state.state
@@ -1651,8 +1686,7 @@ class PumpSwapQuoteAdapter:
             raise UnsupportedPoolState(
                 f"PumpSwap effective quote reserve is invalid for {pool.address}"
             )
-        components = self._component_rates(pool)
-        total_bps = sum(rate for _, rate in components)
+        components, total_bps = self._component_rates_and_total(pool)
         if total_bps >= BASIS_POINTS:
             raise UnsupportedPoolState(f"PumpSwap total fee is invalid for {pool.address}")
 
@@ -1751,7 +1785,7 @@ class ConcentratedLiquidityQuoteAdapter:
             raise UnsupportedPoolState(
                 f"pool {pool.address} does not contain concentrated-liquidity ranges"
             )
-        if token_in not in pool.mints:
+        if not pool.has_mint(token_in):
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
         if pool.kind not in {PoolKind.CLMM, PoolKind.WHIRLPOOL}:
             raise ValueError("concentrated adapter requires a CLMM or Whirlpool pool")
@@ -1895,7 +1929,7 @@ class ConcentratedLiquidityQuoteAdapter:
     ) -> int:
         """Return the gross input depth represented by the loaded tick ranges."""
 
-        if not isinstance(state.state, ConcentratedLiquidityState) or token_in not in pool.mints:
+        if not isinstance(state.state, ConcentratedLiquidityState) or not pool.has_mint(token_in):
             return 0
         fee_bps, _ = pool.fee_for_input(1)
         denominator = pool.fee_rate_denominator
@@ -2009,7 +2043,7 @@ class BinLiquidityQuoteAdapter:
             raise UnsupportedPoolState(f"pool {pool.address} has no bin liquidity state")
         if pool.kind != PoolKind.DLMM:
             raise ValueError("bin adapter requires a DLMM pool")
-        if token_in not in pool.mints:
+        if not pool.has_mint(token_in):
             raise ValueError(f"mint {token_in} is not present in pool {pool.address}")
         input_token = pool.token(token_in)
         input_transfer_fee, input_transfer_bps, input_transfer_source = (
@@ -2166,10 +2200,10 @@ class DexPoolRegistry:
         return True
 
     def get(self, address: str) -> PoolMarket:
-        try:
-            return self._pools[address]
-        except KeyError as exc:
-            raise KeyError(f"unknown DEX pool {address}") from exc
+        market = self._pools.get(address)
+        if market is None:
+            raise KeyError(f"unknown DEX pool {address}")
+        return market
 
     def markets(self) -> tuple[PoolMarket, ...]:
         return tuple(self._pools.values())
@@ -2189,12 +2223,45 @@ class SwapRoute:
     start_mint: str
     end_mint: str
     pool_addresses: tuple[str, ...]
+    candidate_pools: tuple[tuple[str, ...], ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.start_mint or not self.end_mint:
             raise ValueError("route start and end mints are required")
         if not self.pool_addresses:
             raise ValueError("a route requires at least one pool")
+        if self.candidate_pools is not None and (
+            len(self.candidate_pools) != len(self.pool_addresses)
+            or any(not candidates for candidates in self.candidate_pools)
+        ):
+            raise ValueError("route candidate pools must provide every route leg")
+
+
+@dataclass(frozen=True)
+class RouteTemplate:
+    """A mint path whose legs retain every available candidate pool."""
+
+    mints: tuple[str, ...]
+    candidate_pools: tuple[tuple[str, ...], ...]
+
+    def __post_init__(self) -> None:
+        if len(self.mints) < 3 or self.mints[0] != self.mints[-1]:
+            raise ValueError("a route template must be a closed cycle of at least two legs")
+        if len(self.candidate_pools) != len(self.mints) - 1 or any(not leg for leg in self.candidate_pools):
+            raise ValueError("each template leg requires candidate pools")
+
+    @property
+    def start_mint(self) -> str:
+        return self.mints[0]
+
+
+def _route_mint_path(registry: DexPoolRegistry, route: SwapRoute) -> tuple[str, ...]:
+    mints = [route.start_mint]
+    current = route.start_mint
+    for address in route.pool_addresses:
+        current = registry.get(address).metadata.other_token(current).mint
+        mints.append(current)
+    return tuple(mints)
 
 
 @dataclass(frozen=True)
@@ -2392,6 +2459,15 @@ def optimize_route(
     evaluated on both sides because a fee step can move the optimum abruptly.
     """
 
+    if route.candidate_pools is not None:
+        template = RouteTemplate(
+            _route_mint_path(evaluator.registry, route), route.candidate_pools
+        )
+        return optimize_route_template(
+            evaluator, template, minimum_input=minimum_input,
+            maximum_input=maximum_input, sample_inputs=sample_inputs,
+            costs=costs, now=now, score=score,
+        )
     if minimum_input <= 0 or maximum_input < minimum_input:
         raise ValueError("invalid route optimization input bounds")
     scorer = score or (lambda quote: float(quote.net_profit))
@@ -2615,23 +2691,98 @@ class RouteEvaluator:
         key = (pool_address, token_in, id(market.state), fee_free_damm)
         if key not in self._marginal_rate_cache:
             if fee_free_damm and isinstance(market.adapter, MeteoraDammV2QuoteAdapter):
-                self._marginal_rate_cache[key] = market.adapter.fee_free_marginal_rate(
+                rate = market.adapter.fee_free_marginal_rate(
                     market.metadata, market.state, token_in
                 )
-                return self._marginal_rate_cache[key]
-            coefficient_fn = getattr(market.adapter, "swap_coefficients", None)
-            coefficients = (
-                coefficient_fn(market.metadata, market.state, token_in, now=now)
-                if callable(coefficient_fn) else None
-            )
-            rate = (
-                coefficients[0] / coefficients[1]
-                if coefficients is not None and coefficients[1] > 0 else None
-            )
+            else:
+                coefficient_fn = getattr(market.adapter, "swap_coefficients", None)
+                coefficients = (
+                    coefficient_fn(market.metadata, market.state, token_in, now=now)
+                    if callable(coefficient_fn) else None
+                )
+                rate = (
+                    coefficients[0] / coefficients[1]
+                    if coefficients is not None and coefficients[1] > 0 else None
+                )
+            if rate is None:
+                rate = self._fee_free_spot_rate(market, token_in)
             self._marginal_rate_cache[key] = (
                 rate if rate is not None and math.isfinite(rate) and rate > 0 else None
             )
         return self._marginal_rate_cache[key]
+
+    @staticmethod
+    def _fee_free_spot_rate(market: PoolMarket, token_in: str) -> float | None:
+        """Return a conservative, fee-free upper bound for supported quote states."""
+        pool = market.metadata
+        state = market.state.state
+        token_a_in = token_in == pool.token_a.mint
+        if not pool.has_mint(token_in):
+            return None
+        if isinstance(state, ConstantProductState):
+            reserve_a = state.reserve_a
+            reserve_b = state.reserve_b
+            if isinstance(market.adapter, PumpSwapQuoteAdapter):
+                reserve_b += state.virtual_quote_reserves
+            reserve_in, reserve_out = (
+                (reserve_a, reserve_b) if token_a_in else (reserve_b, reserve_a)
+            )
+            return reserve_out / reserve_in if reserve_in > 0 else None
+        if isinstance(state, RaydiumCpmmQuoteState):
+            reserve_in, reserve_out = (
+                (state.reserve_a, state.reserve_b)
+                if token_a_in else (state.reserve_b, state.reserve_a)
+            )
+            return reserve_out / reserve_in if reserve_in > 0 else None
+        if isinstance(state, BondingCurveState):
+            if state.complete:
+                return None
+            token_reserve = state.virtual_token_reserves + (
+                state.real_token_reserves if state.add_real_reserve else 0
+            )
+            reserve_in, reserve_out = (
+                (token_reserve, state.virtual_quote_reserves)
+                if token_a_in
+                else (state.virtual_quote_reserves, token_reserve)
+            )
+            return reserve_out / reserve_in if reserve_in > 0 else None
+        if isinstance(state, (ConcentratedLiquidityState, DynamicBondingCurveState)):
+            q64 = 1 << 64
+            sqrt_price = state.sqrt_price_x64 / q64
+            if sqrt_price <= 0:
+                return None
+            price = sqrt_price * sqrt_price
+            return price if token_a_in else 1.0 / price
+        if isinstance(state, MeteoraDammV2CompoundingState):
+            return market.adapter.fee_free_marginal_rate(
+                pool, market.state, token_in
+            )
+        if isinstance(state, BinLiquidityState):
+            bins = state.a_to_b if token_a_in else state.b_to_a
+            first = next(
+                (item for item in bins if item.input_capacity > 0 and item.output_capacity > 0),
+                None,
+            )
+            return (
+                first.price_numerator / first.price_denominator if first is not None else None
+            )
+        if isinstance(state, MeteoraSdkQuoteState):
+            active_price = None
+            for _, index, raw in state.bin_arrays:
+                if index != state.active_id // 70:
+                    continue
+                bin_offset = state.active_id - index * 70
+                start = 56 + bin_offset * 144
+                if start + 32 > len(raw):
+                    return None
+                q64 = int.from_bytes(raw[start + 16 : start + 32], "little")
+                if q64 > 0:
+                    active_price = q64 / (1 << 64)
+                break
+            if active_price is None:
+                return None
+            return active_price if token_a_in else 1.0 / active_price
+        return None
 
     def quote(
         self,
@@ -2641,6 +2792,9 @@ class RouteEvaluator:
         now: object | None = None,
         costs: RouteCostModel | None = None,
     ) -> RouteQuote:
+        if route.candidate_pools is not None:
+            template = RouteTemplate(_route_mint_path(self.registry, route), route.candidate_pools)
+            return self.quote_template(template, amount_in, now=now, costs=costs)
         self.quote_call_count += 1
         if amount_in <= 0:
             raise ValueError("route input must be positive")
@@ -2716,6 +2870,153 @@ class RouteEvaluator:
             route_costs,
         )
 
+    def quote_template(
+        self, template: RouteTemplate, amount_in: int, *, now: object | None = None,
+        costs: RouteCostModel | None = None,
+    ) -> RouteQuote:
+        """Evaluate a template, selecting each leg's best exact quote at this size.
+
+        Greedy composition is valid for a simple mint path with independent pool
+        state. Repeated mint pairs need constrained exhaustive search because a
+        pool selected at an earlier occurrence cannot be reused.
+        """
+        pairs = list(zip(template.mints, template.mints[1:]))
+        def exhaustive() -> RouteQuote:
+            quotes: list[RouteQuote] = []
+            def visit(index: int, amount: int, chosen: tuple[str, ...]) -> None:
+                if index == len(pairs):
+                    route = SwapRoute(template.start_mint, template.start_mint, chosen)
+                    quotes.append(self.quote(route, amount_in, now=now, costs=costs))
+                    return
+                for address in template.candidate_pools[index]:
+                    if address in chosen:
+                        continue
+                    try:
+                        market = self.registry.get(address)
+                        leg = self._quote_leg(market, pairs[index][0], amount, now)
+                    except (KeyError, ValueError):
+                        continue
+                    visit(index + 1, leg.amount_out, chosen + (address,))
+            visit(0, amount_in, ())
+            if not quotes:
+                raise ValueError("no executable pool assignment for route template")
+            return max(quotes, key=lambda q: (q.net_profit, q.amount_out))
+        if len(set(pairs)) != len(pairs):
+            return exhaustive()
+        current_amount = amount_in
+        selected: list[str] = []
+        selected_legs: list[SwapQuote] = []
+        for index, (mint_in, _mint_out) in enumerate(pairs):
+            choices: list[tuple[SwapQuote, str]] = []
+            for address in template.candidate_pools[index]:
+                try:
+                    market = self.registry.get(address)
+                    if address in selected:
+                        continue
+                    quote = self._quote_leg(market, mint_in, current_amount, now)
+                    choices.append((quote, address))
+                except (KeyError, ValueError):
+                    continue
+            if not choices:
+                # A previous locally best output may cross a downstream depth
+                # boundary. Search alternatives before declaring the template dead.
+                return exhaustive()
+            quote, address = max(
+                choices, key=lambda choice: (choice[0].amount_out, choice[1])
+            )
+            selected.append(address)
+            selected_legs.append(quote)
+            current_amount = quote.amount_out
+
+        # The selected quotes already contain the exact leg results needed to
+        # build this route. Re-running quote() here walked every leg and the
+        # quote cache a second time for every template input size.
+        route = SwapRoute(template.start_mint, template.mints[-1], tuple(selected))
+        if selected_legs[-1].token_out != route.end_mint:
+            raise ValueError(
+                f"route ends at {selected_legs[-1].token_out}, expected {route.end_mint}"
+            )
+        slots = [leg.slot for leg in selected_legs if leg.slot > 0]
+        if (
+            self.max_slot_skew is not None
+            and slots
+            and max(slots) - min(slots) > self.max_slot_skew
+        ):
+            raise StalePoolState("route pool states are too far apart in slot height")
+        route_costs = costs or RouteCostModel()
+        self.quote_call_count += 1
+        return RouteQuote(
+            route,
+            amount_in,
+            current_amount,
+            max(0, current_amount - route_costs.total),
+            tuple(selected_legs),
+            route_costs,
+        )
+
+    def _quote_leg(self, market: PoolMarket, token_in: str, amount: int, now: object | None) -> SwapQuote:
+        timestamp = _utc(now if now is not None else pd.Timestamp.now(tz="UTC"))
+        if not market.metadata.active:
+            raise ValueError(f"pool {market.metadata.address} is inactive")
+        age = timestamp - market.state.observed_at
+        if age < pd.Timedelta(0) or age > self.max_state_age:
+            raise StalePoolState(f"pool {market.metadata.address} state is stale")
+        cache_key = (market.metadata.address, token_in, amount, timestamp.value)
+        cached = self._leg_quote_cache.get(cache_key)
+        if cached is not None and cached[0] is market:
+            self.quote_leg_cache_hits += 1
+            self._leg_quote_cache.move_to_end(cache_key)
+            return cached[1]
+        self.quote_leg_cache_misses += 1
+        self.quote_call_count += 1
+        quote_started = perf_counter()
+        if isinstance(market.adapter, (DynamicBondingCurveQuoteAdapter, MeteoraDammV2QuoteAdapter)):
+            quote = market.adapter.quote_exact_in(market.metadata, market.state, token_in, amount, now=timestamp)
+        else:
+            quote = market.adapter.quote_exact_in(market.metadata, market.state, token_in, amount)
+        self.quote_adapter_ms[market.metadata.address] = (
+            self.quote_adapter_ms.get(market.metadata.address, 0.0)
+            + (perf_counter() - quote_started) * 1000.0
+        )
+        self._leg_quote_cache[cache_key] = (market, quote)
+        self._leg_quote_cache.move_to_end(cache_key)
+        if len(self._leg_quote_cache) > ROUTE_LEG_QUOTE_CACHE_MAX_ENTRIES:
+            self._leg_quote_cache.popitem(last=False)
+        return quote
+
+
+def optimize_route_template(
+    evaluator: RouteEvaluator, template: RouteTemplate, *, minimum_input: int,
+    maximum_input: int, sample_inputs: Iterable[int] = (),
+    costs: RouteCostModel = RouteCostModel(), now: object | None = None,
+    score: Callable[[RouteQuote], float] | None = None,
+) -> RouteOptimizationResult:
+    """Optimize a template by selecting its pool assignment independently per size."""
+    if minimum_input <= 0 or maximum_input < minimum_input:
+        raise ValueError("invalid route optimization input bounds")
+    scorer = score or (lambda quote: float(quote.net_profit))
+    samples = tuple(sample_inputs)
+    # Candidate templates multiply quote work by the pool alternatives on each
+    # leg. Use wider logarithmic spacing than concrete routes; wallet sample
+    # sizes and both interval boundaries are still evaluated exactly below.
+    steps = min(32, max(1, math.ceil(math.log(maximum_input / minimum_input) / math.log(1.5)))) if maximum_input > minimum_input else 1
+    values = {minimum_input, maximum_input, *(x for x in samples if minimum_input <= x <= maximum_input)}
+    if maximum_input > minimum_input:
+        ratio = (maximum_input / minimum_input) ** (1.0 / steps)
+        values.update(round(minimum_input * ratio**i) for i in range(steps + 1))
+    quotes: dict[int, RouteQuote] = {}
+    for amount in sorted(values):
+        try:
+            quotes[amount] = evaluator.quote_template(template, amount, now=now, costs=costs)
+        except (KeyError, ValueError):
+            continue
+    if not quotes:
+        return RouteOptimizationResult(None, (), maximum_input, tuple(sorted(values)), "no candidate size could be quoted")
+    best = max(quotes, key=lambda value: (scorer(quotes[value]), value))
+    sample_quotes = tuple(quotes[x] for x in sorted(set(samples)) if x in quotes)
+    return RouteOptimizationResult(quotes[best], sample_quotes, maximum_input, tuple(sorted(quotes)), None,
+                                   tuple(quotes[x] for x in sorted(quotes)), "template-numerical")
+
 
 def find_cycles(
     registry: DexPoolRegistry,
@@ -2750,6 +3051,31 @@ def find_cycles(
 
     visit(start_mint, (), frozenset({start_mint}))
     return tuple(routes)
+
+
+def route_templates(registry: DexPoolRegistry, start_mint: str, *, max_hops: int = 4) -> tuple[RouteTemplate, ...]:
+    """Collapse pool-level cycles sharing the same directed mint sequence."""
+    groups: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    for route in find_cycles(registry, start_mint, max_hops=max_hops):
+        mints = [start_mint]
+        current = start_mint
+        for address in route.pool_addresses:
+            current = registry.get(address).metadata.other_token(current).mint
+            mints.append(current)
+        key = tuple(mints)
+        legs = groups.setdefault(key, [tuple() for _ in route.pool_addresses])
+        for index, address in enumerate(route.pool_addresses):
+            legs[index] = tuple(sorted(set(legs[index]) | {address}))
+    return tuple(RouteTemplate(mints, tuple(legs)) for mints, legs in groups.items())
+
+
+def template_pool_index(templates: Iterable[RouteTemplate]) -> dict[str, tuple[int, ...]]:
+    """Build a reverse pool-to-template index; result positions are deduplicated."""
+    index: dict[str, list[int]] = {}
+    for template_index, template in enumerate(templates):
+        for address in {address for leg in template.candidate_pools for address in leg}:
+            index.setdefault(address, []).append(template_index)
+    return {address: tuple(indices) for address, indices in index.items()}
 
 
 def profitable_routes(

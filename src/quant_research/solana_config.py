@@ -62,6 +62,23 @@ def solana_http_rpc_url() -> str:
     return _HTTP_RPC_URLS[cluster]
 
 
+def solana_transaction_rpc_url() -> str:
+    """Return the HTTP endpoint for transaction preparation and simulation."""
+    cluster = solana_cluster()
+    prefix = f"SOLANA_{cluster.upper().replace('-', '_')}"
+    configured = os.getenv(f"{prefix}_TRANSACTION_RPC_URL")
+    if configured:
+        return configured
+    api_key = os.getenv("SOLANA_HELIUS_API_KEY", "").strip()
+    if api_key:
+        helius_host = (
+            "mainnet.helius-rpc.com" if cluster == "mainnet-beta"
+            else "devnet.helius-rpc.com"
+        )
+        return f"https://{helius_host}/?api-key={api_key}"
+    return solana_http_rpc_url()
+
+
 def solana_priority_fee_rpc_urls() -> tuple[str, ...]:
     """Return HTTP endpoints used only for priority-fee sampling."""
     cluster = solana_cluster()

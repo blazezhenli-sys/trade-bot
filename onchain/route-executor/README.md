@@ -9,6 +9,10 @@ Version 1 supports Raydium AMM v4 `swapBaseIn`, Raydium CP-Swap
 sells, for two to four legs. It checks that each leg uses the same signer and
 that each input account is the preceding leg's output account. Each pool
 instruction retains its quoted minimum output as its slippage guard.
+It also accepts Pump.fun bonding-curve V3 `buy_exact_quote_in_v3` and `sell_v3`
+instructions for token-paired curves. SOL-paired Pump.fun curves are not
+supported by this token-account router because those instructions exchange
+native lamports rather than the user's WSOL token-account balance.
 The transaction builder also idempotently creates PumpSwap's buyback-recipient
 ATA for the pool's quote mint when needed; the wallet pays its rent if that
 account does not already exist.

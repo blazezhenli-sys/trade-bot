@@ -31,6 +31,10 @@ from quant_research.dex import (
     TransferFeeSchedule,
     UnsupportedPoolState,
     find_cycles,
+    route_templates,
+    optimize_route_template,
+    RouteTemplate,
+    template_pool_index,
     maximum_quoteable_input,
     optimize_route,
 )
@@ -280,6 +284,43 @@ def test_cycle_discovery_keeps_parallel_pools_distinct() -> None:
         if first != second
     }
     assert {route.pool_addresses for route in routes} == expected
+
+
+def test_route_templates_collapse_parallel_legs_and_select_per_input() -> None:
+    registry = DexPoolRegistry()
+    registry.upsert(market("a1", USDC, TOKEN, 1_000_000, 1_000_000))
+    registry.upsert(market("a2", USDC, TOKEN, 1_100_000, 1_000_000))
+    registry.upsert(market("b1", TOKEN, USDC, 1_000_000, 1_100_000))
+    registry.upsert(market("b2", TOKEN, USDC, 1_100_000, 1_000_000))
+    templates = route_templates(registry, USDC.mint, max_hops=2)
+    assert templates
+    assert len(templates) < len(find_cycles(registry, USDC.mint, max_hops=2))
+    assert len(template_pool_index(templates)) == 4
+    result = optimize_route_template(
+        RouteEvaluator(registry), templates[0], minimum_input=10, maximum_input=10_000,
+        sample_inputs=(100, 1_000), now=NOW,
+    )
+    assert result.best_quote is not None
+    assert len(result.best_quote.route.pool_addresses) == 2
+    assert len(set(result.best_quote.route.pool_addresses)) == 2
+
+
+def test_repeated_pair_template_never_reuses_pool() -> None:
+    token_a = SolanaToken("repeat-a", 6)
+    token_b = SolanaToken("repeat-b", 6)
+    registry = DexPoolRegistry()
+    for address, left, right in (
+        ("ab-1", token_a, token_b), ("ab-2", token_a, token_b),
+        ("ba-1", token_b, token_a), ("ba-2", token_b, token_a),
+    ):
+        registry.upsert(market(address, left, right, 1_000_000, 1_000_000))
+    template = RouteTemplate(
+        (token_a.mint, token_b.mint, token_a.mint, token_b.mint, token_a.mint),
+        (("ab-1", "ab-2"), ("ba-1", "ba-2"), ("ab-1", "ab-2"), ("ba-1", "ba-2")),
+    )
+    quote = RouteEvaluator(registry).quote_template(template, 100, now=NOW)
+    assert len(quote.route.pool_addresses) == 4
+    assert len(set(quote.route.pool_addresses)) == 4
 
 
 def test_cycle_discovery_supports_four_hops_without_reusing_pool_or_token() -> None:

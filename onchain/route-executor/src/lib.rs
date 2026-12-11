@@ -24,12 +24,16 @@ const RAYDIUM_CPMM_DEVNET: Pubkey =
 const METEORA_DAMM_V2: Pubkey =
     solana_program::pubkey!("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
 const PUMPSWAP: Pubkey = solana_program::pubkey!("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
+const PUMP_FUN: Pubkey = solana_program::pubkey!("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
+const WRAPPED_SOL: Pubkey = solana_program::pubkey!("So11111111111111111111111111111111111111112");
 const SPL_TOKEN: Pubkey = solana_program::pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const TOKEN_2022: Pubkey = solana_program::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 const METEORA_SWAP2_DISCRIMINATOR: [u8; 8] = [0x41, 0x4b, 0x3f, 0x4c, 0xeb, 0x5b, 0x5b, 0x88];
 const RAYDIUM_CPMM_SWAP_BASE_INPUT_DISCRIMINATOR: [u8; 8] = [143, 190, 90, 218, 196, 30, 51, 222];
 const PUMPSWAP_BUY_EXACT_QUOTE_IN_V2_DISCRIMINATOR: [u8; 8] = [194, 171, 28, 70, 104, 77, 91, 47];
 const PUMPSWAP_SELL_V2_DISCRIMINATOR: [u8; 8] = [93, 246, 130, 60, 231, 233, 64, 178];
+const PUMPFUN_BUY_EXACT_QUOTE_IN_V3_DISCRIMINATOR: [u8; 8] = [225, 247, 80, 30, 213, 179, 132, 136];
+const PUMPFUN_SELL_V3_DISCRIMINATOR: [u8; 8] = [28, 146, 222, 119, 38, 196, 105, 213];
 
 #[cfg(not(feature = "no-entrypoint"))]
 entrypoint!(process_instruction);
@@ -41,6 +45,8 @@ enum SwapVariant {
     RaydiumCpmm,
     PumpSwapBuyV2,
     PumpSwapSellV2,
+    PumpFunBuyExactQuoteInV3,
+    PumpFunSellV3,
 }
 
 impl SwapVariant {
@@ -51,6 +57,8 @@ impl SwapVariant {
             2 => Ok(Self::RaydiumCpmm),
             3 => Ok(Self::PumpSwapBuyV2),
             4 => Ok(Self::PumpSwapSellV2),
+            5 => Ok(Self::PumpFunBuyExactQuoteInV3),
+            6 => Ok(Self::PumpFunSellV3),
             _ => Err(ProgramError::InvalidInstructionData),
         }
     }
@@ -63,6 +71,7 @@ impl SwapVariant {
             Self::MeteoraDammV2 => program_id == &METEORA_DAMM_V2,
             Self::RaydiumCpmm => program_id == &RAYDIUM_CPMM || program_id == &RAYDIUM_CPMM_DEVNET,
             Self::PumpSwapBuyV2 | Self::PumpSwapSellV2 => program_id == &PUMPSWAP,
+            Self::PumpFunBuyExactQuoteInV3 | Self::PumpFunSellV3 => program_id == &PUMP_FUN,
         }
     }
 
@@ -75,6 +84,9 @@ impl SwapVariant {
             // PumpSwap V2 has a shared account layout, with base/quote ATAs at 5/6.
             Self::PumpSwapBuyV2 => (6, 5, 1),
             Self::PumpSwapSellV2 => (5, 6, 1),
+            // Pump bonding curve v3 account order: user base ATA, quote ATA, user signer.
+            Self::PumpFunBuyExactQuoteInV3 => (10, 9, 8),
+            Self::PumpFunSellV3 => (9, 10, 8),
         }
     }
 
@@ -84,6 +96,7 @@ impl SwapVariant {
             Self::MeteoraDammV2 => 14,
             Self::RaydiumCpmm => 13,
             Self::PumpSwapBuyV2 | Self::PumpSwapSellV2 => 17,
+            Self::PumpFunBuyExactQuoteInV3 | Self::PumpFunSellV3 => 17,
         }
     }
 
@@ -115,6 +128,18 @@ impl SwapVariant {
             }
             Self::PumpSwapSellV2 => {
                 if data.len() != 24 || data[..8] != PUMPSWAP_SELL_V2_DISCRIMINATOR {
+                    return Err(ProgramError::InvalidInstructionData);
+                }
+                Ok((8, 16))
+            }
+            Self::PumpFunBuyExactQuoteInV3 => {
+                if data.len() != 24 || data[..8] != PUMPFUN_BUY_EXACT_QUOTE_IN_V3_DISCRIMINATOR {
+                    return Err(ProgramError::InvalidInstructionData);
+                }
+                Ok((8, 16))
+            }
+            Self::PumpFunSellV3 => {
+                if data.len() != 24 || data[..8] != PUMPFUN_SELL_V3_DISCRIMINATOR {
                     return Err(ProgramError::InvalidInstructionData);
                 }
                 Ok((8, 16))
@@ -280,6 +305,16 @@ fn process_route(accounts: &[AccountInfo], mut legs: Vec<RouteLeg>) -> ProgramRe
         let input_account = account_at(accounts, input_ref.index)?;
         let output_account = account_at(accounts, output_ref.index)?;
         let authority_account = account_at(accounts, authority_ref.index)?;
+        if matches!(leg.variant, SwapVariant::PumpFunBuyExactQuoteInV3 | SwapVariant::PumpFunSellV3) {
+            // Pump.fun's SOL-paired curve instructions transfer native lamports;
+            // they do not consume/produce the user's WSOL ATA. This token-balance
+            // router only supports Pump.fun curves paired with a token mint.
+            let quote_mint_ref = leg.accounts.get(2).ok_or(ProgramError::InvalidInstructionData)?;
+            let quote_mint = account_at(accounts, quote_mint_ref.index)?;
+            if quote_mint.key == &WRAPPED_SOL {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+        }
 
         if !input_ref.writable
             || !input_account.is_writable

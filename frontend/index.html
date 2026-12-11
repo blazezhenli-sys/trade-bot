@@ -131,6 +131,9 @@
       .wallet-chart-track { height:42px; display:flex; align-items:end; border-bottom:1px solid #34435c; }
       .wallet-chart-bar { width:100%; min-height:3px; border-radius:4px 4px 0 0; background:linear-gradient(90deg,#41c99a,#62e0b3); transition:height .25s ease; }
       .wallet-chart-bar.negative { background:linear-gradient(90deg,#e35f70,#ff8792); }
+      .wallet-balance-chart { display:block; width:100%; height:180px; cursor:grab; touch-action:none; }
+      .wallet-balance-chart.dragging { cursor:grabbing; }
+      .wallet-balance-help { margin-top:5px; color:var(--muted); font-size:10px; }
       .wallet-address { margin-top: 12px; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
       .wallet-stats .dex-stat { padding: 12px; background: #10182a99; }
       .wallet-stats .dex-stat strong { font-size: 18px; }
@@ -425,7 +428,7 @@
             <div class="dex-stat"><strong id="trade-tips-24h">—</strong><small>Tips sent · 24h</small></div>
             <div class="dex-stat"><strong id="trade-burned-tips-24h">—</strong><small>Burned tips · 24h</small></div>
             <div class="dex-stat"><strong id="trade-net-5m">—</strong><small id="trade-net-5m-label">Net profit · chain/estimate · 5m</small></div>
-          </div><div class="wallet-activity-chart"><div class="wallet-chart-head"><strong>Net profit trend</strong><span>Rolling 5 minute windows · SOL</span></div><div id="wallet-profit-chart" class="wallet-chart" role="img" aria-label="Net profit comparison for current and previous five minute periods"></div></div><div class="wallet-activity-chart"><div class="wallet-chart-head"><strong>wSOL balance history</strong><span>Recorded every 5 minutes · last 30 days</span></div><div id="wallet-balance-chart" style="height:90px;display:flex;align-items:end;gap:2px" role="img" aria-label="Recorded wallet wSOL balance history"></div></div><div id="wallet-address" class="wallet-address">Wallet status loading…</div><div id="trade-data-note" class="wallet-address">Checking transaction history…</div></div>
+          </div><div class="wallet-activity-chart"><div class="wallet-chart-head"><strong>Net profit trend</strong><span>Rolling 5 minute windows · SOL</span></div><div id="wallet-profit-chart" class="wallet-chart" role="img" aria-label="Net profit comparison for current and previous five minute periods"></div></div><div class="wallet-activity-chart"><div class="wallet-chart-head"><strong>wSOL balance history</strong><span>Recorded every 5 minutes · last 30 days</span></div><canvas id="wallet-balance-chart" class="wallet-balance-chart" role="img" aria-label="Interactive wSOL balance history time series"></canvas><div class="wallet-balance-help">Drag to pan · scroll to zoom · double-click to reset to 30 days</div></div><div id="wallet-address" class="wallet-address">Wallet status loading…</div><div id="trade-data-note" class="wallet-address">Checking transaction history…</div></div>
         </section>
         <section id="dex-section" class="dex-panel">
           <div class="dex-panel-head"><div class="dex-heading"><div><h3>Solana DEX markets</h3><p>Listener capacity is allocated to complete circular routes in the discovered mint-pool graph. Prices are indicative; balances and volume may be unavailable.</p></div></div></div>
@@ -436,7 +439,7 @@
             <header class="recent-pools-head"><div><h4 id="recent-pools-title">Recent pool updates</h4><p>Live account updates · delta vs previous pool state · initial snapshot excluded</p></div><span id="recent-pools-count" class="recent-pools-count">0 / 100 updates</span></header>
             <div id="recent-pool-feed" class="recent-pool-feed" aria-live="off"><div class="empty">Waiting for live pool updates…</div></div>
           </section>
-          <div class="route-map"><div class="route-map-toolbar"><button id="route-zoom-in" class="toolbar-control small" type="button" aria-label="Zoom in">+</button><button id="route-zoom-out" class="toolbar-control small" type="button" aria-label="Zoom out">−</button><button id="route-reset" class="toolbar-control" type="button">Fit graph</button><span id="route-map-status" class="muted"></span><span class="muted">Drag to move · scroll to zoom · click a mint or pool line for details.</span></div><div class="route-map-toolbar"><span class="toolbar-control">Route base: wSOL</span><label>Edge color <select id="route-edge-color" class="toolbar-control"><option value="monitoring">Monitoring</option><option value="dex">DEX</option><option value="activity">Activity</option><option value="liquidity">Liquidity</option><option value="profitability">Profitability</option><option value="freshness">Freshness</option></select></label><label class="toolbar-control"><input id="route-only-selected" type="checkbox"> Show only selected route</label><label>Sort routes <select id="route-list-sort" class="toolbar-control"><option value="route">Route order</option><option value="quoted">Quoted first</option><option value="profit">Most profitable first</option><option value="hops">Fewest hops first</option></select></label></div><canvas id="route-map-canvas" aria-label="wSOL-rooted cycle eligible pool graph"></canvas><div id="route-cycle-list" class="route-cycle-list"></div><div id="route-list-more" class="muted" style="padding:0 8px 10px"></div><div id="route-mint-details" class="route-mint-details"></div></div>
+          <div class="route-map"><div class="route-map-toolbar"><button id="route-zoom-in" class="toolbar-control small" type="button" aria-label="Zoom in">+</button><button id="route-zoom-out" class="toolbar-control small" type="button" aria-label="Zoom out">−</button><button id="route-reset" class="toolbar-control" type="button">Fit graph</button><span id="route-map-status" class="muted"></span><span class="muted">Drag to move · scroll to zoom · click a mint or pool line for details.</span></div><div class="route-map-toolbar"><span class="toolbar-control">Route base: wSOL</span><label class="toolbar-control"><input id="route-hide-wsol" type="checkbox"> Hide wSOL and connected pools</label><label>Edge color <select id="route-edge-color" class="toolbar-control"><option value="monitoring">Monitoring</option><option value="dex">DEX</option><option value="activity">Activity</option><option value="liquidity">Liquidity</option><option value="profitability">Profitability</option><option value="freshness">Freshness</option></select></label><label class="toolbar-control"><input id="route-only-selected" type="checkbox"> Show only selected route</label><label>Sort routes <select id="route-list-sort" class="toolbar-control"><option value="route">Route order</option><option value="quoted">Quoted first</option><option value="profit">Most profitable first</option><option value="hops">Fewest hops first</option></select></label></div><canvas id="route-map-canvas" aria-label="wSOL-rooted cycle eligible pool graph"></canvas><div id="route-cycle-list" class="route-cycle-list"></div><div id="route-list-more" class="muted" style="padding:0 8px 10px"></div><div id="route-mint-details" class="route-mint-details"></div></div>
           <div id="dex-body" class="dex-groups"><div class="empty">No DEX pool observations yet.</div></div>
           <details id="dex-discrepancies-panel" class="dex-discrepancies" hidden><summary>Cross-market comparisons</summary><div id="dex-discrepancies" class="dex-summary"></div></details>
         </section>
@@ -1016,6 +1019,9 @@
                   }
                   return path;
                 })(),
+            candidate_pools: Array.isArray(cycle[2])
+              ? cycle[2].map(leg => leg.map(poolId => routeGraph.cycle_pool_addresses[poolId]))
+              : undefined,
           }));
           delete routeGraph.cycle_pool_addresses;
           delete routeGraph.cycle_mint_addresses;
@@ -1276,13 +1282,26 @@
           ? `Quote skipped · ${escapeHtml(row.all_in_unavailable_reason || 'marginal checks rejected route')}`
           : `Quote unavailable · ${escapeHtml(row?.all_in_unavailable_reason || 'incomplete quote state')}`;
         const estimateByPools = new Map(estimates.map(row => [(row.pool_addresses || []).join('|'), row]));
+        const mintPathOf = row => {
+          const legs = row.legs || (row.sample_quotes || []).find(sample => sample.legs?.length)?.legs || [];
+          if (!legs.length) return '';
+          return [legs[0].token_in, ...legs.map(leg => leg.token_out)].join('|');
+        };
+        const estimateByMints = new Map(estimates.map(row => [mintPathOf(row), row]).filter(([key]) => key));
         const edgeByPool = new Map((graph.edges || []).map(edge => [edge.pool, edge]));
+        const routeIdentity = mints => {
+          if (!Array.isArray(mints) || mints.length < 2) return '';
+          const path = mints[0] === mints[mints.length - 1] ? mints.slice(0, -1) : mints;
+          if (!path.length) return '';
+          const rotations = sequence => sequence.map((_, index) => [...sequence.slice(index), ...sequence.slice(0, index)].join('|'));
+          return [...rotations(path), ...rotations([...path].reverse())].sort()[0];
+        };
         const cycleIds = new Set((graph.cycles || []).map(cycle => cycle.id));
         const matched = new Set();
         const cycleCards = (graph.cycles || []).map(cycle => {
           const key = cycle.pools.join('|');
-          const estimate = estimateByPools.get(key);
-          if (estimate) matched.add(key);
+          const estimate = estimateByPools.get(key) || estimateByMints.get((cycle.mints || []).join('|'));
+          if (estimate) matched.add(estimate.route_id || key);
           const quoted = Boolean(estimate && (estimate.amount_in_raw !== null && estimate.amount_in_raw !== undefined || (estimate.sample_quotes || []).some(sample => sample.available)));
           const profit = estimate?.all_in_available ? Number(estimate.net_profit_sol) : -Infinity;
           return {id:cycle.id, pools:cycle.pools, mints:cycle.mints, quoted, profit, hops: cycle.pools.length,
@@ -1301,7 +1320,7 @@
               return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...cycle.pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(cycle.id)}"><strong>${escapeHtml(path)} · ${cycle.pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${quote}</small><small>${escapeHtml(priorityFeeDetails(estimate))}</small></button></div>`;
             }};
         });
-        const estimateCards = estimates.filter(row => !matched.has((row.pool_addresses || []).join('|'))).map((row, index) => {
+        const estimateCards = estimates.filter(row => !matched.has(row.route_id || (row.pool_addresses || []).join('|'))).map((row, index) => {
           const pools = row.pool_addresses || [];
           const id = `estimate-${index}-${pools.join('-')}`;
           const mints = [];
@@ -1332,7 +1351,15 @@
               return `<div class="route-card"><button type="button" class="route-cycle-item ${colorClass}${routeMapState.selectedPools && [...pools].sort().join('|') === [...routeMapState.selectedPools].sort().join('|') ? ' active' : ''}" data-cycle="${escapeHtml(id)}"><strong>${escapeHtml(path || String(row.start_mint || '').slice(0, 8))} · ${pools.length} hops</strong><small>Pools: ${escapeHtml(poolList)}</small><small>${quote}</small><small>${escapeHtml(priorityFeeDetails(row))}</small></button></div>`;
             }};
         });
-        let cards = [...cycleCards, ...estimateCards];
+        const uniqueRoutes = new Map();
+        for (const card of [...cycleCards, ...estimateCards]) {
+          const identity = routeIdentity(card.mints) || `pools:${[...card.pools].sort().join('|')}`;
+          const previous = uniqueRoutes.get(identity);
+          if (!previous || Number(card.quoted) > Number(previous.quoted) || (card.quoted === previous.quoted && card.profit > previous.profit)) {
+            uniqueRoutes.set(identity, card);
+          }
+        }
+        let cards = [...uniqueRoutes.values()];
         if (routeMapState.selectedMint) cards = cards.filter(card => card.mints?.includes(routeMapState.selectedMint) || card.pools.some(pool => { const edge = edgeByPool.get(pool); return edge?.source === routeMapState.selectedMint || edge?.target === routeMapState.selectedMint; }));
         else if (routeMapState.selectedPool) cards = cards.filter(card => card.pools.includes(routeMapState.selectedPool));
         cards.sort((a, b) => {
@@ -1414,13 +1441,17 @@
         if(canvas.width!==pixelWidth||canvas.height!==pixelHeight){canvas.width=pixelWidth;canvas.height=pixelHeight;}
         const ctx = canvas.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); const w=rect.width,h=rect.height;
         ctx.clearRect(0,0,w,h); const allNodes=graph.nodes||[], allEdges=graph.edges||[];
-        const nodes=allNodes.filter(node=>!visibleMintSet||visibleMintSet.has(node.mint)), edges=allEdges.filter(edge=>!visiblePoolSet||visiblePoolSet.has(edge.pool));
+        const hideWsol=$('route-hide-wsol')?.checked;
+        const wsol='So11111111111111111111111111111111111111112';
+        const nodes=allNodes.filter(node=>(!hideWsol||node.mint!==wsol)&&(!visibleMintSet||visibleMintSet.has(node.mint))), edges=allEdges.filter(edge=>(!hideWsol||edge.source!==wsol&&edge.target!==wsol)&&(!visiblePoolSet||visiblePoolSet.has(edge.pool)));
         const baseSymbol=mintLabel(graph.base_mint||'So11111111111111111111111111111111111111112');
         const baseLabel=$('route-base-label'); if(baseLabel)baseLabel.textContent=`Route base: ${baseSymbol}`;
         const relevantPoolCount = onlySelected
           ? edges.length
           : Number(graph.cycle_pool_total ?? edges.length);
-        $('route-map-status').textContent = `${relevantPoolCount.toLocaleString()}${onlySelected?' selected route pools':' relevant cycle pools'} · ${(graph.cycles||[]).length.toLocaleString()} routes · ${nodes.length.toLocaleString()} mints · ${baseSymbol} base`;
+        const routeTemplateCount = Number.isFinite(Number(graph.cycle_total))
+          ? Number(graph.cycle_total) : (graph.cycles || []).length;
+        $('route-map-status').textContent = `${relevantPoolCount.toLocaleString()}${onlySelected?' selected route pools':' relevant cycle pools'} · ${routeTemplateCount.toLocaleString()} route templates · ${nodes.length.toLocaleString()} mints · ${baseSymbol} base`;
         if (!allNodes.length) return;
         let pos;
         const topologyKey=routeTopologyKey(allNodes,allEdges,graph.base_mint||'So11111111111111111111111111111111111111112');
@@ -1452,6 +1483,10 @@
           }
         }
         const mints=allNodes.filter(node=>node.mint!==root);
+        const layoutDegree=new Map(allNodes.map(n=>[n.mint,0]));
+        allEdges.forEach(edge=>{layoutDegree.set(edge.source,(layoutDegree.get(edge.source)||0)+1);layoutDegree.set(edge.target,(layoutDegree.get(edge.target)||0)+1);});
+        const hubThreshold=Math.max(8,Math.ceil(allNodes.length*.025));
+        const hubs=new Set(allNodes.filter(n=>n.mint===root||(layoutDegree.get(n.mint)||0)>=hubThreshold).map(n=>n.mint));
         const minRadius=Math.max(46,Math.min(w,h)*.11), maxRadius=Math.max(minRadius+12,Math.min(w,h)*.43);
         // Tune these weights and force strengths independently as layout needs evolve.
         const centralityWeights={core:.25,neighbors:.25,pools:.20,routes:.30};
@@ -1463,52 +1498,33 @@
         const metrics={core:mints.map(n=>core.get(n.mint)||0),neighbors:mints.map(n=>[...(adjacency.get(n.mint)||[])].filter(m=>m!==root).length),pools:mints.map(n=>Math.log1p(poolCounts.get(n.mint)||0)),routes:mints.map(n=>Math.log1p(routeCounts.get(n.mint)||0))};
         const normalized={}; Object.entries(metrics).forEach(([key,values])=>{const lo=Math.min(...values),hi=Math.max(...values);normalized[key]=values.map(v=>(v-lo)/Math.max(1e-9,hi-lo));});
         const radii=new Map(mints.map((node,i)=>{const score=Object.entries(centralityWeights).reduce((s,[k,w])=>s+w*normalized[k][i],0);return [node.mint,maxRadius-(maxRadius-minRadius)*score];}));
-        // A mint can have a direct SOL pool and still belong to a two-hop family
-        // through a one-hop intermediary such as USDC. Group those with all other
-        // mints at shortest distance two; isolated direct spokes share one family.
-        const twoHopMints=mints.map(node=>node.mint).filter(mint=>
-          distance.get(mint)===2 || (distance.get(mint)===1&&[...(adjacency.get(mint)||[])].some(neighbor=>neighbor!==root&&distance.get(neighbor)===1))
-        ).sort();
-        const isolatedSpokes=mints.map(node=>node.mint).filter(mint=>distance.get(mint)===1&&(adjacency.get(mint)?.size||0)===1).sort();
-        const connectedSpokes=mints.map(node=>node.mint).filter(mint=>distance.get(mint)===1&&!twoHopMints.includes(mint)&&!isolatedSpokes.includes(mint)).sort();
-        const fartherMints=mints.map(node=>node.mint).filter(mint=>(distance.get(mint)||0)>2).sort();
-        const communities=[...connectedSpokes.map(mint=>[mint]),isolatedSpokes,twoHopMints,fartherMints].filter(group=>group.length);
-        const communityOf=new Map(); communities.forEach((group,index)=>group.forEach(mint=>communityOf.set(mint,index)));
-        const angularAdj=new Map(mints.map(node=>[node.mint,new Set()]));
-        allEdges.forEach(edge=>{if(edge.source!==root&&edge.target!==root){angularAdj.get(edge.source)?.add(edge.target);angularAdj.get(edge.target)?.add(edge.source);}});
-        const orderedGroups=communities.map(group=>group.slice());
-        // Sector width follows the largest number of same-community nodes competing
-        // for angular space at any radius. This keeps large neighborhoods visually prominent.
-        const communityWeight=orderedGroups.map(group=>Math.max(1,group.length));
-        const totalWeight=communityWeight.reduce((sum,value)=>sum+value,0);let cursor=-Math.PI/2;
+        // Start from a deterministic, uniform angular distribution. The old family
+        // sectors and barycenter sorting compressed nodes into an uneven crescent.
+        const orderedMints=mints.map(node=>node.mint).sort();
         const sectorBoundaries=[];
-        orderedGroups.forEach((group,index)=>{
-          const sweep=2*Math.PI*communityWeight[index]/totalWeight;
-          sectorBoundaries.push(cursor);
-          // Repeated barycenter ordering brings connected nodes close across the whole community.
-          let order=group.slice().sort();
-          for(let pass=0;pass<4;pass++){
-            const angles=new Map(order.map((mint,i)=>[mint,cursor+sweep*(i+.5)/Math.max(1,order.length)]));
-            order.sort((a,b)=>{
-              const bary=m=>{const ns=[...(angularAdj.get(m)||[])].filter(n=>angles.has(n));return ns.length?ns.reduce((sum,n)=>sum+angles.get(n),0)/ns.length:angles.get(m);};
-              return bary(a)-bary(b)||a.localeCompare(b);
-            });
-          }
-          order.forEach((mint,i)=>{const angle=cursor+sweep*(i+.5)/Math.max(1,order.length),radius=radii.get(mint);pos.set(mint,{x:center.x+Math.cos(angle)*radius,y:center.y+Math.sin(angle)*radius,_angle:angle,_sector:(cursor+sweep/2)});});
-          cursor+=sweep;
+        orderedMints.forEach((mint,index)=>{
+          const angle=-Math.PI/2+2*Math.PI*index/Math.max(1,orderedMints.length);
+          const radius=radii.get(mint);
+          pos.set(mint,{x:center.x+Math.cos(angle)*radius,y:center.y+Math.sin(angle)*radius,_angle:angle});
         });
         routeMapState.sectorBoundaries=sectorBoundaries;
-        if(!distance.has(root)){
-          allNodes.forEach((node,index)=>{if(node.mint===root)return;const angle=-Math.PI/2+2*Math.PI*index/Math.max(1,allNodes.length);const radius=radii.get(node.mint)||maxRadius;pos.set(node.mint,{x:center.x+Math.cos(angle)*radius,y:center.y+Math.sin(angle)*radius});});
-        }
-        // Deterministic force relaxation: preferred radii are equilibrium targets, not fixed rings.
-        const layoutLinks=[...new Set(allEdges.map(e=>[e.source,e.target].sort().join('|')))].map(k=>k.split('|')).filter(([a,b])=>a!==root&&b!==root);
-        for(let pass=0;pass<100;pass++){
+        // Keep the radial connectivity target and angular spacing as strong
+        // constraints; nearby-node repulsion only makes small local corrections.
+        for(let pass=0;pass<24;pass++){
           const delta=new Map(mints.map(n=>[n.mint,{x:0,y:0}]));
-          for(const n of mints){const p=pos.get(n.mint),dx=p.x-center.x,dy=p.y-center.y,r=Math.max(1,Math.hypot(dx,dy));const f=(radii.get(n.mint)-r)*forceStrength.radial;delta.get(n.mint).x+=dx/r*f;delta.get(n.mint).y+=dy/r*f;const a=p._angle||0;delta.get(n.mint).x+=(center.x+Math.cos(a)*r-p.x)*forceStrength.angular;delta.get(n.mint).y+=(center.y+Math.sin(a)*r-p.y)*forceStrength.angular;}
-          for(const [a,b] of layoutLinks){const p=pos.get(a),q=pos.get(b);if(!p||!q)continue;const dx=q.x-p.x,dy=q.y-p.y,d=Math.max(1,Math.hypot(dx,dy)),f=(d-50)*forceStrength.edge;delta.get(a).x+=dx/d*f;delta.get(a).y+=dy/d*f;delta.get(b).x-=dx/d*f;delta.get(b).y-=dy/d*f;}
-          for(let i=0;i<mints.length;i++)for(let j=i+1;j<mints.length;j++){const a=mints[i].mint,b=mints[j].mint,p=pos.get(a),q=pos.get(b),dx=q.x-p.x,dy=q.y-p.y,d=Math.max(1,Math.hypot(dx,dy));if(d>=26)continue;const f=Math.min(3,forceStrength.repulsion/(d*d));delta.get(a).x-=dx/d*f;delta.get(a).y-=dy/d*f;delta.get(b).x+=dx/d*f;delta.get(b).y+=dy/d*f;}
-          for(const n of mints){const p=pos.get(n.mint),d=delta.get(n.mint);p.x+=Math.max(-4,Math.min(4,d.x));p.y+=Math.max(-4,Math.min(4,d.y));}
+          for(const n of mints){
+            const p=pos.get(n.mint),dx=p.x-center.x,dy=p.y-center.y,r=Math.max(1,Math.hypot(dx,dy));
+            const radial=(radii.get(n.mint)-r)*.035;
+            delta.get(n.mint).x+=dx/r*radial;delta.get(n.mint).y+=dy/r*radial;
+            const angle=p._angle||0,tx=-Math.sin(angle),ty=Math.cos(angle),tangent=(center.x+Math.cos(angle)*r-p.x)*tx+(center.y+Math.sin(angle)*r-p.y)*ty;
+            delta.get(n.mint).x+=tx*tangent*.22;delta.get(n.mint).y+=ty*tangent*.22;
+          }
+          const cellSize=28,buckets=new Map();
+          for(const node of mints){const p=pos.get(node.mint),cx=Math.floor(p.x/cellSize),cy=Math.floor(p.y/cellSize),key=`${cx},${cy}`;if(!buckets.has(key))buckets.set(key,[]);buckets.get(key).push(node.mint);}
+          for(const node of mints){const a=node.mint,p=pos.get(a),cx=Math.floor(p.x/cellSize),cy=Math.floor(p.y/cellSize);
+            for(let ox=-1;ox<=1;ox++)for(let oy=-1;oy<=1;oy++)for(const b of buckets.get(`${cx+ox},${cy+oy}`)||[]){if(a>=b)continue;const q=pos.get(b),dx=q.x-p.x,dy=q.y-p.y,d=Math.max(1,Math.hypot(dx,dy));if(d>=28)continue;const f=Math.min(2,(28-d)*.12);delta.get(a).x-=dx/d*f;delta.get(a).y-=dy/d*f;delta.get(b).x+=dx/d*f;delta.get(b).y+=dy/d*f;}
+          }
+          for(const n of mints){const p=pos.get(n.mint),d=delta.get(n.mint);p.x+=Math.max(-2,Math.min(2,d.x));p.y+=Math.max(-2,Math.min(2,d.y));}
         }
         routeMapState.layoutTopologyKey=topologyKey;
         routeMapState.layoutNodes=allNodes;
@@ -1552,9 +1568,9 @@
           routeMapState.drawCache = drawCache;
         }
         const rowsByPool = drawCache.rowsByPool;
-        const visibleGeometry = visiblePoolSet
-          ? drawCache.geometry.filter(item => visiblePoolSet.has(item.edge.pool))
-          : drawCache.geometry;
+        const visibleGeometry = drawCache.geometry.filter(item =>
+          (!hideWsol || item.edge.source !== wsol && item.edge.target !== wsol)
+          && (!visiblePoolSet || visiblePoolSet.has(item.edge.pool)));
         const positiveLiquidity = visiblePoolSet
           ? visibleGeometry.map(({edge}) => Number(edge.liquidity_usd) || Number(rowsByPool.get(edge.pool)?.liquidity_usd) || 0)
             .filter(value => value > 0).sort((a,b) => a-b)
@@ -1570,7 +1586,8 @@
         // light-to-deep amber ramp so the transition is visible at mint nodes.
         const routeColors=['#fff0a6','#ffd166','#ffae42','#f07832'];
         const layoutDegree=new Map(allNodes.map(n=>[n.mint,0]));allEdges.forEach(e=>{layoutDegree.set(e.source,(layoutDegree.get(e.source)||0)+1);layoutDegree.set(e.target,(layoutDegree.get(e.target)||0)+1);});
-        const hubs=new Set(allNodes.filter(n=>(layoutDegree.get(n.mint)||0)>=4).map(n=>n.mint));
+        const hubThreshold=Math.max(8,Math.ceil(allNodes.length*.025));
+        const hubs=new Set(allNodes.filter(n=>n.mint===(graph.base_mint||'So11111111111111111111111111111111111111112')||(layoutDegree.get(n.mint)||0)>=hubThreshold).map(n=>n.mint));
         const drawJobs = drawGeometry.map(({edge,start,control,end}) => {
           const row = rowsByPool.get(edge.pool) || {};
           return {edge,start,control,end,row,priority:routeEdgeDrawPriority(edge,colorMode,row,profitablePools)};
@@ -1580,7 +1597,9 @@
           const hovered=routeMapState.hoveredMint&&(edge.source===routeMapState.hoveredMint||edge.target===routeMapState.hoveredMint);
           const routeEmphasis=cycleOrder.has(edge.pool)||routeMapState.hoveredPools?.has(edge.pool);
           const nonHub=!hubs.has(edge.source)&&!hubs.has(edge.target);
-          ctx.globalAlpha=(hovered||routeEmphasis||routeMapState.selectedPool===edge.pool)?0.95:0.15;
+          const hubEdge=hubs.has(edge.source)||hubs.has(edge.target);
+          const zoomReveal=Math.max(0,Math.min(1,(routeMapState.scale-1)/1.5));
+          ctx.globalAlpha=(hovered||routeEmphasis||routeMapState.selectedPool===edge.pool)?0.95:(hubEdge ? .055 + .18 * zoomReveal : .15);
           if(nonHub&&!hovered&&!routeEmphasis)ctx.setLineDash([4/routeMapState.scale,3/routeMapState.scale]);
           ctx.strokeStyle=routeMapState.hoveredPools?.has(edge.pool)?'#ffffff':routeEdgeColor(edge,colorMode,row,profitablePools);
           const liquidity = Number(edge.liquidity_usd) || Number(row.liquidity_usd) || 0;
@@ -1602,7 +1621,8 @@
           ctx.globalAlpha=1;
           ctx.fillStyle=n.mint===routeMapState.selectedMint?'#ffd166':'#eef3ff';
           ctx.beginPath();
-          ctx.arc(p.x,p.y,n.mint===routeMapState.selectedMint?7:4,0,Math.PI*2);
+          const nodeRadius=n.mint===routeMapState.selectedMint?7:Math.max(2.2,4-Math.max(0,1.4-routeMapState.scale)*1.25);
+          ctx.arc(p.x,p.y,nodeRadius,0,Math.PI*2);
           ctx.fill();
           ctx.font=`${11 / routeMapState.scale}px sans-serif`;
           ctx.textAlign='left';
@@ -1619,6 +1639,7 @@
       (()=>{const c=$('route-map-canvas');let drag=null,frame=0,moved=false;const paint=()=>{if(frame)return;frame=requestAnimationFrame(()=>{frame=0;drawRouteMap(routeMapState.graph);});};const zoom=(factor,px=c.clientWidth/2,py=c.clientHeight/2)=>{const s=routeMapState.scale,next=Math.max(.25,Math.min(8,s*factor)),ratio=next/s;routeMapState.x=px-(px-routeMapState.x)*ratio;routeMapState.y=py-(py-routeMapState.y)*ratio;routeMapState.scale=next;paint();};const showMint=mint=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedPool=null;routeMapState.selectedMint=routeMapState.selectedMint===mint?null:mint;const connected=routeMapState.graph.edges.filter(e=>e.source===mint||e.target===mint);const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.mints?.includes(mint));const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(mintLabel(mint))}</strong> · ${connected.length} connected pool${connected.length===1?'':'s'}<div class="muted" style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(mint)}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>(cycle.mints||[]).map(mintLabel).map(escapeHtml).join(' → ')).join(', '):'none'}</div>${connected.slice(0,50).map(e=>`<div>${escapeHtml(e.dex)} · ${escapeHtml(e.pool)} · ${e.quote_ready?'quote-ready':e.live?'subscription acknowledged':e.selected?'selected':'not selected'} · ${cycles.filter(cycle=>cycle.pools.includes(e.pool)).map(cycle=>(cycle.mints||[]).map(mintLabel).map(escapeHtml).join(' → ')).join(', ')||'no route'}</div>`).join('')}${connected.length>50?`<div class="muted">Showing first 50 pools</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};const showPool=pool=>{routeMapState.selectedCycle=null;routeMapState.selectedPools=null;routeMapState.selectedMint=null;routeMapState.selectedPool=routeMapState.selectedPool===pool?null:pool;pool=routeMapState.selectedPool||pool;const edge=routeMapState.graph.edges.find(item=>item.pool===pool);if(!edge)return;routeMapState.selectedPool=pool;routeMapState.selectedMint=null;const row=routeMapState.marketRows.find(item=>item.pool_address===pool)||{};const cycles=(routeMapState.graph.cycles||[]).filter(cycle=>cycle.pools.includes(pool));const reasons=[edge.quote_blocker,edge.quote_ready?null:row.quote_unavailable_reason].filter(Boolean);const uniqueReasons=[...new Set(reasons)];const relatedRoutes=routeMapState.estimates.filter(route=>(route.pool_addresses||[]).includes(pool));const availableRouteCount=relatedRoutes.filter(route=>route.all_in_available).length;const routeReasons=[...new Set(relatedRoutes.filter(route=>!route.all_in_available).map(route=>route.all_in_unavailable_reason).filter(Boolean))];const status=edge.quote_ready?'quote-ready':edge.live?'subscription acknowledged':edge.selected?'selected for monitoring':'not selected';const box=$('route-mint-details');box.classList.add('open');box.innerHTML=`<strong>${escapeHtml(edge.dex||row.dex_id||'Pool')}</strong> · ${escapeHtml(status)}<div style="overflow-wrap:anywhere;margin:4px 0 8px">${escapeHtml(pool)}</div><div>${escapeHtml(mintLabel(edge.source))} ↔ ${escapeHtml(mintLabel(edge.target))}</div><div><strong>Fee:</strong> ${(edge.pool_fee_bps??row.pool_fee_bps)==null?'unknown':`${Number(edge.pool_fee_bps??row.pool_fee_bps).toFixed(2)} bps${(edge.pool_fee_source||row.pool_fee_source)?' · '+escapeHtml(edge.pool_fee_source||row.pool_fee_source):''}`}</div><div><strong>Routes:</strong> ${cycles.length?cycles.map(cycle=>(cycle.mints||[]).map(mintLabel).map(escapeHtml).join(' → ')).join(', '):'none'}</div><div><strong>Direct pool quote:</strong> ${uniqueReasons.length?uniqueReasons.map(escapeHtml).join(' · '):edge.quote_ready?'checks passed':edge.selected?(edge.live?'waiting for account snapshot or other quote inputs':'waiting for subscription acknowledgement'):'not selected for monitoring'}</div><div><strong>Available route estimates:</strong> ${availableRouteCount}</div>${routeReasons.length?`<div><strong>Route estimate blockers:</strong> ${routeReasons.map(escapeHtml).join(' · ')}</div>`:''}`;renderRouteCycles(routeMapState.graph,routeMapState.estimates);paint();};c.addEventListener('wheel',e=>{e.preventDefault();const r=c.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top);},{passive:false});c.addEventListener('pointerdown',e=>{if(e.button!==0)return;drag={x:e.clientX-routeMapState.x,y:e.clientY-routeMapState.y,startX:e.clientX,startY:e.clientY};moved=false;c.classList.add('dragging');c.setPointerCapture(e.pointerId);});c.addEventListener('pointermove',e=>{if(!drag)return;if(Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)moved=true;routeMapState.x=e.clientX-drag.x;routeMapState.y=e.clientY-drag.y;paint();});c.addEventListener('pointerup',e=>{if(drag&&!moved){const r=c.getBoundingClientRect(),x=(e.clientX-r.left-routeMapState.x)/routeMapState.scale,y=(e.clientY-r.top-routeMapState.y)/routeMapState.scale;let nearestMint=null,mintDistance=10/routeMapState.scale;routeMapState.positions.forEach((p,mint)=>{const d=Math.hypot(p.x-x,p.y-y);if(d<mintDistance){nearestMint=mint;mintDistance=d;}});if(nearestMint)showMint(nearestMint);else{const pointDistance=(p,a,b)=>{const dx=b.x-a.x,dy=b.y-a.y,length=dx*dx+dy*dy;if(!length)return Math.hypot(p.x-a.x,p.y-a.y);const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/length));return Math.hypot(p.x-(a.x+t*dx),p.y-(a.y+t*dy));};let nearestPool=null,distance=6/routeMapState.scale;routeMapState.edgeSegments.forEach(segment=>{let d;if(segment.control){let previous=segment.start;d=Infinity;for(let step=1;step<=16;step++){const t=step/16,u=1-t,current={x:u*u*segment.start.x+2*u*t*segment.control.x+t*t*segment.end.x,y:u*u*segment.start.y+2*u*t*segment.control.y+t*t*segment.end.y};d=Math.min(d,pointDistance({x,y},previous,current));previous=current;}}else d=pointDistance({x,y},segment.start,segment.end);if(d<distance){nearestPool=segment.pool;distance=d;}});if(nearestPool)showPool(nearestPool);}}drag=null;moved=false;c.classList.remove('dragging');});c.addEventListener('pointercancel',()=>{drag=null;moved=false;c.classList.remove('dragging');});$('route-zoom-in').onclick=()=>zoom(1.25);$('route-zoom-out').onclick=()=>zoom(.8);$('route-reset').onclick=()=>{routeMapState.scale=1;const rect=c.getBoundingClientRect(),root=routeMapState.graph.base_mint||'So11111111111111111111111111111111111111112',position=routeMapState.positions.get(root);routeMapState.x=position?rect.width/2-position.x:0;routeMapState.y=position?rect.height/2-position.y:0;paint();};window.addEventListener('resize',paint);})();
       $('route-only-selected').addEventListener('change',()=>drawRouteMap(routeMapState.graph));
       $('route-edge-color').addEventListener('change',()=>drawRouteMap(routeMapState.graph));
+      $('route-hide-wsol').addEventListener('change',()=>{ routeMapState.drawCache=null; drawRouteMap(routeMapState.graph); });
       $('route-list-sort').addEventListener('change',()=>{
         routeMapState.graph.routeSortMode = $('route-list-sort').value;
         routeListLimit = 100;
@@ -2089,6 +2110,32 @@
 
       let walletBalanceHistoryLastLoadedAt = 0;
       let walletBalanceSnapshots = [];
+      let walletBalanceRange = null;
+      function drawWalletBalanceHistory() {
+        const canvas = $('wallet-balance-chart');
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.max(1, Math.round(rect.width * dpr));
+        canvas.height = Math.max(1, Math.round(rect.height * dpr));
+        const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+        const w = rect.width, h = rect.height, pad = {l:58, r:12, t:12, b:28};
+        ctx.clearRect(0, 0, w, h);
+        if (!walletBalanceSnapshots.length) return;
+        const points = walletBalanceSnapshots.map(row => ({t:Date.parse(row.at), v:Number(row.balance_wsol), row})).filter(p => Number.isFinite(p.t) && Number.isFinite(p.v));
+        if (!points.length) return;
+        if (!walletBalanceRange) walletBalanceRange = [Date.now() - 30 * 86400_000, Date.now()];
+        const [t0,t1] = walletBalanceRange, visible = points.filter(p => p.t >= t0 && p.t <= t1);
+        const vals = visible.length ? visible.map(p => p.v) : points.map(p => p.v);
+        let ymin = Math.min(...vals), ymax = Math.max(...vals); if (ymax === ymin) { ymin -= 0.01; ymax += 0.01; }
+        const x = t => pad.l + (t-t0)/(t1-t0)*(w-pad.l-pad.r), y = v => pad.t+(ymax-v)/(ymax-ymin)*(h-pad.t-pad.b);
+        ctx.font = '10px system-ui'; ctx.fillStyle = '#9aa9bd'; ctx.strokeStyle = '#29384e'; ctx.lineWidth = 1;
+        for (let i=0;i<=4;i++) { const yy=pad.t+i*(h-pad.t-pad.b)/4, value=ymax-i*(ymax-ymin)/4; ctx.beginPath();ctx.moveTo(pad.l,yy);ctx.lineTo(w-pad.r,yy);ctx.stroke();ctx.textAlign='right';ctx.fillText(value.toFixed(4),pad.l-7,yy+3); }
+        const span=t1-t0, tick=span>14*864e5?7*864e5:span>3*864e5?864e5:span>6*3600e3?3600e3:15*60e3;
+        const first=Math.ceil(t0/tick)*tick;
+        ctx.textAlign='center'; for(let t=first;t<t1;t+=tick){const xx=x(t);ctx.beginPath();ctx.moveTo(xx,pad.t);ctx.lineTo(xx,h-pad.b);ctx.stroke();ctx.fillText(new Date(t).toLocaleDateString(undefined,{month:'short',day:'numeric'})+(tick<864e5?' '+new Date(t).toLocaleTimeString(undefined,{hour:'numeric'}):''),xx,h-8);}
+        if (visible.length) { ctx.strokeStyle='#59cfa7';ctx.lineWidth=1.5;ctx.beginPath();visible.forEach((p,i)=>{const xx=x(p.t),yy=y(p.v);if(i===0)ctx.moveTo(xx,yy);else ctx.lineTo(xx,yy)});ctx.stroke(); }
+        canvas._plot={points,x,y,pad,w,h};
+      }
       async function loadWalletBalanceHistory() {
         const chart = $('wallet-balance-chart');
         if (!chart) return;
@@ -2096,22 +2143,24 @@
           const response = await fetch(apiUrl('/api/dex/wallet/history?days=30'));
           if (!response.ok) throw new Error(`History request failed (${response.status})`);
           const {snapshots = []} = await response.json();
-          walletBalanceSnapshots = snapshots;
-          walletBalanceHistoryLastLoadedAt = Date.now();
-          if (!snapshots.length) {
-            chart.innerHTML = '<span class="muted" style="font-size:11px;align-self:center">Collecting balance history · first sample recorded</span>';
-            return;
-          }
-          const values = snapshots.map(row => Number(row.balance_wsol));
-          const low = Math.min(...values), high = Math.max(...values), span = Math.max(high - low, 1e-9);
-          chart.innerHTML = snapshots.map((row, index) => {
-            const height = Math.max(5, 12 + (values[index] - low) / span * 88);
-            return `<i title="${new Date(row.at).toLocaleString()}: ${values[index].toFixed(6)} wSOL" style="height:${height}%;flex:1;min-width:2px;border-radius:2px 2px 0 0;background:#59cfa7;opacity:.82"></i>`;
-          }).join('');
+          walletBalanceSnapshots = snapshots; walletBalanceHistoryLastLoadedAt = Date.now();
+          if (!walletBalanceRange) walletBalanceRange = [Date.now()-30*86400_000,Date.now()];
+          drawWalletBalanceHistory();
         } catch (error) {
-          chart.innerHTML = `<span class="muted" style="font-size:11px">Balance history unavailable: ${escapeHtml(error.message)}</span>`;
+          const ctx=chart.getContext('2d');ctx.clearRect(0,0,chart.width,chart.height);
+          chart.insertAdjacentHTML('afterend', `<div class="wallet-balance-help">Balance history unavailable: ${escapeHtml(error.message)}</div>`);
         }
       }
+      (() => {
+        const canvas=$('wallet-balance-chart'); if(!canvas)return;
+        let drag=null;
+        canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,range:[...(walletBalanceRange||[Date.now()-30*86400_000,Date.now()])]};canvas.setPointerCapture(e.pointerId);canvas.classList.add('dragging')});
+        canvas.addEventListener('pointermove',e=>{if(drag){const duration=drag.range[1]-drag.range[0],dx=(e.clientX-drag.x)/canvas.clientWidth*duration;walletBalanceRange=[drag.range[0]-dx,drag.range[1]-dx];drawWalletBalanceHistory();return}const p=canvas._plot;if(!p)return;const px=e.offsetX;const closest=p.points.reduce((a,b)=>Math.abs(p.x(a.t)-px)<Math.abs(p.x(b.t)-px)?a:b);canvas.title=`${new Date(closest.t).toLocaleString()}: ${closest.v.toFixed(9)} wSOL`});
+        canvas.addEventListener('pointerup',()=>{drag=null;canvas.classList.remove('dragging')});
+        canvas.addEventListener('wheel',e=>{e.preventDefault();const [a,b]=walletBalanceRange||[Date.now()-30*86400_000,Date.now()],factor=e.deltaY>0?1.2:0.83,anchor=a+(e.offsetX/canvas.clientWidth)*(b-a),na=Math.max(5*60e3,(b-a)*factor);walletBalanceRange=[anchor-(anchor-a)*factor,anchor+(b-anchor)*factor];drawWalletBalanceHistory()},{passive:false});
+        canvas.addEventListener('dblclick',()=>{walletBalanceRange=[Date.now()-30*86400_000,Date.now()];drawWalletBalanceHistory()});
+        window.addEventListener('resize',drawWalletBalanceHistory);
+      })();
 
       async function refreshWalletBalance() {
         if (refreshWalletBalance.running) return;

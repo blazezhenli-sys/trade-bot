@@ -7,6 +7,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import math
 import os
+import tempfile
 from threading import BoundedSemaphore
 import time
 from datetime import datetime, timezone
@@ -18,11 +19,23 @@ from .dex_market_data import (
     SolanaProgramPoolDiscovery,
     DexMarketDataError,
     WRAPPED_SOL_MINT,
+    LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES,
+    LISTENER_ROUTE_GRAPH_STEP_CAP,
+    build_listener_route_plan,
+    listener_route_plan_fingerprint,
 )
 from .solana_config import solana_catalog_path, solana_priority_fee_rpc_urls
 
 
 MAX_CONCURRENT_FETCHES = 10
+
+
+def _default_route_hops() -> int:
+    try:
+        value = int(os.getenv("SOLANA_ROUTE_MAX_HOPS", "4"))
+    except ValueError:
+        value = 4
+    return max(2, min(4, value))
 
 
 def main() -> None:
@@ -38,7 +51,10 @@ def main() -> None:
         default="default",
         help="init includes configured Alchemy; default uses the two public RPC APIs",
     )
-    parser.add_argument("--max-hops", type=int, default=4)
+    parser.add_argument(
+        "--max-hops", type=int, default=_default_route_hops(),
+        help="maximum route hops (defaults to SOLANA_ROUTE_MAX_HOPS, or 4)",
+    )
     parser.add_argument(
         "--missing-only", action="store_true",
         help="refresh only route sets with no entry in the cache",
@@ -55,6 +71,7 @@ def main() -> None:
     if args.write_every < 1:
         parser.error("--write-every must be at least 1")
     cache_path = solana_catalog_path().with_suffix(".priority-fees.json")
+    print(f"Loading Solana pool catalog and fee cache: {cache_path}", flush=True)
     try:
         payload = json.loads(cache_path.read_text())
     except (OSError, ValueError):
@@ -62,21 +79,101 @@ def main() -> None:
     rows = payload.get("entries", []) if isinstance(payload, dict) else payload
     saved_index = payload.get("current_index", 0) if isinstance(payload, dict) else 0
 
-    catalog = SolanaDexCatalog()
-    monitor = SolanaDexMarketMonitor(
-        catalog=catalog,
-        route_base_mints={WRAPPED_SOL_MINT},
-        route_calculations_enabled=True,
-        rpc_discovery_enabled=False,
-    )
-    monitor.route_graph_max_depth = max(2, min(4, args.max_hops))
+    max_hops = max(2, min(4, args.max_hops))
+    graph_path = solana_catalog_path().parent / "pool_graph.json"
+    graph_payload = None
+    print(f"Checking for simulator route templates before route building: {graph_path}", flush=True)
     try:
-        _eligible_markets, route_candidates = monitor._listener_graph_plan(force=True)
-        account_sets = sorted({tuple(sorted(set(route))) for route in route_candidates})
-    finally:
-        catalog.close()
-        if monitor._network_fee_executor is not None:
-            monitor._network_fee_executor.shutdown(wait=False, cancel_futures=True)
+        candidate = json.loads(graph_path.read_text())
+        rules = candidate.get("graph_rules", {}) if isinstance(candidate, dict) else {}
+        catalog_probe = SolanaDexCatalog()
+        try:
+            catalog_markets, _observations, _checkpoints = catalog_probe.load()
+        finally:
+            catalog_probe.close()
+        if (
+            isinstance(candidate, dict)
+            and isinstance(candidate.get("templates"), list)
+            and rules.get("base_mints") == [WRAPPED_SOL_MINT]
+            and candidate.get("catalog_fingerprint")
+            == listener_route_plan_fingerprint(catalog_markets)
+            and bool(rules.get("include_novel_four_hop_templates"))
+            == LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES
+            and int(rules.get("search_step_cap", 0)) == LISTENER_ROUTE_GRAPH_STEP_CAP
+            and 2 <= int(rules.get("max_hops", 0)) <= max_hops
+            and set(candidate.get("eligible_pool_addresses", ()))
+            == {
+                str(pool)
+                for route in candidate["templates"]
+                for leg in route
+                for pool in leg
+            }
+        ):
+            graph_payload = candidate
+            print(
+                f"Will read route templates from {graph_path} "
+                f"({len(candidate['templates']):,} templates, "
+                f"up to {int(rules['max_hops'])} hops; requested up to {max_hops})",
+                flush=True,
+            )
+        else:
+            print(
+                "Will not read simulator templates: templates are missing, the root "
+                "does not match, or the file's hop limit is invalid / exceeds the "
+                "requested limit; catalog search will be used",
+                flush=True,
+            )
+    except (OSError, ValueError, TypeError):
+        print("Will not read simulator templates: file is unavailable or invalid; catalog search will be used", flush=True)
+
+    print("Building wSOL route pool sets…", flush=True)
+    if graph_payload is not None:
+        route_candidates = tuple(
+            tuple(tuple(str(pool) for pool in leg) for leg in route)
+            for route in graph_payload["templates"]
+            if isinstance(route, list) and route
+        )
+        eligible_pool_count = sum(
+            bool(edge.get("eligible")) for edge in graph_payload.get("edges", [])
+            if isinstance(edge, dict)
+        )
+        source = f"{graph_path} simulator output"
+    else:
+        catalog = SolanaDexCatalog()
+        monitor = SolanaDexMarketMonitor(
+            catalog=catalog,
+            route_base_mints={WRAPPED_SOL_MINT},
+            route_calculations_enabled=True,
+            rpc_discovery_enabled=False,
+        )
+        monitor.route_graph_max_depth = max_hops
+        try:
+            markets = monitor._market_values_snapshot()
+            eligible_markets, route_candidates = build_listener_route_plan(
+                markets,
+                base_mints={WRAPPED_SOL_MINT},
+                max_hops=monitor.route_graph_max_depth,
+                include_novel_four_hop=LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES,
+                search_step_cap=LISTENER_ROUTE_GRAPH_STEP_CAP,
+            )
+            eligible_pool_count = len(eligible_markets)
+            source = "catalog graph search (no matching simulator templates found)"
+        finally:
+            catalog.close()
+            if monitor._network_fee_executor is not None:
+                monitor._network_fee_executor.shutdown(wait=False, cancel_futures=True)
+    # Route evaluation uses the first pool in each leg as its representative
+    # route and keys priority-fee samples by that exact pool tuple.
+    account_sets = sorted({
+        tuple(sorted({leg[0] for leg in route if leg}))
+        for route in route_candidates
+        if route and all(route)
+    })
+    print(
+        f"Route planning complete from {source}: {eligible_pool_count} eligible pools, "
+        f"{len(account_sets)} distinct representative pool sets",
+        flush=True,
+    )
     if not account_sets:
         parser.error("the catalog has no wSOL route pool sets to warm")
 
@@ -117,6 +214,13 @@ def main() -> None:
     all_account_sets = account_sets
     if args.missing_only:
         account_sets = [accounts for accounts in account_sets if accounts not in refreshed]
+        print(
+            f"Missing-only comparison: {len(all_account_sets):,} route sets, "
+            f"{len(refreshed):,} cached account sets, {len(account_sets):,} missing",
+            flush=True,
+        )
+        if account_sets:
+            print(f"First missing key: {list(account_sets[0])}", flush=True)
         if not account_sets:
             print(f"No missing route sets; cache: {cache_path}", flush=True)
             return
@@ -190,7 +294,23 @@ def main() -> None:
             return fetch(index, accounts)
 
     def save_cache() -> None:
-        temporary = cache_path.with_suffix(cache_path.suffix + ".tmp")
+        # Multiple warmers can run at once (for example, a continuous init
+        # crawl alongside a missing-only pass). Merge the latest disk snapshot
+        # before writing so a process with an older in-memory index cannot
+        # erase entries another process has just added.
+        try:
+            disk_payload = json.loads(cache_path.read_text())
+            disk_rows = disk_payload.get("entries", []) if isinstance(disk_payload, dict) else disk_payload
+            for row in disk_rows if isinstance(disk_rows, list) else []:
+                try:
+                    accounts = tuple(sorted(set(str(value) for value in row["accounts"])))
+                    if accounts and accounts not in refreshed:
+                        refreshed[accounts] = row
+                except (KeyError, TypeError):
+                    continue
+        except (OSError, ValueError):
+            pass
+        temporary = cache_path.with_suffix(cache_path.suffix + f".{os.getpid()}.tmp")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps({
             "current_index": (

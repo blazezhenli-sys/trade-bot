@@ -23,6 +23,9 @@ from dotenv import load_dotenv
 
 from .dex_market_data import (
     ONCHAIN_POOL_FEE_SOURCES,
+    LISTENER_MAX_ROUTE_HOPS,
+    LISTENER_ROUTE_GRAPH_STEP_CAP,
+    LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES,
     SOLANA_DEX_PROGRAMS,
     SOLANA_DEX_OWNER_TO_ID,
     DexMarketSnapshot,
@@ -33,6 +36,8 @@ from .dex_market_data import (
     OnchainPoolDiscovery,
     _decode_onchain_pool,
     _prune_discovery_graph,
+    build_listener_route_plan,
+    listener_route_plan_fingerprint,
     _spl_mint_rejection,
     SPL_TOKEN_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID,
@@ -44,6 +49,18 @@ from .solana_config import solana_cluster
 from .solana_dex import PUMP_PROGRAM_ID, _base58_decode, find_program_address
 
 logger = logging.getLogger(__name__)
+
+
+def _route_max_hops_from_env() -> int:
+    raw = os.getenv("SOLANA_ROUTE_MAX_HOPS", str(LISTENER_MAX_ROUTE_HOPS))
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Invalid SOLANA_ROUTE_MAX_HOPS=%r; using %d", raw, LISTENER_MAX_ROUTE_HOPS)
+        return LISTENER_MAX_ROUTE_HOPS
+    if not 2 <= value <= LISTENER_MAX_ROUTE_HOPS:
+        logger.warning("SOLANA_ROUTE_MAX_HOPS must be between 2 and %d; clamping %d", LISTENER_MAX_ROUTE_HOPS, value)
+    return max(2, min(LISTENER_MAX_ROUTE_HOPS, value))
 
 load_dotenv()
 
@@ -398,6 +415,12 @@ class SolanaPoolFinder:
         ] = {}
         self._accepted = 0
         self._graph_runs = 0
+        self.route_max_hops = _route_max_hops_from_env()
+        self.configured_route_max_hops = self.route_max_hops
+        if LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES:
+            # Retain pools that only participate in a four-hop wSOL cycle so
+            # the listener can optionally build the corresponding templates.
+            self.route_max_hops = max(4, self.route_max_hops)
         self._graph_last_ms = 0.0
         self._seen_pools: set[str] = set()
         self._lock = Lock()
@@ -1099,7 +1122,9 @@ class SolanaPoolFinder:
         started = time.perf_counter()
         with self._lock:
             candidates = dict(self._candidates)
-            retained = _prune_discovery_graph(candidates.values())
+            retained = _prune_discovery_graph(
+                candidates.values(), max_cycle_hops=self.route_max_hops
+            )
             # Discovery is additive: graph pruning may reject this run's new
             # candidates, but must never retract an already catalogued pool.
             dropped = (set(candidates) - retained) - self.known_pools
@@ -1117,11 +1142,43 @@ class SolanaPoolFinder:
             self._accepted += len(newly_accepted)
         self._graph_last_ms = (time.perf_counter() - started) * 1000.0
         self._graph_runs += 1
+        with self._lock:
+            catalog_markets = tuple(self._markets.values())
+        eligible_markets, routes = build_listener_route_plan(
+            catalog_markets,
+            base_mints={WRAPPED_SOL_MINT},
+            max_hops=self.configured_route_max_hops,
+            include_novel_four_hop=LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES,
+            search_step_cap=LISTENER_ROUTE_GRAPH_STEP_CAP,
+        )
+        graph_path = self.catalog.path.parent / "pool_graph.json"
+        graph_path.parent.mkdir(parents=True, exist_ok=True)
+        graph_payload = {
+            "catalog_fingerprint": listener_route_plan_fingerprint(catalog_markets),
+            "eligible_pool_addresses": [m.pool_address for m in eligible_markets],
+            "templates": [[list(leg) for leg in route] for route in routes],
+            "graph_rules": {
+                "base_mints": [WRAPPED_SOL_MINT],
+                "max_hops": self.configured_route_max_hops,
+                "include_novel_four_hop_templates": LISTENER_INCLUDE_NOVEL_FOUR_HOP_TEMPLATES,
+                "search_step_cap": LISTENER_ROUTE_GRAPH_STEP_CAP,
+                "allow_repeated_mints": True,
+                "allow_pool_reuse": False,
+                "route_representation": "directed_mint_templates",
+            },
+        }
+        temporary_path = graph_path.with_suffix(graph_path.suffix + ".tmp")
+        temporary_path.write_text(json.dumps(graph_payload, separators=(",", ":")) + "\n")
+        temporary_path.replace(graph_path)
+        logger.info("Wrote listener route plan: pools=%d templates=%d path=%s",
+                    len(eligible_markets), len(routes), graph_path)
         if log_by_dex:
             logger.info(
-                "Pool graph filtering complete: candidates=%d cycle_eligible=%d removed=%d",
+                "Pool graph filtering complete: candidates=%d cycle_eligible=%d mint_templates=%d candidate_pool_slots=%d removed=%d",
                 len(candidates),
                 len(retained),
+                len(routes),
+                sum(len(leg) for template in routes for leg in template),
                 len(dropped),
             )
             for dex_id in sorted({market.dex_id for market in candidates.values()}):

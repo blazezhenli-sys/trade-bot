@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing
+import os
 import sqlite3
 import sys
 import time
@@ -15,8 +16,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from quant_research.dex_market_data import (  # noqa: E402
     DexMarketSnapshot, WRAPPED_SOL_MINT, _catalog_cycle_pool_addresses,
-    _catalog_cycle_pools_for_mints,
+    _catalog_cycle_pools_for_mints, _catalog_route_candidates,
+    LISTENER_ROUTE_GRAPH_STEP_CAP,
 )
+
+
+def _default_route_hops() -> int:
+    try:
+        value = int(os.getenv("SOLANA_ROUTE_MAX_HOPS", "4"))
+    except ValueError:
+        return 4
+    return max(2, min(4, value))
 
 
 def graph_diagnostics(markets, base_mint):
@@ -110,7 +120,7 @@ def _init_cycle_worker(candidates):
 
 
 def _find_root_cycles(task):
-    root, max_hops, step_cap, allow_pool_reuse, min_hops = task
+    root, max_hops, step_cap, min_hops = task
     eligible = set()
     adjacency = _WORKER_ADJACENCY
     for depth in range(min_hops, max_hops + 1):
@@ -122,9 +132,7 @@ def _find_root_cycles(task):
             for neighbor, edge in adjacency.get(node, ()):
                 if truncated:
                     return
-                if allow_pool_reuse and path and path[-1] == edge:
-                    continue
-                if not allow_pool_reuse and edge in path:
+                if edge in path:
                     continue
                 if expansions >= step_cap:
                     truncated = True
@@ -150,15 +158,14 @@ def main() -> int:
                         help="analyze cycles rooted at every mint, irrespective of starting mint")
     parser.add_argument("--graph-analysis", action="store_true",
                         help="report linear-time connectivity, bridge, cycle, and BFS diagnostics; skip route enumeration")
-    parser.add_argument("--max-hops", type=int, default=4)
+    parser.add_argument("--max-hops", type=int, default=_default_route_hops(),
+                        help="maximum cycle hops (defaults to SOLANA_ROUTE_MAX_HOPS or 4)")
     parser.add_argument("--exclude-2-hop", action="store_true",
                         help="skip two-pool cycles; begin searching at three hops")
-    parser.add_argument("--step-cap", type=int, default=115_000,
-                        help="maximum path expansions per root mint and hop length (default: 115000)")
+    parser.add_argument("--step-cap", type=int, default=LISTENER_ROUTE_GRAPH_STEP_CAP,
+                        help="maximum path expansions per root mint and hop length (runtime default)")
     parser.add_argument("--workers", type=int, default=1,
                         help="parallel root searches (default: 1; serial)")
-    parser.add_argument("--allow-pool-reuse", action="store_true",
-                        help="allow non-consecutive pool reuse; immediate reversal over one pool is excluded")
     args = parser.parse_args()
     if args.any_root and args.base_mint:
         parser.error("--any-root cannot be combined with --base-mint")
@@ -208,17 +215,14 @@ def main() -> int:
     if args.workers == 1:
         def search_complete(root, depth, expansions, added, capped):
             state = "CAPPED" if capped else "complete"
-            progress(f"root {root_indices.get(root, 0):,}/{len(root_order):,}={root} hops={depth} expansions={expansions:,} routes={routes_by_hop[depth]:,} newly_eligible={added:,} {state}")
-        def cycle_found(_root, depth):
-            routes_by_hop[depth] += 1
+            progress(f"pool eligibility root {root_indices.get(root, 0):,}/{len(root_order):,}={root} hops={depth} expansions={expansions:,} newly_eligible_pools={added:,} {state}")
         eligible = _catalog_cycle_pools_for_mints(
             candidates, set(roots), args.max_hops, on_search_complete=search_complete,
-            on_cycle_found=cycle_found,
-            allow_repeated_mints=True, allow_pool_reuse=args.allow_pool_reuse,
+            allow_repeated_mints=True,
             search_step_cap=args.step_cap, min_depth=min_hops,
         )
     else:
-        tasks = ((root, args.max_hops, args.step_cap, args.allow_pool_reuse, min_hops)
+        tasks = ((root, args.max_hops, args.step_cap, min_hops)
                  for root in root_order)
         # On macOS, the default spawn method serializes the full candidate
         # graph into every worker. Fork shares the already-loaded snapshot via
@@ -232,8 +236,29 @@ def main() -> int:
                 added = len(root_eligible - eligible)
                 eligible.update(root_eligible)
                 progress(f"roots complete {done:,}/{len(root_order):,}; last={root} newly_eligible={added:,}; total_eligible={len(eligible):,}")
+    # Match the listener's representation: one record per directed mint path,
+    # with all eligible pools retained as alternatives on each leg.
+    eligible_markets = tuple(market for market in candidates if market.pool_address in eligible)
+    template_mints = {
+        mint for market in eligible_markets
+        for mint in (market.base_mint, market.quote_mint)
+        if mint
+    }
+    templates = _catalog_route_candidates(
+        eligible_markets, max_hops=args.max_hops,
+        allow_repeated_mints=True, target_mints=set(roots) if roots else None,
+    )
+    for template in templates:
+        routes_by_hop[len(template)] += 1
+    progress(
+        f"mint-template discovery complete: templates={len(templates):,} "
+        f"template_mints={len(template_mints):,} "
+        f"candidate_pool_slots={sum(len(leg) for template in templates for leg in template):,} "
+        f"templates_by_hop={dict(sorted(routes_by_hop.items()))}"
+    )
     graph = {
         "nodes": sorted({mint for market in candidates for mint in (market.base_mint, market.quote_mint)}),
+        "templates": [[list(leg) for leg in template] for template in templates],
         "edges": [{
             "pool_address": m.pool_address, "source": m.base_mint, "target": m.quote_mint,
             "dex_id": m.dex_id, "eligible": m.pool_address in eligible,
@@ -242,17 +267,25 @@ def main() -> int:
                         "min_hops": 3 if args.exclude_2_hop else 2,
                         "max_hops": args.max_hops,
                         "allow_repeated_mints": True,
-                        "allow_pool_reuse": args.allow_pool_reuse,
+                        "allow_pool_reuse": False,
                         "exclude_immediate_same_pool_reversal": True,
                         "base_mint_allowed_as_intermediate": False,
                         "search_cap_per_mint_and_hop": args.step_cap,
+                        "route_representation": "directed_mint_templates",
+                        "candidate_pool_policy": "all_eligible_pools_per_leg",
         "workers": args.workers},
     }
     args.output.write_text(json.dumps(graph, separators=(",", ":")) + "\n")
-    progress(f"Exported {len(graph['nodes']):,} mints and {len(graph['edges']):,} pool edges; {len(eligible):,} eligible")
+    progress(
+        f"Exported {len(graph['nodes']):,} mints and {len(graph['edges']):,} pool edges; "
+        f"eligible_pools={len(eligible):,} mint_templates={len(templates):,}"
+    )
     print(json.dumps({"candidate_pools": len(candidates), "eligible_pools": len(eligible),
                       "ineligible_pools": len(candidates)-len(eligible), "mint_count": len(graph["nodes"]),
-                      "rooted_cycle_walks_by_hop": dict(sorted(routes_by_hop.items())) if args.workers == 1 else None,
+                      "mint_templates": len(templates),
+                      "template_mint_count": len(template_mints),
+                      "candidate_pool_slots": sum(len(leg) for template in templates for leg in template),
+                      "templates_by_hop": dict(sorted(routes_by_hop.items())),
                       "output": str(args.output), "runtime_seconds": time.perf_counter()-started}, indent=2))
     return 0
 

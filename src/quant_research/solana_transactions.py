@@ -67,6 +67,7 @@ _RAYDIUM_CPMM_PROGRAM_ID = solana_program_id(
     "raydium-cpmm", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
 )
 _PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+_PUMP_FUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 _RAYDIUM_CPMM_SWAP_BASE_INPUT_DISCRIMINATOR = hashlib.sha256(
     b"global:swap_base_input"
 ).digest()[:8]
@@ -74,6 +75,10 @@ _PUMPSWAP_BUY_EXACT_QUOTE_IN_V2_DISCRIMINATOR = hashlib.sha256(
     b"global:buy_exact_quote_in_v2"
 ).digest()[:8]
 _PUMPSWAP_SELL_V2_DISCRIMINATOR = hashlib.sha256(b"global:sell_v2").digest()[:8]
+_PUMPFUN_BUY_EXACT_QUOTE_IN_V3_DISCRIMINATOR = hashlib.sha256(
+    b"global:buy_exact_quote_in_v3"
+).digest()[:8]
+_PUMPFUN_SELL_V3_DISCRIMINATOR = hashlib.sha256(b"global:sell_v3").digest()[:8]
 _SUPPORTED_TOKEN_PROGRAM_IDS = {
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -144,6 +149,23 @@ def _dynamic_route_variant(
         else:
             raise TransactionBuildError("PumpSwap v2 route instruction is not exact-in buy or sell")
         authority_position = 1
+    elif (
+        instruction.program_id == _PUMP_FUN_PROGRAM_ID
+        and instruction.label == "pump_fun_bonding_curve_v3"
+    ):
+        if len(instruction.accounts) != 17 or len(instruction.data) != 24:
+            raise TransactionBuildError("Pump.fun bonding curve v3 route instruction has an invalid layout")
+        amount_offset = 8
+        amount_out_offset = 16
+        if instruction.data[:8] == _PUMPFUN_BUY_EXACT_QUOTE_IN_V3_DISCRIMINATOR:
+            variant = 5
+            input_position, output_position = 10, 9
+        elif instruction.data[:8] == _PUMPFUN_SELL_V3_DISCRIMINATOR:
+            variant = 6
+            input_position, output_position = 9, 10
+        else:
+            raise TransactionBuildError("Pump.fun bonding curve route requires buy_exact_quote_in_v3 or sell_v3")
+        authority_position = 8
     else:
         raise TransactionBuildError(
             f"dynamic route executor does not support {instruction.label}"

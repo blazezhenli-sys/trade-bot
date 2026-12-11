@@ -11,6 +11,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import time
 import threading
 import urllib.parse
@@ -20,6 +21,8 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 from .solana_config import solana_program_id
 
@@ -234,6 +237,10 @@ class SolanaRpcClient:
     _cache_lock = threading.Lock()
     _genesis_hash_cache: dict[str, str] = {}
     _rent_exemption_cache: dict[tuple[str, int, str], int] = {}
+    _blockhash_cache: dict[tuple[str, str], tuple[str, int, float]] = {}
+    _blockhash_refreshers: set[tuple[str, str]] = set()
+    _blockhash_refresh_seconds = 15.0
+    _blockhash_max_age_seconds = 30.0
 
     def __init__(self, url: str, *, timeout_seconds: float = 15.0) -> None:
         if not url.startswith(("http://", "https://")):
@@ -267,13 +274,60 @@ class SolanaRpcClient:
         return body["result"]
 
     def latest_blockhash(self, *, commitment: str = "confirmed") -> tuple[str, int]:
-        """Return a recent blockhash and its last valid block height."""
+        """Return a shared cached recent blockhash, refreshed every 15 seconds."""
+        key = (self.url, commitment)
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._blockhash_cache.get(key)
+        if cached is None:
+            value = self._fetch_latest_blockhash(commitment)
+            with self._cache_lock:
+                cached = self._blockhash_cache.setdefault(key, (*value, time.monotonic()))
+        self._ensure_blockhash_refresher(key)
+        age = time.monotonic() - cached[2]
+        if age > self._blockhash_max_age_seconds:
+            # A stale cache must never make a transaction with an expired hash.
+            value = self._fetch_latest_blockhash(commitment)
+            with self._cache_lock:
+                self._blockhash_cache[key] = (*value, time.monotonic())
+            cached = self._blockhash_cache[key]
+            age = time.monotonic() - cached[2]
+        logger.debug("Using cached Solana blockhash: age_seconds=%.2f commitment=%s", age, commitment)
+        return cached[0], cached[1]
+
+    def _fetch_latest_blockhash(self, commitment: str) -> tuple[str, int]:
         result = self.call("getLatestBlockhash", [{"commitment": commitment}])
         try:
             value = result["value"]
             return str(value["blockhash"]), int(value["lastValidBlockHeight"])
         except (KeyError, TypeError, ValueError) as exc:
             raise SolanaRpcError("getLatestBlockhash returned an invalid value") from exc
+
+    @classmethod
+    def _ensure_blockhash_refresher(cls, key: tuple[str, str]) -> None:
+        with cls._cache_lock:
+            if key in cls._blockhash_refreshers:
+                return
+            cls._blockhash_refreshers.add(key)
+
+        def refresh() -> None:
+            while True:
+                time.sleep(cls._blockhash_refresh_seconds)
+                try:
+                    # Use a dedicated client so the refresh thread never races
+                    # request IDs with a transaction's synchronous RPC calls.
+                    client = cls(key[0])
+                    value = client._fetch_latest_blockhash(key[1])
+                    with cls._cache_lock:
+                        cls._blockhash_cache[key] = (*value, time.monotonic())
+                except Exception as exc:
+                    logger.warning("Solana blockhash cache refresh failed: %s", exc)
+
+        threading.Thread(
+            target=refresh,
+            name="solana-blockhash-refresh",
+            daemon=True,
+        ).start()
 
     def genesis_hash(self) -> str:
         """Return and cache this RPC endpoint's immutable cluster genesis hash."""
@@ -291,7 +345,9 @@ class SolanaRpcClient:
         with self._cache_lock:
             value = self._genesis_hash_cache.get(self.url)
         if value is None:
-            raise SolanaRpcError("RPC genesis hash has not been preloaded")
+            # A transaction-only RPC endpoint may differ from the discovery
+            # endpoint and therefore have no warmed entry yet.
+            value = self.genesis_hash()
         return value
 
     def minimum_balance_for_rent_exemption(
@@ -1007,7 +1063,11 @@ class SolanaAccountWatcher:
             return
         while not stop_event.is_set():
             try:
-                async with connect(self.websocket_url, ping_interval=20, ping_timeout=20) as socket:
+                async with connect(
+                    self.websocket_url,
+                    ping_interval=20,
+                    ping_timeout=60,
+                ) as socket:
                     subscriptions: dict[int, str] = {}
                     for request_id, address in enumerate(address_list, start=1):
                         await socket.send(
