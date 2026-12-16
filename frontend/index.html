@@ -660,7 +660,8 @@
         const notifications = ` · notifications ${item.notifications_received} received / ${item.notifications_matched} matched / ${item.notifications_unmatched} unknown / ${item.empty_notifications} empty`;
         const byRole = Object.entries(item.notifications_by_role || {}).map(([role, counts]) => `${escapeHtml(role.replaceAll('_', ' '))} ${counts.received} received / ${counts.empty} empty`).join(', ');
         const roleDetail = byRole ? ` · by account type: ${byRole}` : '';
-        return `${escapeHtml(name)}: ${item.live_feeds} accepted / ${item.requested_feeds} requested / ${item.total_feeds} total${pending}${examples}${rejected} · ${item.connected_connections}/${item.connections} connections · ${item.reconnects} reconnects${notifications}${roleDetail}`;
+        const notificationQueue = ` · incoming notification queue ${item.notification_queue_depth ?? 'unavailable'} waiting (peak ${item.notification_queue_peak || 0})`;
+        return `${escapeHtml(name)}: ${item.live_feeds} accepted / ${item.requested_feeds} requested / ${item.total_feeds} total${pending}${examples}${rejected} · ${item.connected_connections}/${item.connections} connections · ${item.reconnects} reconnects${notifications}${notificationQueue}${roleDetail}`;
       }).join(' · ') || 'waiting for provider connections';
       const formatRouteProgress = health => health.route_calculations_enabled === false
         ? 'Route calculations are disabled.'

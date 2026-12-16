@@ -1772,6 +1772,7 @@ def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -
     data[484] = 2  # CollectFeeMode::Compounding.
     data[680:688] = (10_000_000).to_bytes(8, "little")
     data[688:696] = (20_000_000).to_bytes(8, "little")
+    data[696] = 1  # Layout V1 tracks token_a_amount/token_b_amount.
 
     decoded = _decode_onchain_pool("meteora-damm-v2", bytes(data))
     assert decoded is not None
@@ -1780,8 +1781,20 @@ def test_meteora_damm_v2_compounding_account_decodes_verified_flat_fee_state() -
     assert decoded.sqrt_price_x64 == 1 << 64
     assert decoded.reserve_a == 10_000_000
     assert decoded.reserve_b == 20_000_000
+    assert decoded.damm_layout_version == 1
     assert decoded.pool_fee_numerator == 2_500_000
     assert decoded.collect_fee_mode == 2
+
+    # Layout V0 leaves these bytes untracked, so they cannot be treated as
+    # compounding reserves even though the offsets contain nonzero bytes.
+    v0 = bytearray(data)
+    v0[696] = 0
+    decoded_v0 = _decode_onchain_pool("meteora-damm-v2", bytes(v0))
+    assert decoded_v0 is not None
+    assert decoded_v0.damm_layout_version == 0
+    assert decoded_v0.collect_fee_mode == 2
+    assert decoded_v0.reserve_a is None
+    assert decoded_v0.reserve_b is None
 
     data[16] = 0
     data[22:24] = (3).to_bytes(2, "little")

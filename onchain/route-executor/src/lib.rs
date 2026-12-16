@@ -5,14 +5,16 @@ use solana_program::{
     entrypoint,
     entrypoint::ProgramResult,
     instruction::{AccountMeta, Instruction},
+    msg,
     program::invoke,
     program_error::ProgramError,
     pubkey::Pubkey,
 };
 use std::convert::TryInto;
 
-const ROUTE_DATA_VERSION: u8 = 1;
+const ROUTE_DATA_VERSION: u8 = 2;
 const MAX_LEGS: usize = 4;
+const ROUTE_MINIMUM_OUTPUT_NOT_MET: u32 = 1;
 const RAYDIUM_AMM_V4: Pubkey =
     solana_program::pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
 const RAYDIUM_AMM_V4_DEVNET: Pubkey =
@@ -197,12 +199,17 @@ impl<'a> Cursor<'a> {
         ))
     }
 
-    fn route_legs(&mut self) -> Result<Vec<RouteLeg>, ProgramError> {
+    fn route_legs(&mut self) -> Result<(Vec<RouteLeg>, u64), ProgramError> {
         let version = self.u8()?;
         if version != ROUTE_DATA_VERSION {
             return Err(ProgramError::InvalidInstructionData);
         }
         let count = usize::from(self.u8()?);
+        let minimum_final_output = u64::from_le_bytes(
+            self.take(8)?
+                .try_into()
+                .map_err(|_| ProgramError::InvalidInstructionData)?,
+        );
         if !(2..=MAX_LEGS).contains(&count) {
             return Err(ProgramError::InvalidInstructionData);
         }
@@ -240,7 +247,7 @@ impl<'a> Cursor<'a> {
         if self.offset != self.data.len() {
             return Err(ProgramError::InvalidInstructionData);
         }
-        Ok(legs)
+        Ok((legs, minimum_final_output))
     }
 }
 
@@ -283,12 +290,17 @@ fn account_at<'a, 'info>(
         .ok_or(ProgramError::NotEnoughAccountKeys)
 }
 
-fn process_route(accounts: &[AccountInfo], mut legs: Vec<RouteLeg>) -> ProgramResult {
+fn process_route(
+    accounts: &[AccountInfo],
+    mut legs: Vec<RouteLeg>,
+    minimum_final_output: u64,
+) -> ProgramResult {
     let mut previous_output: Option<(Pubkey, Pubkey, u64)> = None;
     let mut route_authority: Option<Pubkey> = None;
     let mut start_mint: Option<Pubkey> = None;
+    let leg_count = legs.len();
 
-    for leg in &mut legs {
+    for (leg_index, leg) in legs.iter_mut().enumerate() {
         let program_account = account_at(accounts, leg.program_index)?;
         if !leg.variant.supports_program_id(program_account.key) || !program_account.executable {
             return Err(ProgramError::IncorrectProgramId);
@@ -374,6 +386,12 @@ fn process_route(accounts: &[AccountInfo], mut legs: Vec<RouteLeg>) -> ProgramRe
         if amount_in == 0 || minimum_out == 0 {
             return Err(ProgramError::InvalidInstructionData);
         }
+        msg!(
+            "route_leg_attempt index={} input_raw={} minimum_out_raw={}",
+            leg_index,
+            amount_in,
+            minimum_out
+        );
 
         let mut inner_metas = Vec::with_capacity(leg.accounts.len());
         let mut inner_infos = Vec::with_capacity(leg.accounts.len() + 1);
@@ -411,6 +429,24 @@ fn process_route(accounts: &[AccountInfo], mut legs: Vec<RouteLeg>) -> ProgramRe
         if received == 0 {
             return Err(ProgramError::InsufficientFunds);
         }
+        msg!(
+            "route_leg_result index={} input_raw={} minimum_out_raw={} output_raw={}",
+            leg_index,
+            amount_in,
+            minimum_out,
+            received
+        );
+        if leg_index + 1 == leg_count
+            && minimum_final_output > 0
+            && received < minimum_final_output
+        {
+            msg!(
+                "route_final_minimum_not_met output_raw={} minimum_out_raw={}",
+                received,
+                minimum_final_output
+            );
+            return Err(ProgramError::Custom(ROUTE_MINIMUM_OUTPUT_NOT_MET));
+        }
         previous_output = Some((*output_account.key, output_after.mint, received));
     }
     if !route_mints_match(start_mint, previous_output.map(|(_, mint, _)| mint)) {
@@ -425,8 +461,8 @@ pub fn process_instruction(
     instruction_data: &[u8],
 ) -> ProgramResult {
     let mut cursor = Cursor::new(instruction_data);
-    let legs = cursor.route_legs()?;
-    process_route(accounts, legs)
+    let (legs, minimum_final_output) = cursor.route_legs()?;
+    process_route(accounts, legs, minimum_final_output)
 }
 
 #[cfg(test)]

@@ -55,7 +55,7 @@ class PoolSwapBuilder(Protocol):
     ) -> SwapInstruction: ...
 
 
-_ROUTE_EXECUTOR_VERSION = 1
+_ROUTE_EXECUTOR_VERSION = 2
 _ROUTE_EXECUTOR_MAX_LEGS = 4
 _RAYDIUM_AMM_V4_PROGRAM_ID = solana_program_id(
     "raydium-amm-v4", "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
@@ -187,6 +187,7 @@ def build_dynamic_route_instruction(
     swaps: Iterable[SwapInstruction],
     *,
     program_id: str,
+    minimum_final_output_raw: int | None = None,
 ) -> SwapInstruction:
     """Wrap supported pool swaps in one CPI router instruction.
 
@@ -219,7 +220,9 @@ def build_dynamic_route_instruction(
             )
         return index
 
+    minimum_final_output = max(0, int(minimum_final_output_raw or 0))
     route_data = bytearray((_ROUTE_EXECUTOR_VERSION, len(rows)))
+    route_data.extend(minimum_final_output.to_bytes(8, "little"))
     readonly_program_accounts = {"11111111111111111111111111111111"}
     previous_output_account: str | None = None
     previous_authority: str | None = None
@@ -341,7 +344,13 @@ class RouteInstructionBuilder:
                     raise TransactionBuildError(
                         "route final minimum output must be positive and no greater than its quote"
                     )
-                minimum_out = max(minimum_out, minimum_final_output_raw)
+                if profit_floor_only:
+                    # Let the final DEX CPI complete so the route executor can
+                    # measure and log its actual output before enforcing the
+                    # route-level floor. A failed floor still rolls back all CPIs.
+                    minimum_out = 1
+                else:
+                    minimum_out = max(minimum_out, minimum_final_output_raw)
             if minimum_out <= 0:
                 raise TransactionBuildError(
                     f"route leg {index} minimum output rounds down to zero"
@@ -390,6 +399,9 @@ class RouteInstructionBuilder:
                 build_dynamic_route_instruction(
                     swaps,
                     program_id=route_executor_program_id,
+                    minimum_final_output_raw=(
+                        minimum_final_output_raw if profit_floor_only else None
+                    ),
                 )
             ]
         return tuple(setup + swap_setup_instructions + swaps)

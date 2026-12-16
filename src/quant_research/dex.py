@@ -317,8 +317,8 @@ class MeteoraDammV2CompoundingState:
     incomplete inputs must remain unquotable.
     """
 
-    reserve_a: int
-    reserve_b: int
+    reserve_a: int | None
+    reserve_b: int | None
     fee_numerator: int
     fee_denominator: int = 1_000_000_000
     fee_in_token_b: bool = True  # retained for compatibility with older callers
@@ -344,9 +344,13 @@ class MeteoraDammV2CompoundingState:
     sqrt_max_price_x64: int = 0
     current_slot: int | None = None
     collect_fee_mode: int = 2
+    reserve_layout_version: int | None = None
 
     def __post_init__(self) -> None:
-        if self.reserve_a <= 0 or self.reserve_b <= 0:
+        if self.collect_fee_mode == 2 and (
+            self.reserve_a is None or self.reserve_b is None
+            or self.reserve_a <= 0 or self.reserve_b <= 0
+        ):
             raise ValueError("DAMM v2 reserves must be positive")
         if not 0 <= self.fee_numerator < self.fee_denominator:
             raise ValueError("DAMM v2 fee numerator is invalid")
@@ -1116,6 +1120,8 @@ class MeteoraDammV2QuoteAdapter:
                 (virtual_a, virtual_b) if token_a_to_b else (virtual_b, virtual_a)
             )
         elif s.collect_fee_mode == 2:
+            if s.reserve_a is None or s.reserve_b is None:
+                return None
             reserve_in, reserve_out = ((s.reserve_a, s.reserve_b) if token_a_to_b
                                        else (s.reserve_b, s.reserve_a))
         else:
@@ -1144,6 +1150,8 @@ class MeteoraDammV2QuoteAdapter:
             rate = ((s.current_sqrt_price_x64 / q64) ** 2
                     if a_to_b else (q64 / s.current_sqrt_price_x64) ** 2)
         elif s.collect_fee_mode == 2:
+            if s.reserve_a is None or s.reserve_b is None:
+                return None
             rin, rout = ((s.reserve_a, s.reserve_b) if a_to_b
                          else (s.reserve_b, s.reserve_a))
             if rin <= 0 or rout <= 0:
@@ -1161,6 +1169,8 @@ class MeteoraDammV2QuoteAdapter:
             return 0
         s = state.state
         if s.collect_fee_mode == 2:
+            if s.reserve_a is None or s.reserve_b is None:
+                return 0
             return s.reserve_a if token_in == pool.token_a.mint else s.reserve_b
         if s.collect_fee_mode not in (0, 1) or s.liquidity <= 0:
             return 0
@@ -1233,6 +1243,10 @@ class MeteoraDammV2QuoteAdapter:
                 curve_input, token_a_to_b,
             )
         else:
+            if s.reserve_a is None or s.reserve_b is None:
+                raise UnsupportedPoolState(
+                    "DAMM v2 compounding reserves are not tracked by this pool layout"
+                )
             reserve_in, reserve_out = (
                 (s.reserve_a, s.reserve_b) if token_a_to_b
                 else (s.reserve_b, s.reserve_a)
@@ -2370,6 +2384,7 @@ def maximum_quoteable_input(
     sample_inputs: Iterable[int] = (),
     now: object | None = None,
     probe_callback: Callable[[int, bool, float, float, str | None], None] | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> int:
     """Find the largest input the complete route can quote from current state.
 
@@ -2385,9 +2400,11 @@ def maximum_quoteable_input(
         return 0
 
     def quoteable(amount: int) -> bool:
+        if checkpoint is not None:
+            checkpoint()
         if probe_callback is None:
             try:
-                evaluator.quote(route, amount, now=now)
+                evaluator.quote(route, amount, now=now, checkpoint=checkpoint)
             except (KeyError, ValueError):
                 return False
             return True
@@ -2397,7 +2414,7 @@ def maximum_quoteable_input(
         is_quoteable = False
         error: str | None = None
         try:
-            evaluator.quote(route, amount, now=now)
+            evaluator.quote(route, amount, now=now, checkpoint=checkpoint)
             is_quoteable = True
         except (KeyError, ValueError) as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -2451,6 +2468,7 @@ def optimize_route(
     costs: RouteCostModel,
     now: object | None = None,
     score: Callable[[RouteQuote], float] | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> RouteOptimizationResult:
     """Find the best route input, using a closed form for flat-fee CPMM routes.
 
@@ -2466,7 +2484,7 @@ def optimize_route(
         return optimize_route_template(
             evaluator, template, minimum_input=minimum_input,
             maximum_input=maximum_input, sample_inputs=sample_inputs,
-            costs=costs, now=now, score=score,
+            costs=costs, now=now, score=score, checkpoint=checkpoint,
         )
     if minimum_input <= 0 or maximum_input < minimum_input:
         raise ValueError("invalid route optimization input bounds")
@@ -2494,16 +2512,22 @@ def optimize_route(
     prefix_output_cache: dict[tuple[tuple[str, ...], int], int | None] = {}
 
     def prefix_output(prefix: SwapRoute, amount: int) -> int | None:
+        if checkpoint is not None:
+            checkpoint()
         key = (prefix.pool_addresses, amount)
         if key not in prefix_output_cache:
             try:
-                prefix_output_cache[key] = evaluator.quote(prefix, amount, now=now).amount_out
+                prefix_output_cache[key] = evaluator.quote(
+                    prefix, amount, now=now, checkpoint=checkpoint
+                ).amount_out
             except (KeyError, ValueError):
                 prefix_output_cache[key] = None
         return prefix_output_cache[key]
 
     current_mint = route.start_mint
     for leg_index, pool_address in enumerate(route.pool_addresses):
+        if checkpoint is not None:
+            checkpoint()
         market = evaluator.registry.get(pool_address)
         for tier in market.metadata.fee_tiers:
             if leg_index == 0:
@@ -2540,7 +2564,11 @@ def optimize_route(
         if amount not in attempted:
             attempted.add(amount)
             try:
-                quotes[amount] = evaluator.quote(route, amount, now=now, costs=costs)
+                if checkpoint is not None:
+                    checkpoint()
+                quotes[amount] = evaluator.quote(
+                    route, amount, now=now, costs=costs, checkpoint=checkpoint
+                )
             except (KeyError, ValueError):
                 return None
         return quotes[amount]
@@ -2551,6 +2579,8 @@ def optimize_route(
     coefficient_fallback_reason: str | None = None
     current_mint = route.start_mint
     for address in route.pool_addresses:
+        if checkpoint is not None:
+            checkpoint()
         market = evaluator.registry.get(address)
         coefficient_fn = getattr(market.adapter, "swap_coefficients", None)
         local = coefficient_fn(market.metadata, market.state, current_mint, now=now) if callable(coefficient_fn) else None
@@ -2791,10 +2821,13 @@ class RouteEvaluator:
         *,
         now: object | None = None,
         costs: RouteCostModel | None = None,
+        checkpoint: Callable[[], None] | None = None,
     ) -> RouteQuote:
         if route.candidate_pools is not None:
             template = RouteTemplate(_route_mint_path(self.registry, route), route.candidate_pools)
-            return self.quote_template(template, amount_in, now=now, costs=costs)
+            return self.quote_template(
+                template, amount_in, now=now, costs=costs, checkpoint=checkpoint
+            )
         self.quote_call_count += 1
         if amount_in <= 0:
             raise ValueError("route input must be positive")
@@ -2803,6 +2836,8 @@ class RouteEvaluator:
         current_amount = amount_in
         legs: list[SwapQuote] = []
         for pool_address in route.pool_addresses:
+            if checkpoint is not None:
+                checkpoint()
             market = self.registry.get(pool_address)
             if not market.metadata.active:
                 raise ValueError(f"pool {pool_address} is inactive")
@@ -2873,6 +2908,7 @@ class RouteEvaluator:
     def quote_template(
         self, template: RouteTemplate, amount_in: int, *, now: object | None = None,
         costs: RouteCostModel | None = None,
+        checkpoint: Callable[[], None] | None = None,
     ) -> RouteQuote:
         """Evaluate a template, selecting each leg's best exact quote at this size.
 
@@ -2884,11 +2920,17 @@ class RouteEvaluator:
         def exhaustive() -> RouteQuote:
             quotes: list[RouteQuote] = []
             def visit(index: int, amount: int, chosen: tuple[str, ...]) -> None:
+                if checkpoint is not None:
+                    checkpoint()
                 if index == len(pairs):
                     route = SwapRoute(template.start_mint, template.start_mint, chosen)
-                    quotes.append(self.quote(route, amount_in, now=now, costs=costs))
+                    quotes.append(self.quote(
+                        route, amount_in, now=now, costs=costs, checkpoint=checkpoint
+                    ))
                     return
                 for address in template.candidate_pools[index]:
+                    if checkpoint is not None:
+                        checkpoint()
                     if address in chosen:
                         continue
                     try:
@@ -2907,8 +2949,12 @@ class RouteEvaluator:
         selected: list[str] = []
         selected_legs: list[SwapQuote] = []
         for index, (mint_in, _mint_out) in enumerate(pairs):
+            if checkpoint is not None:
+                checkpoint()
             choices: list[tuple[SwapQuote, str]] = []
             for address in template.candidate_pools[index]:
+                if checkpoint is not None:
+                    checkpoint()
                 try:
                     market = self.registry.get(address)
                     if address in selected:
@@ -2990,6 +3036,7 @@ def optimize_route_template(
     maximum_input: int, sample_inputs: Iterable[int] = (),
     costs: RouteCostModel = RouteCostModel(), now: object | None = None,
     score: Callable[[RouteQuote], float] | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> RouteOptimizationResult:
     """Optimize a template by selecting its pool assignment independently per size."""
     if minimum_input <= 0 or maximum_input < minimum_input:
@@ -3006,8 +3053,12 @@ def optimize_route_template(
         values.update(round(minimum_input * ratio**i) for i in range(steps + 1))
     quotes: dict[int, RouteQuote] = {}
     for amount in sorted(values):
+        if checkpoint is not None:
+            checkpoint()
         try:
-            quotes[amount] = evaluator.quote_template(template, amount, now=now, costs=costs)
+            quotes[amount] = evaluator.quote_template(
+                template, amount, now=now, costs=costs, checkpoint=checkpoint
+            )
         except (KeyError, ValueError):
             continue
     if not quotes:

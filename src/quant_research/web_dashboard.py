@@ -1661,11 +1661,15 @@ class _DashboardState:
     ) -> bool:
         """Queue highest absolute-profit routes first, evicting the lowest when full."""
         item = (-int(profit_raw), -int(return_bps), route_id, signature)
+        if hasattr(self.dex_monitor, "set_route_queue_protection"):
+            self.dex_monitor.set_route_queue_protection(route_id, True)
         try:
             queue.put_nowait(item)
         except thread_queue.Full:
             items = queue.queue
             if not items:
+                if hasattr(self.dex_monitor, "set_route_queue_protection"):
+                    self.dex_monitor.set_route_queue_protection(route_id, False)
                 logger.warning(
                     "Automatic route queue insertion failed: route=%s reason=queue full with no evictable item",
                     route_id,
@@ -1677,6 +1681,8 @@ class _DashboardState:
             )
             worst = items[worst_index]
             if item[:3] >= worst[:3]:
+                if hasattr(self.dex_monitor, "set_route_queue_protection"):
+                    self.dex_monitor.set_route_queue_protection(route_id, False)
                 logger.warning(
                     "Automatic route queue insertion failed: route=%s reason=queue full and candidate priority did not exceed queued route=%s",
                     route_id,
@@ -1688,6 +1694,8 @@ class _DashboardState:
             queue.task_done()
             evicted_route_id = worst[2]
             self._auto_simulation_queued.discard(evicted_route_id)
+            if hasattr(self.dex_monitor, "set_route_queue_protection"):
+                self.dex_monitor.set_route_queue_protection(evicted_route_id, False)
             self._auto_simulation_signatures.pop(evicted_route_id, None)
             logger.warning(
                 "Automatic route queue entry removed: route=%s reason=higher-priority candidate %s displaced it",
@@ -1719,6 +1727,8 @@ class _DashboardState:
                 heapq.heapify(items)
                 queue.task_done()
                 self._auto_simulation_queued.discard(route_id)
+                if hasattr(self.dex_monitor, "set_route_queue_protection"):
+                    self.dex_monitor.set_route_queue_protection(route_id, False)
                 self._auto_simulation_signatures.pop(route_id, None)
                 logger.warning(
                     "Automatic route queue entry removed: route=%s reason=%s", route_id, reason
@@ -1741,6 +1751,8 @@ class _DashboardState:
             queue.task_done()
             if route_id in invalidated_route_ids:
                 self._auto_simulation_queued.discard(route_id)
+                if hasattr(self.dex_monitor, "set_route_queue_protection"):
+                    self.dex_monitor.set_route_queue_protection(route_id, False)
                 self._auto_simulation_signatures.pop(route_id, None)
                 logger.warning(
                     "Automatic route queue entry removed: route=%s reason=route evaluation was invalidated",
@@ -1880,6 +1892,8 @@ class _DashboardState:
                 )
             finally:
                 self._auto_simulation_queued.discard(route_id)
+                if hasattr(self.dex_monitor, "set_route_queue_protection"):
+                    self.dex_monitor.set_route_queue_protection(route_id, False)
                 queue.task_done()
                 if self.auto_execute_enabled:
                     self._auto_execution_busy = False
@@ -1915,11 +1929,6 @@ class _DashboardState:
         if opportunity is None:
             raise _AutoExecutionSkipped("route is no longer current")
         stage_started = perf_counter()
-        if (
-            opportunity.get("start_mint") != WRAPPED_SOL_MINT
-            or opportunity.get("end_mint") != WRAPPED_SOL_MINT
-        ):
-            raise _AutoExecutionSkipped("route is not a wSOL cycle")
         input_amount_raw = int(opportunity.get("amount_in_raw") or 0)
         legs = opportunity.get("legs") or ()
         if not 2 <= len(legs) <= 4:
@@ -1960,45 +1969,6 @@ class _DashboardState:
         if input_amount_raw > maximum_input or input_amount_raw > self.auto_max_input_lamports:
             raise _AutoExecutionSkipped("queued quote exceeds the current executable input cap")
         preflight_started = perf_counter()
-        priority_fee_status = self.dex_monitor.recent_priority_fee_status(
-            pool_addresses,
-            max_age_seconds=self.auto_max_priority_fee_age_seconds,
-        )
-        priority_fee_microlamports = priority_fee_status.get(
-            "micro_lamports_per_compute_unit"
-        )
-        priority_fee_age = priority_fee_status.get("age_seconds")
-        if (
-            not priority_fee_status.get("available")
-            or priority_fee_microlamports is None
-            or priority_fee_age is None
-            or float(priority_fee_age) > self.auto_max_priority_fee_age_seconds
-        ):
-            if priority_fee_age is None:
-                reason = "no priority-fee sample is cached for this route's pool set"
-            elif float(priority_fee_age) > self.auto_max_priority_fee_age_seconds:
-                reason = (
-                    f"route-specific priority-fee sample is {float(priority_fee_age):.0f}s old; "
-                    f"maximum is {self.auto_max_priority_fee_age_seconds}s"
-                )
-            elif priority_fee_microlamports is None:
-                reason = "route-specific priority-fee sample is unavailable"
-            else:
-                reason = "route-specific priority-fee sample is unavailable"
-            raise _AutoExecutionSkipped(reason)
-        sized_output = int(opportunity.get("amount_out_raw") or 0)
-        sized_network_fee = opportunity.get("network_fee_lamports")
-        if sized_network_fee is None:
-            raise _AutoExecutionSkipped("queued quote has no network-fee estimate")
-        sized_net_profit = sized_output - input_amount_raw - int(sized_network_fee)
-        minimum_profit_lamports = math.ceil(
-            int(sized_network_fee) * self.auto_min_profit_fee_multiple
-        )
-        if sized_net_profit < minimum_profit_lamports:
-            raise _AutoExecutionSkipped(
-                "capped trade quote is below the configured net-profit minimum"
-            )
-
         signer = _load_solana_signer_keypair()
         execution_id = None
         if simulate_only:
@@ -2042,7 +2012,9 @@ class _DashboardState:
                 payer_keypair=signer,
                 input_amount_raw=input_amount_raw,
                 slippage_bps=0,
-                minimum_net_profit_lamports=minimum_profit_lamports,
+                # Profitability is a queue-time gate. Do not reapply the
+                # configured profit threshold after this route is dequeued.
+                minimum_net_profit_lamports=None,
                 require_network_fee_estimate=True,
                 max_account_rent_lamports=self.auto_max_ata_rent_per_trade_lamports,
                 reserve_account_rent=(

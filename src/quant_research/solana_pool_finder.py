@@ -424,7 +424,6 @@ class SolanaPoolFinder:
         self._graph_last_ms = 0.0
         self._seen_pools: set[str] = set()
         self._lock = Lock()
-        self._pending_activity: dict[str, tuple[int, int]] = {}
         self.stats = DexMonitorStats()
 
     def _discover_indexed_pool_candidates(self) -> list[OnchainPoolDiscovery]:
@@ -657,14 +656,6 @@ class SolanaPoolFinder:
         )
         return discoveries
 
-    def note_pool_notification(self, pool_address: str, received_at_ms: int) -> None:
-        with self._lock:
-            count, last_update_ms = self._pending_activity.get(pool_address, (0, 0))
-            self._pending_activity[pool_address] = (
-                count + 1,
-                max(last_update_ms, received_at_ms),
-            )
-
     def _reject(self, reason: str, dex_id: str) -> None:
         self._rejected[reason] += 1
         self._rejected_by_dex[(dex_id, reason)] += 1
@@ -824,60 +815,6 @@ class SolanaPoolFinder:
                     if signature != last_signature and (any(signature[:4]) or signature[4] > 0):
                         self._log_filter_summary()
                     last_signature = signature
-
-    async def _flush_activity(self) -> None:
-        with self._lock:
-            pending = self._pending_activity
-            self._pending_activity = {}
-        if not pending:
-            return
-        try:
-            await asyncio.to_thread(self.catalog.record_pool_activity, pending)
-        except Exception:
-            logger.exception("Could not persist pool activity counts")
-            with self._lock:
-                for address, (count, last_update_ms) in pending.items():
-                    old_count, old_last_update_ms = self._pending_activity.get(address, (0, 0))
-                    self._pending_activity[address] = (
-                        old_count + count,
-                        max(old_last_update_ms, last_update_ms),
-                    )
-
-    async def _flush_activity_loop(self, stop_event: asyncio.Event) -> None:
-        last_summary = 0.0
-        while not stop_event.is_set():
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                await self._flush_activity()
-                now = asyncio.get_running_loop().time()
-                if now - last_summary >= 300.0:
-                    scores = await asyncio.to_thread(
-                        self.catalog.load_pool_activity_scores, window_hours=24
-                    )
-                    busiest = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:5]
-                    logger.info(
-                        "24h pool activity: %d pools with program-account updates; busiest=%s",
-                        len(scores),
-                        ", ".join(f"{address[:8]}…:{count}" for address, count in busiest)
-                        or "none",
-                    )
-                    last_summary = now
-        await self._flush_activity()
-
-    async def handle_update(
-        self,
-        dex_id: str,
-        pool_address: str,
-        slot: int,
-        data: bytes,
-        received_at_ms: int,
-    ) -> None:
-        """Queue updates quickly so the WebSocket reader can keep receiving."""
-        if pool_address in self.known_pools or pool_address in self._seen_pools:
-            return
-        self._update_queue.put_nowait((dex_id, pool_address, slot, data, received_at_ms, None))
-        self.stats.finder_update_queue_size = self._update_queue.qsize()
 
     async def _process_update(
         self,

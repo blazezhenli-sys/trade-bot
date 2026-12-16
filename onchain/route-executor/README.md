@@ -4,11 +4,13 @@ This Solana program executes a sequence of exact-in pool swaps through CPI in on
 transaction. After each swap it reads the output token account's balance increase
 and patches that amount into the next pool instruction.
 
-Version 1 supports Raydium AMM v4 `swapBaseIn`, Raydium CP-Swap
+Version 2 supports Raydium AMM v4 `swapBaseIn`, Raydium CP-Swap
 `swap_base_input`, Meteora DAMM v2 `swap2`, and PumpSwap V2 exact-quote buys and
 sells, for two to four legs. It checks that each leg uses the same signer and
-that each input account is the preceding leg's output account. Each pool
-instruction retains its quoted minimum output as its slippage guard.
+that each input account is the preceding leg's output account. It logs each
+completed leg's actual input and output. When a route-level final-output floor
+is supplied, the executor checks it after the last pool CPI and returns an error
+if the actual output is too low; Solana then rolls back the full transaction.
 It also accepts Pump.fun bonding-curve V3 `buy_exact_quote_in_v3` and `sell_v3`
 instructions for token-paired curves. SOL-paired Pump.fun curves are not
 supported by this token-account router because those instructions exchange

@@ -2,9 +2,9 @@
 
 This module intentionally models a DEX pool as a market-data observation, not
 as a synthetic CEX bid/ask.  GeckoTerminal supplies broad free pool discovery
-and quote-asset metadata. Filtered ``programSubscribe`` and dynamic
-``accountSubscribe`` watchers use Solana's public WebSocket endpoint to decode
-native pool ratios without requiring a wallet or a paid RPC provider.
+and quote-asset metadata. Dynamic ``accountSubscribe`` watchers use Solana's
+public WebSocket endpoint to decode native pool ratios without requiring a
+wallet or a paid RPC provider.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from operator import attrgetter
 from urllib.parse import urlsplit
 import urllib.request
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal, localcontext
 from email.utils import parsedate_to_datetime
@@ -230,8 +230,7 @@ SOLANA_DEX_OWNER_TO_ID = {
     program_id: dex_id for dex_id, program_id in SOLANA_DEX_PROGRAM_OWNERS.items()
 }
 
-# The account discriminator filters keep programSubscribe focused on pool state
-# instead of positions, instructions, and reward accounts.
+# Pool account layouts used by RPC discovery and account subscriptions.
 SOLANA_DEX_PROGRAMS: dict[str, tuple[str, str]] = {
     "raydium-amm-v4": (SOLANA_DEX_PROGRAM_OWNERS["raydium-amm-v4"], "LiquidityStateV4"),
     "raydium-cpmm": (SOLANA_DEX_PROGRAM_OWNERS["raydium-cpmm"], "PoolState"),
@@ -947,6 +946,7 @@ class OnchainPoolState:
     pool_fee_bps: float | None = None
     reserve_a: int | None = None
     reserve_b: int | None = None
+    damm_layout_version: int | None = None
     pool_fee_numerator: int | None = None
     collect_fee_mode: int | None = None
     config_address: str | None = None
@@ -1356,11 +1356,18 @@ def _decode_onchain_pool(
             return None
         if protocol_fee_percent > 100 or compounding_fee_bps > 10_000:
             return None
-        reserve_a, reserve_b = _u64(data, 680), _u64(data, 688)
+        # These fields are only live reserves in layout V1. In V0 the bytes
+        # occupy padding and must not be reported or quoted as balances.
+        layout_version = data[696]
+        if layout_version not in (0, 1):
+            return None
+        reserve_a, reserve_b = (
+            (_u64(data, 680), _u64(data, 688))
+            if layout_version == 1
+            else (None, None)
+        )
         maximum_fee = 500_000_000 if fee_version == 0 else 990_000_000
-        if fee_numerator > maximum_fee or (
-            collect_fee_mode == 2 and (reserve_a <= 0 or reserve_b <= 0)
-        ):
+        if fee_numerator > maximum_fee:
             return None
         return OnchainPoolState(
             dex_id,
@@ -1372,6 +1379,7 @@ def _decode_onchain_pool(
             pool_fee_bps=fee_numerator * 10_000 / 1_000_000_000,
             reserve_a=reserve_a,
             reserve_b=reserve_b,
+            damm_layout_version=layout_version,
             pool_fee_numerator=fee_numerator,
             collect_fee_mode=collect_fee_mode,
             protocol_fee_percent=protocol_fee_percent,
@@ -2833,6 +2841,10 @@ class _RouteRefreshSnapshot:
     matrix_rebuilt: bool = False
 
 
+class _RouteRefreshInterrupted(ValueError):
+    """A route's pool versions changed while its snapshot was being quoted."""
+
+
 class SolanaProgramPoolDiscovery:
     """Bounded HTTP snapshots of existing pool accounts on public Solana RPC."""
 
@@ -3827,7 +3839,7 @@ class DexMonitorStats:
     last_error: str | None = None
     price_source: str = "Solana WebSocket account updates"
     update_mode: str = (
-        "RPC pool discovery + Solana programSubscribe/accountSubscribe pool data"
+        "RPC pool discovery + Solana accountSubscribe pool data"
     )
 
     def record_handler_sample(self, kind: str, elapsed_ms: float) -> None:
@@ -3906,9 +3918,7 @@ class DexMonitorStats:
         }
 
 
-ProgramUpdateHandler = Callable[[str, str, int, bytes, int], Awaitable[None]]
 AccountUpdateHandler = Callable[[str, int, object, int], Awaitable[None]]
-SlotUpdateHandler = Callable[[int], Awaitable[None]]
 
 
 @lru_cache(maxsize=200_000)
@@ -3926,23 +3936,8 @@ def _weighted_account_shard(address: str, capacities: tuple[int, ...]) -> int:
     return best_index if best_score < float("inf") else -1
 
 
-class SolanaProgramWatcher:
-    """Subscribe to every account update emitted by the configured DEX programs."""
-
-    def __init__(
-        self,
-        websocket_url: str = SOLANA_RPC_WEBSOCKET,
-        *,
-        reconnect_delay: float = 5.0,
-        stats_interval_seconds: float = 5.0,
-        stats: DexMonitorStats | None = None,
-        event_callback: Callable[..., None] | None = None,
-    ) -> None:
-        self.websocket_url = websocket_url
-        self.reconnect_delay = max(1.0, reconnect_delay)
-        self.stats_interval_seconds = max(5.0, stats_interval_seconds)
-        self.stats = stats or DexMonitorStats()
-        self.event_callback = event_callback
+class SolanaAccountWatcher:
+    """Reconnectable account subscriptions for vault and mint state."""
 
     @staticmethod
     async def _wait_before_reconnect(
@@ -3955,250 +3950,6 @@ class SolanaProgramWatcher:
             await asyncio.wait_for(stop_event.wait(), timeout=delay)
         except asyncio.TimeoutError:
             pass
-
-    async def run(
-        self,
-        programs: Mapping[str, tuple[str, str]],
-        on_update: ProgramUpdateHandler,
-        stop_event: asyncio.Event,
-        on_pool_notification: Callable[[str, int], None] | None = None,
-    ) -> None:
-        try:
-            from websockets.asyncio.client import connect
-        except ImportError as exc:
-            raise RuntimeError("websockets is required for Solana program monitoring") from exc
-        if not programs:
-            return
-        reconnect_attempt = 0
-        pool_discriminators = {
-            dex_id: (
-                None if dex_id == "raydium-amm-v4"
-                else _anchor_discriminator(account_name)
-            )
-            for dex_id, (_program_id, account_name) in programs.items()
-        }
-        pending_updates: dict[str, tuple[str, int, bytes, int]] = {}
-        queued_addresses: set[str] = set()
-        update_queue: asyncio.Queue[str] = asyncio.Queue()
-        coalesced_updates = 0
-
-        async def process_updates() -> None:
-            nonlocal coalesced_updates
-            while True:
-                address = await update_queue.get()
-                self.stats.program_update_queue_size = update_queue.qsize()
-                update = pending_updates.pop(address, None)
-                queued_addresses.discard(address)
-                if update is None:
-                    update_queue.task_done()
-                    continue
-                dex_id, slot, data, received_at_ms = update
-                started = time.perf_counter()
-                try:
-                    await on_update(dex_id, address, slot, data, received_at_ms)
-                except Exception:
-                    logger.exception("Failed to process Solana program update for %s", address)
-                elapsed = (time.perf_counter() - started) * 1000.0
-                self.stats.program_handler_ms_total += elapsed
-                self.stats.program_handler_count += 1
-                self.stats.record_handler_sample("program", elapsed)
-                self.stats.onchain_processing_ms_max = max(
-                    self.stats.onchain_processing_ms_max, elapsed
-                )
-                update_queue.task_done()
-                self.stats.program_update_queue_size = update_queue.qsize()
-
-        worker = asyncio.create_task(process_updates())
-        while not stop_event.is_set():
-            connected_at = time.monotonic()
-            try:
-                async with connect(
-                    self.websocket_url,
-                    ping_interval=20,
-                    # Route evaluation and account bursts can delay the event
-                    # loop or pong processing. Keep 20s probes, but allow three
-                    # missed intervals before treating the connection as dead.
-                    ping_timeout=60,
-                    close_timeout=5,
-                ) as socket:
-                    self.stats.subscriptions = len(programs)
-                    subscriptions: dict[int, str] = {}
-                    pending: dict[int, str] = {}
-                    for request_id, (dex_id, (program_id, _account_name)) in enumerate(
-                        programs.items(), start=1
-                    ):
-                        self.stats.programs.setdefault(
-                            dex_id,
-                            {
-                                "program_id": program_id,
-                                "subscriptions": 1,
-                                "healthy": False,
-                                "updates": 0,
-                            },
-                        )
-                        await socket.send(
-                            json.dumps(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": request_id,
-                                    "method": "programSubscribe",
-                                    "params": [
-                                        program_id,
-                                        {
-                                            "commitment": "processed",
-                                            "encoding": "base64",
-                                        },
-                                    ],
-                                }
-                            )
-                        )
-                        # The request id is enough to map the subscription result
-                        # once the server acknowledges it.
-                        pending[request_id] = dex_id
-                        await asyncio.sleep(0.2)
-                    self.stats.healthy_subscriptions = 0
-                    window_started = time.monotonic()
-                    window_messages = 0
-                    window_notifications = 0
-                    window_skipped_before = self.stats.program_non_pool_notifications_skipped
-                    window_updates_before = self.stats.program_handler_count
-                    window_stage_ms_before = dict(self.stats.stage_ms_total)
-                    window_stage_calls_before = dict(self.stats.stage_call_count)
-                    while not stop_event.is_set():
-                        raw_message = await asyncio.wait_for(socket.recv(), timeout=35)
-                        received_at_ms = int(time.time() * 1000)
-                        message = json.loads(raw_message)
-                        if "result" in message and isinstance(message["result"], int):
-                            subscriptions[message["result"]] = pending.get(
-                                message.get("id"), "unknown"
-                            )
-                            program = self.stats.programs.get(subscriptions[message["result"]])
-                            if program is not None:
-                                program["healthy"] = True
-                            self.stats.healthy_subscriptions += 1
-                            continue
-                        if message.get("method") != "programNotification":
-                            continue
-                        window_notifications += 1
-                        params = message.get("params") or {}
-                        result = params.get("result") or {}
-                        value = result.get("value") or {}
-                        account = value.get("account") or {}
-                        encoded, encoding = account.get("data", ["", "base64"])
-                        if encoding != "base64":
-                            continue
-                        subscription = params.get("subscription")
-                        # JSON-RPC subscription IDs are not request IDs.  The
-                        # server's first response ordering is stable for this
-                        # bounded set; retain a fallback label if it is not.
-                        dex_id = subscriptions.get(subscription, "unknown")
-                        pool_address = str(value.get("pubkey") or "")
-                        if not pool_address:
-                            continue
-                        account_data = base64.b64decode(encoded)
-                        expected_discriminator = pool_discriminators.get(dex_id)
-                        if (
-                            (expected_discriminator is not None
-                             and account_data[:8] != expected_discriminator)
-                            or (dex_id == "raydium-amm-v4" and len(account_data) != 752)
-                        ):
-                            self.stats.program_non_pool_notifications_skipped += 1
-                            continue
-                        self.stats.program_pool_addresses_seen.add(pool_address)
-                        if on_pool_notification is not None:
-                            on_pool_notification(pool_address, received_at_ms)
-                        if pool_address in queued_addresses:
-                            coalesced_updates += 1
-                        else:
-                            queued_addresses.add(pool_address)
-                            update_queue.put_nowait(pool_address)
-                            self.stats.program_update_queue_size = update_queue.qsize()
-                        pending_updates[pool_address] = (
-                            dex_id,
-                            int(result.get("context", {}).get("slot", 0)),
-                            account_data,
-                            received_at_ms,
-                        )
-                        window_messages += 1
-                        self.stats.onchain_updates += 1
-                        self.stats.last_update_at = _utc_now()
-                        program = self.stats.programs.get(dex_id)
-                        if program is not None:
-                            program["updates"] = program.get("updates", 0) + 1
-                            program["last_update_at"] = self.stats.last_update_at.isoformat()
-                        if (
-                            window_notifications
-                            and time.monotonic() - window_started >= self.stats_interval_seconds
-                        ):
-                            elapsed_window = max(1.0, time.monotonic() - window_started)
-                            self.stats.onchain_messages_per_second = window_notifications / elapsed_window
-                            processed = self.stats.program_handler_count - window_updates_before
-                            average_handler_ms = (
-                                self.stats.program_handler_ms_total
-                                / max(1, self.stats.program_handler_count)
-                            )
-                            stage_costs = []
-                            for stage, total_ms in self.stats.stage_ms_total.items():
-                                delta_ms = total_ms - window_stage_ms_before.get(stage, 0.0)
-                                delta_calls = (
-                                    self.stats.stage_call_count.get(stage, 0)
-                                    - window_stage_calls_before.get(stage, 0)
-                                )
-                                if delta_ms > 0:
-                                    stage_costs.append((delta_ms, stage, delta_calls))
-                            stage_costs.sort(reverse=True)
-                            stage_summary = ", ".join(
-                                f"{stage}={total_ms:.0f}ms/{calls}"
-                                for total_ms, stage, calls in stage_costs[:6]
-                            ) or "none"
-                            logger.debug(
-                                "Solana program stream: %.1f notifications/s, %.1f pool updates/s, "
-                                "%d non-pool skipped, %d processed, %d coalesced, "
-                                "%d distinct pools seen, %d queued, avg handler %.1f ms; stage time: %s",
-                                window_notifications / elapsed_window,
-                                window_messages / elapsed_window,
-                                self.stats.program_non_pool_notifications_skipped - window_skipped_before,
-                                processed,
-                                coalesced_updates,
-                                len(self.stats.program_pool_addresses_seen),
-                                self.stats.program_update_queue_size + self.stats.finder_update_queue_size,
-                                average_handler_ms,
-                                stage_summary,
-                            )
-                            window_started = time.monotonic()
-                            window_messages = 0
-                            window_notifications = 0
-                            window_skipped_before = self.stats.program_non_pool_notifications_skipped
-                            window_updates_before = self.stats.program_handler_count
-                            window_stage_ms_before = dict(self.stats.stage_ms_total)
-                            window_stage_calls_before = dict(self.stats.stage_call_count)
-                            coalesced_updates = 0
-            except asyncio.CancelledError:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
-                raise
-            except Exception as exc:
-                self.stats.healthy_subscriptions = 0
-                for program in self.stats.programs.values():
-                    program["healthy"] = False
-                self.stats.reconnects += 1
-                self.stats.last_error = str(exc)
-                logger.warning("Solana program WebSocket disconnected: %s", exc)
-                if not stop_event.is_set():
-                    rate_limited = "rate limit" in str(exc).lower() or "1013" in str(exc)
-                    if rate_limited or time.monotonic() - connected_at < 60.0:
-                        reconnect_attempt += 1
-                    else:
-                        reconnect_attempt = 1
-                    await self._wait_before_reconnect(
-                        stop_event, self.reconnect_delay, reconnect_attempt
-                    )
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
-
-
-class SolanaAccountWatcher:
-    """Reconnectable account subscriptions for vault and mint state."""
 
     def __init__(
         self,
@@ -4242,7 +3993,8 @@ class SolanaAccountWatcher:
         self.account_notifications_unmatched = 0
         self.empty_account_notifications = 0
         self.notifications_by_role: dict[str, dict[str, int]] = {}
-        self._wait_before_reconnect = SolanaProgramWatcher._wait_before_reconnect
+        self.notification_queue_depth: int | None = None
+        self.notification_queue_peak = 0
 
     @property
     def service_name(self) -> str:
@@ -4259,7 +4011,6 @@ class SolanaAccountWatcher:
         descriptors: Callable[[], Mapping[str, str]],
         on_update: AccountUpdateHandler,
         stop_event: asyncio.Event,
-        on_slot: SlotUpdateHandler | None = None,
     ) -> None:
         try:
             from websockets.asyncio.client import connect
@@ -4286,6 +4037,7 @@ class SolanaAccountWatcher:
             selected_descriptors = dict(list(all_descriptors.items())[: self.max_subscriptions])
             connected_at = time.monotonic()
             sender_task: asyncio.Task[None] | None = None
+            receiver_task: asyncio.Task[None] | None = None
             reported_subscription_errors: set[str] = set()
             try:
                 async with connect(
@@ -4308,8 +4060,6 @@ class SolanaAccountWatcher:
                     active_descriptors: dict[str, str] = {}
                     next_request_id = 1
                     requests_sent = 0
-                    slot_request_id = 0
-                    slot_subscription: int | None = None
                     send_queue: asyncio.Queue[tuple[str, float]] = asyncio.Queue()
                     cap_warning_logged = False
                     initial_target_addresses: set[str] = set()
@@ -4381,17 +4131,6 @@ class SolanaAccountWatcher:
                                 await asyncio.sleep(delay_after)
 
                     sender_task = asyncio.create_task(send_requests())
-                    if on_slot is not None:
-                        send_queue.put_nowait((
-                            json.dumps(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": slot_request_id,
-                                    "method": "slotSubscribe",
-                                    "params": [],
-                                }
-                            ), 0.0))
-
                     async def subscribe(address: str, encoding: str) -> None:
                         nonlocal next_request_id
                         request_id = next_request_id
@@ -4538,6 +4277,18 @@ class SolanaAccountWatcher:
 
                     await reconcile()
                     await retry_unacknowledged()
+                    inbound_messages: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+
+                    async def receive_messages() -> None:
+                        while True:
+                            raw = await socket.recv()
+                            inbound_messages.put_nowait((raw, int(time.time() * 1000)))
+                            self.notification_queue_depth = inbound_messages.qsize()
+                            self.notification_queue_peak = max(
+                                self.notification_queue_peak, self.notification_queue_depth
+                            )
+
+                    receiver_task = asyncio.create_task(receive_messages())
                     account_window_started = time.monotonic()
                     account_window_messages = 0
                     account_window_bytes = 0
@@ -4546,21 +4297,20 @@ class SolanaAccountWatcher:
                     while not stop_event.is_set():
                         if sender_task.done():
                             sender_task.result()
+                        if receiver_task.done():
+                            receiver_task.result()
                         if time.monotonic() - account_window_started >= 1:
                             await reconcile()
                             await retry_unacknowledged()
                         try:
-                            raw_message = await asyncio.wait_for(socket.recv(), timeout=1)
-                            received_at_ms = int(time.time() * 1000)
+                            raw_message, received_at_ms = await asyncio.wait_for(inbound_messages.get(), timeout=1)
+                            self.notification_queue_depth = inbound_messages.qsize()
                             message = json.loads(raw_message)
                         except asyncio.TimeoutError:
                             await reconcile()
                             await retry_unacknowledged()
                             continue
                         if "result" in message and isinstance(message["result"], int):
-                            if message.get("id") == slot_request_id:
-                                slot_subscription = message["result"]
-                                continue
                             if message.get("id") in retired_request_ids:
                                 retired_request_ids.discard(message["id"])
                                 unsubscribe_request_id = next_request_id
@@ -4617,9 +4367,6 @@ class SolanaAccountWatcher:
                                     self.initial_subscriptions_settled.set()
                             continue
                         if "error" in message:
-                            if message.get("id") == slot_request_id:
-                                self.stats.last_error = f"slotSubscribe failed: {message['error']}"
-                                continue
                             address = pending.pop(message.get("id"), None)
                             if address is not None:
                                 sent_at_by_request.pop(message.get("id"), None)
@@ -4649,18 +4396,6 @@ class SolanaAccountWatcher:
                                     address or "unknown account",
                                     error_text,
                                 )
-                            continue
-                        if message.get("method") == "slotNotification":
-                            params = message.get("params") or {}
-                            if (
-                                slot_subscription is not None
-                                and params.get("subscription") == slot_subscription
-                                and on_slot is not None
-                            ):
-                                slot_info = (params.get("result") or {})
-                                slot = int(slot_info.get("slot", 0))
-                                if slot > 0:
-                                    await on_slot(slot)
                             continue
                         if message.get("method") != "accountNotification":
                             continue
@@ -4747,10 +4482,16 @@ class SolanaAccountWatcher:
                     sender_task.cancel()
                     await asyncio.gather(sender_task, return_exceptions=True)
                     sender_task = None
+                    receiver_task.cancel()
+                    await asyncio.gather(receiver_task, return_exceptions=True)
+                    receiver_task = None
             except asyncio.CancelledError:
                 if sender_task is not None:
                     sender_task.cancel()
                     await asyncio.gather(sender_task, return_exceptions=True)
+                if receiver_task is not None:
+                    receiver_task.cancel()
+                    await asyncio.gather(receiver_task, return_exceptions=True)
                 raise
             except Exception as exc:
                 self.connection_state = "disconnected"
@@ -4764,6 +4505,10 @@ class SolanaAccountWatcher:
                 if sender_task is not None:
                     sender_task.cancel()
                     await asyncio.gather(sender_task, return_exceptions=True)
+                if receiver_task is not None:
+                    receiver_task.cancel()
+                    await asyncio.gather(receiver_task, return_exceptions=True)
+                self.notification_queue_depth = 0
                 self.stats.account_shard_subscriptions[self.shard_id] = 0
                 self.stats.healthy_account_shard_subscriptions[self.shard_id] = 0
                 self.stats.account_subscriptions = sum(self.stats.account_shard_subscriptions.values())
@@ -4909,12 +4654,11 @@ class SolanaDexMarketMonitor:
         self.stats = DexMonitorStats()
         self.stop_event = asyncio.Event()
         self.started_monotonic = time.monotonic()
-        self.watcher: SolanaProgramWatcher | None = None
-        self.watcher_task: asyncio.Task[None] | None = None
         self.account_watcher: SolanaAccountWatcher | None = None
         self.account_watcher_task: asyncio.Task[None] | None = None
         self.account_watchers: list[SolanaAccountWatcher] = []
         self.account_watcher_tasks: list[asyncio.Task[None]] = []
+        self._current_slot_task: asyncio.Task[None] | None = None
         self.catalog_refresh_task: asyncio.Task[None] | None = None
         self._account_descriptors: dict[str, str] = {}
         self._account_roles: dict[str, tuple[str, str]] = {}
@@ -4977,6 +4721,9 @@ class SolanaDexMarketMonitor:
         self._vault_raw_amounts: dict[str, int] = {}
         self._vault_slots: dict[str, int] = {}
         self._vault_updated_at: dict[str, pd.Timestamp] = {}
+        # Vault notifications are delivered independently. Track which sides
+        # of each pool have arrived at a slot before scheduling a route quote.
+        self._vault_updates_by_pool_slot: dict[str, dict[int, set[str]]] = defaultdict(dict)
         self._liquidity_vaults_by_pool: dict[str, tuple[str, str]] = {}
         self._mint_decimals: dict[str, int] = {}
         self._mint_supplies: dict[str, int] = {}
@@ -5022,6 +4769,7 @@ class SolanaDexMarketMonitor:
         self._route_dirty_ids: set[str] = set()
         self._route_pool_versions: Counter[str] = Counter()
         self._route_input_signatures: dict[str, tuple[Any, ...]] = {}
+        self._route_queue_protected_ids: set[str] = set()
         self._route_topology_version = 0
         self._route_fee_rescore_pending = False
         self._last_notified_route_signatures: dict[str, tuple[Any, ...]] = {}
@@ -5861,6 +5609,12 @@ class SolanaDexMarketMonitor:
 
     def _live_account_descriptors_snapshot(self) -> dict[str, str]:
         """Return feeds whose changes need prompt handling for quotes/routes."""
+        # Most callers run on every shard reconciliation. Keep the common path
+        # lock-free; the cached source dictionaries are retained below, so id
+        # reuse cannot make a stale cache appear current.
+        cache_key = (id(self._account_descriptors), id(self._account_roles))
+        if cache_key == self._live_account_descriptor_cache_key:
+            return self._live_account_descriptor_cache
         with self._state_lock:
             cache_key = (id(self._account_descriptors), id(self._account_roles))
             if cache_key != self._live_account_descriptor_cache_key:
@@ -5898,6 +5652,8 @@ class SolanaDexMarketMonitor:
                 "notifications_unmatched": 0,
                 "empty_notifications": 0,
                 "notifications_by_role": {},
+                "notification_queue_depth": None,
+                "notification_queue_peak": 0,
             })
             item["connections"] += 1
             item["connected_connections"] += watcher.connection_state == "connected"
@@ -5908,6 +5664,13 @@ class SolanaDexMarketMonitor:
             item["notifications_received"] += watcher.account_notifications_received
             item["notifications_matched"] += watcher.account_notifications_matched
             item["notifications_unmatched"] += watcher.account_notifications_unmatched
+            if watcher.notification_queue_depth is not None:
+                item["notification_queue_depth"] = (
+                    (item["notification_queue_depth"] or 0) + watcher.notification_queue_depth
+                )
+            item["notification_queue_peak"] = max(
+                item["notification_queue_peak"], watcher.notification_queue_peak
+            )
             item["empty_notifications"] += watcher.empty_account_notifications
             for role, counts in watcher.notifications_by_role.items():
                 role_totals = item["notifications_by_role"].setdefault(
@@ -6515,11 +6278,8 @@ class SolanaDexMarketMonitor:
             return
         started = time.perf_counter()
         with self._state_lock:
-            if slot is not None and slot > 0:
-                self._current_slot = max(self._current_slot or 0, slot)
-                self._current_slot_updated_at = _utc_now()
             if state.dex_id == "meteora-damm-v2":
-                state = self._resolve_damm_pool_fee(state, slot)
+                state = self._resolve_damm_pool_fee(state, self._current_slot)
             if state.dex_id == "meteora-dbc" and slot is not None:
                 state = replace(state, dbc_slot=slot)
             previous_slot = self._pool_slots.get(pool_address)
@@ -6995,6 +6755,24 @@ class SolanaDexMarketMonitor:
             }
             self._refresh_route_opportunities(affected_pools)
 
+    async def _refresh_current_slot(self) -> None:
+        """Poll getSlot; slot freshness is deliberately independent of WebSockets."""
+        if self.onchain_discovery is None:
+            return
+        try:
+            slot = await asyncio.to_thread(self.onchain_discovery.current_slot)
+        except Exception as exc:
+            logger.warning("Could not poll the current Solana slot: %s", exc)
+            return
+        await self._slot_update(slot)
+
+    async def _poll_current_slot(self) -> None:
+        interval = 15.0
+        while not self.stop_event.is_set():
+            started = time.monotonic()
+            await self._refresh_current_slot()
+            await asyncio.sleep(max(0.1, interval - (time.monotonic() - started)))
+
     def _resolve_damm_pool_fee(
         self, state: OnchainPoolState, observed_slot: int | None = None
     ) -> OnchainPoolState:
@@ -7051,6 +6829,7 @@ class SolanaDexMarketMonitor:
         wallclock_second = int(time.time())
         with self._state_lock:
             if self._current_slot is not None and slot <= self._current_slot:
+                self._current_slot_updated_at = _utc_now()
                 return
             self._current_slot = slot
             self._current_slot_updated_at = _utc_now()
@@ -7147,10 +6926,6 @@ class SolanaDexMarketMonitor:
         self, address: str, slot: int, data: object, received_at_ms: int | None = None,
         *, refresh_routes: bool = True,
     ) -> None:
-        if slot > 0:
-            with self._state_lock:
-                self._current_slot = max(self._current_slot or 0, slot)
-                self._current_slot_updated_at = _utc_now()
         role = self._account_roles.get(address)
         if role is None:
             return
@@ -7548,6 +7323,21 @@ class SolanaDexMarketMonitor:
             state = self._pool_states.get(key)
             if state is None:
                 return
+            route_refresh_ready = False
+            # DLMM quotes are driven by the pool state and bin arrays; vault
+            # balances are not quote inputs, so vault notifications must not
+            # act as a route refresh trigger for these pools.
+            if slot > 0 and state.dex_id != "meteora-dlmm":
+                pair = {state.vault_a, state.vault_b}
+                if len(pair) == 2 and address in pair:
+                    slot_updates = self._vault_updates_by_pool_slot[key]
+                    # Discard old incomplete pairs; a later slot supersedes them.
+                    for old_slot in tuple(slot_updates):
+                        if old_slot < slot:
+                            del slot_updates[old_slot]
+                    sides = slot_updates.setdefault(slot, set())
+                    sides.add(address)
+                    route_refresh_ready = pair.issubset(sides)
             self._refresh_pool_liquidity_observation(key)
             for market_id, market in self._market_items_snapshot():
                 if market.pool_address != key:
@@ -7557,7 +7347,8 @@ class SolanaDexMarketMonitor:
                     self._apply_onchain_price(market_id, price, _utc_now())
             if state.dex_id in {"pumpswap", "pump-fun"}:
                 self._refresh_pumpswap_fee_rates({key})
-            self._refresh_route_opportunities({key})
+            if route_refresh_ready:
+                self._refresh_route_opportunities({key})
             self._publish_pool_markets(key, "account", received_at_ms)
 
     def _merge(
@@ -7951,7 +7742,11 @@ class SolanaDexMarketMonitor:
                 ),
             }
         context_ms = (time.perf_counter() - materials_started) * 1000.0
-        minimum_final_output_raw = None
+        minimum_final_output_raw = (
+            int(context["opportunity"]["amount_in_raw"]) + 1
+            if profit_floor_only
+            else None
+        )
         if minimum_net_profit_lamports is not None:
             minimum_net_profit_lamports = int(minimum_net_profit_lamports)
             if minimum_net_profit_lamports < 0:
@@ -7971,13 +7766,12 @@ class SolanaDexMarketMonitor:
                     "current route quote does not meet the minimum net profit "
                     f"({estimated_net_profit_lamports} < {minimum_net_profit_lamports} lamports)"
                 )
-            minimum_final_output_raw = (
-                amount_in_raw + 1
-                if profit_floor_only
-                else amount_in_raw
-                + estimated_network_fee_lamports
-                + minimum_net_profit_lamports
-            )
+            if not profit_floor_only:
+                minimum_final_output_raw = (
+                    amount_in_raw
+                    + estimated_network_fee_lamports
+                    + minimum_net_profit_lamports
+                )
             if minimum_final_output_raw > amount_out_raw:
                 raise ValueError("minimum net profit exceeds the current quoted route output")
         protocol_builders = (
@@ -8186,6 +7980,7 @@ class SolanaDexMarketMonitor:
                         require_profitable=require_profitable,
                         route_executor_program_id=route_executor_program_id,
                         minimum_final_output_raw=minimum_final_output_raw,
+                        profit_floor_only=profit_floor_only,
                         existing_wsol_balance_raw=existing_wsol_balance_raw,
                         additional_wsol_sources=additional_wsol_sources,
                     )
@@ -8508,6 +8303,8 @@ class SolanaDexMarketMonitor:
         ):
             raise ValueError("route quote worsened below the previewed minimum output; preview again")
 
+        simulation_local_state: dict[str, dict[str, Any]] = {}
+
         def preflight_failure(stage: str, result: Mapping[str, Any]) -> ValueError:
             diagnostics_started = time.perf_counter()
             error = result.get("err")
@@ -8531,6 +8328,20 @@ class SolanaDexMarketMonitor:
             log_detail = ""
             if isinstance(logs, (list, tuple)) and logs:
                 log_detail = "; logs=" + " | ".join(str(line) for line in logs[-12:])
+                route_leg_results = [
+                    str(line).split("Program log: route_leg_result ", 1)[1]
+                    for line in logs
+                    if "Program log: route_leg_result " in str(line)
+                ]
+                route_leg_attempts = [
+                    str(line).split("Program log: route_leg_attempt ", 1)[1]
+                    for line in logs
+                    if "Program log: route_leg_attempt " in str(line)
+                ]
+                if route_leg_attempts:
+                    log_detail += "; attempted_route_legs=" + " | ".join(route_leg_attempts)
+                if route_leg_results:
+                    log_detail += "; actual_route_legs=" + " | ".join(route_leg_results)
                 decoded_swap_details = []
                 for line in logs:
                     if not str(line).startswith("Program log: ray_log: "):
@@ -8554,6 +8365,12 @@ class SolanaDexMarketMonitor:
                     log_detail += "; decoded_slippage=" + " | ".join(decoded_swap_details)
             leg_detail = ""
             if stage == "route simulation":
+                result_context = result.get("context")
+                simulation_slot = (
+                    result_context.get("slot")
+                    if isinstance(result_context, Mapping)
+                    else None
+                )
                 diagnostic_legs = []
                 legs = opportunity.get("legs") or ()
                 pool_states = context.get("pool_states") or {}
@@ -8591,8 +8408,10 @@ class SolanaDexMarketMonitor:
                         "quote_slot": quote_slot,
                         "current_pool_slot": pool_slot,
                         "current_vault_slots": vault_slots,
+                        "quote_state_inputs": leg.get("quote_state_inputs"),
+                        "local_state_before_simulation": simulation_local_state.get(pool_address),
                     })
-                leg_detail = f"; route_amount_in_raw={opportunity.get('amount_in_raw')} route_amount_out_raw={opportunity.get('amount_out_raw')} minimum_final_out_raw={minimum_output_raw} legs={diagnostic_legs}"
+                leg_detail = f"; simulation_slot={simulation_slot} route_amount_in_raw={opportunity.get('amount_in_raw')} route_amount_out_raw={opportunity.get('amount_out_raw')} minimum_final_out_raw={minimum_output_raw} legs={diagnostic_legs}"
             diagnostics_elapsed_ms = (time.perf_counter() - diagnostics_started) * 1000.0
             timing_detail = (
                 f"; preparation_ms={preparation_elapsed_ms:.0f}"
@@ -8639,6 +8458,32 @@ class SolanaDexMarketMonitor:
                 route_id,
                 len(instructions),
             )
+            with self._state_lock:
+                for leg in opportunity.get("legs") or ():
+                    pool_address = str(leg.get("pool_address") or "")
+                    state = self._pool_states.get(pool_address)
+                    if state is None:
+                        continue
+                    state_inputs = {
+                        item.name: getattr(state, item.name)
+                        for item in fields(state)
+                        if any(
+                            marker in item.name
+                            for marker in ("reserve", "layout_version", "fee", "volatility", "liquidity", "sqrt_price", "bin_step")
+                        )
+                    }
+                    state_inputs["vault_balances_raw"] = tuple(
+                        (vault, self._vault_raw_amounts.get(vault))
+                        for vault in (state.vault_a, state.vault_b)
+                        if vault
+                    )
+                    state_inputs["pool_slot"] = self._pool_state_slots.get(pool_address)
+                    state_inputs["vault_slots"] = tuple(
+                        (vault, self._vault_slots.get(vault))
+                        for vault in (state.vault_a, state.vault_b)
+                        if vault
+                    )
+                    simulation_local_state[pool_address] = state_inputs
             simulation = rpc.simulate_transaction(
                 serialized,
                 sig_verify=True,
@@ -8665,13 +8510,26 @@ class SolanaDexMarketMonitor:
             ]
             if wallet_wsol_balances and pre_wallet_wsol_balances:
                 simulated_output_raw = sum(wallet_wsol_balances) - sum(pre_wallet_wsol_balances)
+            route_leg_results = [
+                str(line).split("Program log: route_leg_result ", 1)[1]
+                for line in simulation.get("logs", ())
+                if "Program log: route_leg_result " in str(line)
+            ]
+            route_leg_attempts = [
+                str(line).split("Program log: route_leg_attempt ", 1)[1]
+                for line in simulation.get("logs", ())
+                if "Program log: route_leg_attempt " in str(line)
+            ]
             logger.warning(
-                "Automatic route simulation RPC passed: route=%s elapsed_ms=%.0f "
-                "simulated_wsol_output_raw=%s units=%s",
+                "Automatic route simulation RPC passed: route=%s simulation_slot=%s elapsed_ms=%.0f "
+                "simulated_wsol_output_raw=%s units=%s attempted_route_legs=%s actual_route_legs=%s",
                 route_id,
+                (simulation.get("context") or {}).get("slot"),
                 simulation_elapsed_ms,
                 simulated_output_raw,
                 units_consumed,
+                route_leg_attempts,
+                route_leg_results,
             )
         else:
             recent_blockhash, last_valid_block_height = rpc.latest_blockhash(commitment="confirmed")
@@ -9213,7 +9071,11 @@ class SolanaDexMarketMonitor:
                 observed_at = snapshot.onchain_last_update_at or snapshot.observed_at
                 slot_a = slot_b = self._pool_state_slots.get(pool_address, 0)
                 damm_blockers = []
-                if reserve_a is None or reserve_b is None:
+                if state.collect_fee_mode == 2 and (
+                    state.damm_layout_version != 1
+                    or reserve_a is None or reserve_b is None
+                    or reserve_a <= 0 or reserve_b <= 0
+                ):
                     damm_blockers.append("pool reserves unavailable")
                 if state.pool_fee_numerator is None:
                     damm_blockers.append("pool fee unavailable")
@@ -9228,7 +9090,7 @@ class SolanaDexMarketMonitor:
                 if needs_current_slot and (
                     self._current_slot is None
                     or self._current_slot_updated_at is None
-                    or (now - self._current_slot_updated_at).total_seconds() > 10.0
+                    or (now - self._current_slot_updated_at).total_seconds() > 30.0
                 ):
                     damm_blockers.append("current slot unavailable or stale")
                 if damm_blockers:
@@ -9454,6 +9316,7 @@ class SolanaDexMarketMonitor:
                     sqrt_max_price_x64=state.damm_sqrt_max_price_x64,
                     current_slot=self._current_slot,
                     collect_fee_mode=state.collect_fee_mode if state.collect_fee_mode is not None else 2,
+                    reserve_layout_version=state.damm_layout_version,
                 ) if is_damm_v2 else RaydiumCpmmQuoteState(
                     reserve_a,
                     reserve_b,
@@ -10390,6 +10253,15 @@ class SolanaDexMarketMonitor:
         max_age = 0.0
         for leg in quote.legs:
             market = registry.get(leg.pool_address)
+            quote_state = market.state.state
+            quote_state_inputs = {
+                item.name: getattr(quote_state, item.name)
+                for item in fields(quote_state)
+                if any(
+                    marker in item.name
+                    for marker in ("reserve", "layout_version", "fee", "volatility", "liquidity", "sqrt_price", "bin_step")
+                )
+            } if hasattr(type(quote_state), "__dataclass_fields__") else {}
             token_in = market.metadata.token(leg.token_in)
             token_out = market.metadata.token(leg.token_out)
             decimals_in = token_in.decimals
@@ -10442,6 +10314,7 @@ class SolanaDexMarketMonitor:
                     "transfer_fee_out_source": leg.transfer_fee_out_source,
                     "price_impact_bps": leg.price_impact_bps,
                     "slot": leg.slot,
+                    "quote_state_inputs": quote_state_inputs,
                     "state_observed_at": (
                         leg.state_observed_at.isoformat()
                         if leg.state_observed_at is not None
@@ -10649,6 +10522,13 @@ class SolanaDexMarketMonitor:
             market.metadata.address for market in registry.markets()
         }
 
+        def route_pool_dependencies(route: SwapRoute) -> tuple[str, ...]:
+            if route.candidate_pools is None:
+                return route.pool_addresses
+            return tuple(dict.fromkeys(
+                address for leg in route.candidate_pools for address in leg
+            ))
+
         def unavailable_route_row(
             route_id: str, route: SwapRoute, reason: str,
             *, quote_stage: str = "not_quote_ready",
@@ -10692,12 +10572,38 @@ class SolanaDexMarketMonitor:
                 "_start_mint_price_in_sol": None,
                 "_pool_versions": {
                     address: snapshot.pool_versions.get(address, 0)
-                    for address in route.pool_addresses
+                    for address in route_pool_dependencies(route)
                 },
                 "_computed_monotonic": time.monotonic(),
             }
 
         for route_id, route in routes:
+            route_pool_addresses = route_pool_dependencies(route)
+            expected_route_versions = tuple(
+                snapshot.pool_versions.get(address, 0)
+                for address in route_pool_addresses
+            )
+
+            def route_versions_current(
+                addresses: tuple[str, ...] = route_pool_addresses,
+                expected: tuple[int, ...] = expected_route_versions,
+            ) -> bool:
+                with self._route_schedule_lock:
+                    if snapshot.topology_version != self._route_topology_version:
+                        return False
+                    for address, version in zip(addresses, expected):
+                        if self._route_pool_versions.get(address, 0) != version:
+                            return False
+                    return True
+
+            def checkpoint() -> None:
+                if not route_versions_current():
+                    raise _RouteRefreshInterrupted(
+                        "pool state changed during route quote calculation"
+                    )
+
+            if not route_versions_current():
+                continue
             # Routes and the quote registry can advance independently. A route
             # retained from discovery may therefore outlive one of its pools;
             # classify it as unavailable before the directional prefilter calls
@@ -10770,15 +10676,20 @@ class SolanaDexMarketMonitor:
                                 quoteable = maximum_quoteable_input(
                                     evaluator, one_pool, minimum_input=1,
                                     maximum_input=capacity, now=now,
+                                    checkpoint=checkpoint,
                                 ) > 0
                             if quoteable is not None:
                                 self._damm_direction_quoteability_cache[key] = quoteable
+                        except _RouteRefreshInterrupted:
+                            continue
                         except (KeyError, UnsupportedPoolState):
                             quoteable = None
                     if quoteable is False:
                         blocked_direction = (pool_address, route_mint)
                         break
                 route_mint = market.metadata.other_token(route_mint).mint
+            if not route_versions_current():
+                continue
             if blocked_direction is not None:
                 opportunities[route_id] = unavailable_route_row(
                     route_id, route,
@@ -10810,7 +10721,7 @@ class SolanaDexMarketMonitor:
             }
             pool_version_key = tuple(
                 (address, snapshot.pool_versions.get(address, 0))
-                for address in route.pool_addresses
+                for address in route_pool_addresses
             )
             cached_boundary_failure = self._route_boundary_failure_cache.get(route_id)
             if cached_boundary_failure is not None:
@@ -10917,51 +10828,62 @@ class SolanaDexMarketMonitor:
             # leg, so the independent-pool product proof does not apply.
             if repeated_pool_route:
                 marginal_prefilter_safe = False
-            marginal_passed = (
-                marginal_prefilter_safe
-                and math.isfinite(marginal_product)
-                and marginal_product > 1.0
-            )
+            with self._state_lock:
+                route_is_queue_protected = route_id in self._route_queue_protected_ids
             skip_reason: str | None = None
             skip_stage: str | None = None
             max_possible_profit_raw: float | None = None
             cached_network_cost_raw: int | None = None
-            if not marginal_passed:
-                if marginal_prefilter_safe and math.isfinite(marginal_product):
-                    skip_reason = (
-                        "marginal pool exchange-rate product "
-                        f"{marginal_product:.12g} is ≤ 1"
-                    )
-                    stage_key = (
-                        "skipped_damm_upper_bound" if damm_bound_used
-                        else "skipped_conventional_marginal"
-                    )
-                else:
-                    skip_reason = "marginal exchange-rate product could not be established"
-                    stage_key = "skipped_unknown_marginal"
+            if (
+                not route_is_queue_protected
+                and marginal_prefilter_safe
+                and math.isfinite(marginal_product)
+                and marginal_product <= 1.0
+            ):
+                skip_reason = (
+                    "marginal pool exchange-rate product "
+                    f"{marginal_product:.12g} is ≤ 1"
+                )
                 skip_stage = "marginal_prefilter"
+                stage_key = (
+                    "skipped_damm_upper_bound" if damm_bound_used
+                    else "skipped_conventional_marginal"
+                )
                 self.stats.route_profitability_funnel_total[stage_key] = (
                     self.stats.route_profitability_funnel_total.get(stage_key, 0) + 1
+                )
+            elif not route_is_queue_protected and not marginal_prefilter_safe:
+                skip_reason = "marginal exchange-rate product could not be established"
+                skip_stage = "marginal_prefilter"
+                self.stats.route_profitability_funnel_total["skipped_unknown_marginal"] = (
+                    self.stats.route_profitability_funnel_total.get("skipped_unknown_marginal", 0) + 1
                 )
             elif not wallet_budget_available:
                 skip_reason = (
                     "current wallet SOL balance or starting-token SOL price is unavailable"
                 )
                 skip_stage = "wallet_budget"
-            else:
+            elif (
+                not route_is_queue_protected
+                and marginal_prefilter_safe
+                and math.isfinite(marginal_product)
+                and marginal_product > 1.0
+            ):
                 compute_units = 50_000 + 120_000 * len(route.pool_addresses)
                 with self._network_fee_cache_lock:
-                    cached_fee = self._network_fee_cache.get((compute_units, tuple(sorted(route.pool_addresses))))
+                    cached_fee = self._network_fee_cache.get(
+                        (compute_units, tuple(sorted(route.pool_addresses)))
+                    )
                 if (
                     cached_fee is not None
                     and time.monotonic() - cached_fee[0] <= self._network_fee_cache_seconds
                     and cached_fee[1] is not None
                 ):
-                    route_start_mint_price_in_sol = start_mint_price_in_sol(route.start_mint)
-                    if route_start_mint_price_in_sol is not None and route_start_mint_price_in_sol > 0:
+                    route_start_price = start_mint_price_in_sol(route.start_mint)
+                    if route_start_price is not None and route_start_price > 0:
                         network_fee_sol = cached_fee[1].lamports / 1_000_000_000
                         cached_network_cost_raw = math.ceil(
-                            network_fee_sol / route_start_mint_price_in_sol * unit
+                            network_fee_sol / route_start_price * unit
                         )
                         max_possible_profit_raw = max(sample_inputs) * (
                             marginal_product - 1.0
@@ -10981,14 +10903,17 @@ class SolanaDexMarketMonitor:
                     "all_in_available": False,
                     "all_in_unavailable_reason": f"{skip_reason}; quote search skipped",
                     "quote_search_skipped": True,
-                    "marginally_unprofitable": marginal_product <= 1.0,
-                    "marginally_profitable": marginal_passed,
+                    "marginally_unprofitable": (
+                        math.isfinite(marginal_product) and marginal_product <= 1.0
+                    ),
+                    "marginally_profitable": (
+                        math.isfinite(marginal_product) and marginal_product > 1.0
+                    ),
                     "_quote_stage": "skipped_before_search",
                     "_skip_stage": skip_stage or "other",
                     "_wallet_budget_available": wallet_budget_available,
                     "_network_prefilter_passed": not (
-                        skip_reason is not None
-                        and cached_network_cost_raw is not None
+                        cached_network_cost_raw is not None
                         and max_possible_profit_raw is not None
                         and max_possible_profit_raw <= cached_network_cost_raw
                     ),
@@ -11022,7 +10947,7 @@ class SolanaDexMarketMonitor:
                     "_start_mint_price_in_sol": None,
                     "_pool_versions": {
                         address: snapshot.pool_versions.get(address, 0)
-                        for address in route.pool_addresses
+                        for address in route_pool_addresses
                     },
                     "_computed_monotonic": time.monotonic(),
                 }
@@ -11159,15 +11084,19 @@ class SolanaDexMarketMonitor:
             # A route can be searched and found to have no quoteable size, so
             # this must not depend on whether optimize_route later runs.
             quote_search_attempted = True
-            maximum_input = maximum_quoteable_input(
-                evaluator,
-                route,
-                minimum_input=1,
-                maximum_input=min(first_pool_maximum_input, route_trade_maximum_input),
-                sample_inputs=sample_inputs,
-                now=now,
-                probe_callback=record_depth_probe,
-            )
+            try:
+                maximum_input = maximum_quoteable_input(
+                    evaluator,
+                    route,
+                    minimum_input=1,
+                    maximum_input=min(first_pool_maximum_input, route_trade_maximum_input),
+                    sample_inputs=sample_inputs,
+                    now=now,
+                    probe_callback=record_depth_probe,
+                    checkpoint=checkpoint,
+                )
+            except _RouteRefreshInterrupted:
+                continue
             if maximum_input <= 0 and depth_error is None:
                 fallback_amount = min(sample_inputs)
                 fallback_started = time.perf_counter()
@@ -11175,7 +11104,9 @@ class SolanaDexMarketMonitor:
                 fallback_quoteable = False
                 fallback_error = None
                 try:
-                    evaluator.quote(route, fallback_amount, now=now)
+                    evaluator.quote(
+                        route, fallback_amount, now=now, checkpoint=checkpoint
+                    )
                     fallback_quoteable = True
                 except (KeyError, ValueError) as exc:
                     depth_error = str(exc)
@@ -11189,6 +11120,8 @@ class SolanaDexMarketMonitor:
                         fallback_error,
                         phase="failure-detail",
                     )
+            if not route_versions_current():
+                continue
             quote_depth_ms = (time.perf_counter() - quote_depth_started) * 1000.0
             quote_depth_cpu_ms = (time.thread_time() - quote_depth_cpu_started) * 1000.0
             depth_quote_calls = evaluator.quote_call_count - depth_quote_calls_before
@@ -11280,7 +11213,9 @@ class SolanaDexMarketMonitor:
                     )
                     continue
                 try:
-                    quote = evaluator.quote(route, amount_in, now=now)
+                    quote = evaluator.quote(
+                        route, amount_in, now=now, checkpoint=checkpoint
+                    )
                 except (KeyError, ValueError) as exc:
                     quote_failure_reason = quote_failure_reason or str(exc)
                     sample_rows.append(
@@ -11306,6 +11241,8 @@ class SolanaDexMarketMonitor:
                     }
                 )
             sample_quote_ms = (time.perf_counter() - sample_quote_started) * 1000.0
+            if not route_versions_current():
+                continue
 
             optimized = None
             all_in_reason = network_error or quote_failure_reason or route_depth_error
@@ -11327,12 +11264,17 @@ class SolanaDexMarketMonitor:
                         fee_tier_boundaries=fee_boundaries,
                         costs=RouteCostModel(),
                         now=now,
+                        checkpoint=checkpoint,
                     )
                     if optimized.best_quote is None:
                         all_in_reason = quote_failure_reason or optimized.unavailable_reason
                 except (ValueError, KeyError) as exc:
+                    if isinstance(exc, _RouteRefreshInterrupted):
+                        continue
                     all_in_reason = str(exc)
             optimizer_ms = (time.perf_counter() - optimizer_started) * 1000.0
+            if not route_versions_current():
+                continue
             best_quote = optimized.best_quote if optimized is not None else None
             best_legs: list[dict[str, Any]] = []
             max_age = 0.0
@@ -11502,7 +11444,9 @@ class SolanaDexMarketMonitor:
                     "network_fee_observed_at": network_observed_at,
                     "network_costs_excluded": network_cost_raw is None,
                     "marginal_rate_product": marginal_product,
-                    "marginally_profitable": marginal_passed,
+                    "marginally_profitable": (
+                        math.isfinite(marginal_product) and marginal_product > 1.0
+                    ),
                     "_quote_stage": (
                         "quoteable" if maximum_input > 0
                         else "no_quoteable_size"
@@ -11522,19 +11466,14 @@ class SolanaDexMarketMonitor:
                         for quote in (optimized.candidate_quotes if optimized else ())
                     ),
                     "_wallet_budget_available": wallet_budget_available,
-                    "_network_prefilter_passed": not (
-                        skip_reason is not None
-                        and cached_network_cost_raw is not None
-                        and max_possible_profit_raw is not None
-                        and max_possible_profit_raw <= cached_network_cost_raw
-                    ),
+                    "_network_prefilter_passed": True,
                     "_gross_candidate_quotes": (
                         optimized.candidate_quotes if optimized is not None else ()
                     ),
                     "_start_mint_price_in_sol": route_start_mint_price_in_sol,
                     "_pool_versions": {
                         pool_address: snapshot.pool_versions.get(pool_address, 0)
-                        for pool_address in route.pool_addresses
+                        for pool_address in route_pool_addresses
                     },
                     "_computed_monotonic": time.monotonic(),
             }
@@ -11694,6 +11633,28 @@ class SolanaDexMarketMonitor:
             for route_id, row in computed.items():
                 route = self._route_matrix.get(route_id)
                 if route is None:
+                    continue
+                dependencies = (
+                    {
+                        address
+                        for leg in route.candidate_pools
+                        for address in leg
+                    }
+                    if route.candidate_pools is not None
+                    else set(route.pool_addresses)
+                )
+                if (
+                    snapshot.topology_version != self._route_topology_version
+                    or any(
+                        snapshot.pool_versions.get(address, 0)
+                        != self._route_pool_versions.get(address, 0)
+                        for address in dependencies
+                    )
+                ):
+                    stale_versions.add(route_id)
+                    self._route_stale_ids.add(route_id)
+                    self._route_dirty_ids.add(route_id)
+                    self._route_pending = True
                     continue
                 self._route_result_cache[route_id] = row
                 self._route_stale_ids.discard(route_id)
@@ -12007,6 +11968,14 @@ class SolanaDexMarketMonitor:
             public_row["stale"] = route_id in self._route_stale_ids
             return public_row
 
+    def set_route_queue_protection(self, route_id: str, protected: bool) -> None:
+        """Bypass marginal quote-search pruning while an eligible route is queued/in flight."""
+        with self._state_lock:
+            if protected:
+                self._route_queue_protected_ids.add(route_id)
+            else:
+                self._route_queue_protected_ids.discard(route_id)
+
     def set_route_base_mints(self, mints: Iterable[str] | None) -> bool:
         """Restrict route starts to the configured mint set; None means all mints."""
         normalized = None if mints is None else {str(mint).strip() for mint in mints if str(mint).strip()}
@@ -12044,10 +12013,6 @@ class SolanaDexMarketMonitor:
     ) -> None:
         """Decode native pool state and update its current indicative price."""
         now = _utc_now()
-        if slot > 0:
-            with self._state_lock:
-                self._current_slot = max(self._current_slot or 0, slot)
-                self._current_slot_updated_at = _utc_now()
         started = time.perf_counter()
         state = _decode_onchain_pool(dex_id, data)
         self.stats.program_decode_ms_total += (time.perf_counter() - started) * 1000.0
@@ -12124,6 +12089,8 @@ class SolanaDexMarketMonitor:
             except Exception as exc:
                 logger.warning("Could not preload Solana transaction constants: %s", exc)
             await self._refresh_current_epoch()
+            await self._refresh_current_slot()
+            self._current_slot_task = asyncio.create_task(self._poll_current_slot())
             logger.warning("Startup progress: RPC constants and epoch complete in %.1fs", time.monotonic() - startup_started)
             preloaded, preload_targets = await self._preload_cycle_pool_states()
             logger.warning(
@@ -12235,7 +12202,6 @@ class SolanaDexMarketMonitor:
                                 shard_descriptors,
                                 self._account_update,
                                 self.stop_event,
-                                self._slot_update,
                             )
                         )
                     )
@@ -12310,15 +12276,15 @@ class SolanaDexMarketMonitor:
             self.catalog_refresh_task.cancel()
             await asyncio.gather(self.catalog_refresh_task, return_exceptions=True)
             self.catalog_refresh_task = None
+        if self._current_slot_task is not None:
+            self._current_slot_task.cancel()
+            await asyncio.gather(self._current_slot_task, return_exceptions=True)
+            self._current_slot_task = None
         with self._route_schedule_lock:
             self._route_pending = False
             if self._route_timer is not None:
                 self._route_timer.cancel()
                 self._route_timer = None
-        if self.watcher_task is not None:
-            self.watcher_task.cancel()
-            await asyncio.gather(self.watcher_task, return_exceptions=True)
-            self.watcher_task = None
         if self.account_watcher_task is not None:
             self.account_watcher_task.cancel()
             await asyncio.gather(self.account_watcher_task, return_exceptions=True)

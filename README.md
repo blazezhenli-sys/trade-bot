@@ -64,7 +64,7 @@ solana program deploy onchain/route-executor/target/deploy/route_executor.so \
   --program-id onchain/route-executor/target/deploy/route_executor-keypair.json
 ```
 
-Run a local validator before the deploy command, then set the cluster-specific route-executor program ID to the ID printed by `solana program deploy`. The program ID and RPC used for simulation must be on the same cluster. Version 1 supports Raydium AMM v4, Raydium CP-Swap, Meteora DAMM v2, and PumpSwap V2 legs, up to four swaps. When the variable is unset, the simulator keeps using direct pool instructions; when it is set, unsupported multi-leg pools are rejected. The executor CPI calls the pool programs in one transaction and forwards the token balance increase from each leg to the next. See [onchain/route-executor](onchain/route-executor/README.md) for build and upgrade details.
+Run a local validator before the deploy command, then set the cluster-specific route-executor program ID to the ID printed by `solana program deploy`. The program ID and RPC used for simulation must be on the same cluster. Version 2 supports Raydium AMM v4, Raydium CP-Swap, Meteora DAMM v2, and PumpSwap V2 legs, up to four swaps. When the variable is unset, the simulator keeps using direct pool instructions; when it is set, unsupported multi-leg pools are rejected. The executor CPI calls the pool programs in one transaction, forwards each leg's actual output to the next, and logs completed leg amounts. See [onchain/route-executor](onchain/route-executor/README.md) for build and upgrade details.
 
 ## Development
 

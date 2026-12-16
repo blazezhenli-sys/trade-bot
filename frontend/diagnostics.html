@@ -150,7 +150,10 @@
         $('#rate').textContent = `${Number(d.account_messages_per_second || dex.account_messages_per_second || 0).toFixed(1)} updates/s`;
         $('#subscriptions').textContent = `${dex.healthy_account_subscriptions ?? d.healthy_account_subscriptions ?? 0} / ${dex.account_subscriptions ?? d.account_subscriptions ?? 0}`;
         const providers=d.account_provider_status||dex.account_provider_status||{};
-        const notificationRows=Object.entries(providers).flatMap(([provider,item])=>Object.entries(item.notifications_by_role||{}).map(([role,counts])=>`${provider} · ${role.replaceAll('_',' ')}: ${counts.received} received / ${counts.empty} empty`));
+        const notificationRows=Object.entries(providers).flatMap(([provider,item])=>[
+          `${provider} · incoming notification queue: ${item.notification_queue_depth??'unavailable'} waiting (peak ${item.notification_queue_peak||0})`,
+          ...Object.entries(item.notifications_by_role||{}).map(([role,counts])=>`${provider} · ${role.replaceAll('_',' ')}: ${counts.received} received / ${counts.empty} empty`)
+        ]);
         $('#notifications-by-type').textContent=notificationRows.join(' · ')||'Waiting for account notifications';
         const count = Number(d.account_handler_count ?? dex.account_handler_count ?? 0);
         const total = Number(d.account_handler_ms_total ?? dex.account_handler_ms_total ?? 0);

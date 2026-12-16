@@ -236,7 +236,9 @@ class SolanaRpcClient:
 
     _cache_lock = threading.Lock()
     _genesis_hash_cache: dict[str, str] = {}
-    _rent_exemption_cache: dict[tuple[str, int, str], int] = {}
+    # Rent exemption is a cluster-wide value. Discovery and transaction RPCs
+    # may use different endpoints, so do not key this cache by endpoint URL.
+    _rent_exemption_cache: dict[tuple[int, str], int] = {}
     _blockhash_cache: dict[tuple[str, str], tuple[str, int, float]] = {}
     _blockhash_refreshers: set[tuple[str, str]] = set()
     _blockhash_refresh_seconds = 15.0
@@ -355,7 +357,7 @@ class SolanaRpcClient:
     ) -> int:
         """Return a cached rent exemption amount for immutable account sizing."""
         size = int(data_size)
-        key = (self.url, size, commitment)
+        key = (size, commitment)
         with self._cache_lock:
             cached = self._rent_exemption_cache.get(key)
         if cached is not None:
@@ -373,7 +375,7 @@ class SolanaRpcClient:
     def cached_minimum_balance_for_rent_exemption(
         self, data_size: int, *, commitment: str = "confirmed"
     ) -> int:
-        key = (self.url, int(data_size), commitment)
+        key = (int(data_size), commitment)
         with self._cache_lock:
             amount = self._rent_exemption_cache.get(key)
         if amount is None:
@@ -440,7 +442,13 @@ class SolanaRpcClient:
         value = result.get("value")
         if not isinstance(value, dict):
             raise SolanaRpcError("simulateTransaction returned no value")
-        return value
+        # Keep the RPC response context (including its bank slot) with the
+        # simulation result so callers can compare execution state to quotes.
+        response = dict(value)
+        context = result.get("context")
+        if isinstance(context, dict):
+            response["context"] = context
+        return response
 
     def simulate_instructions(
         self,
